@@ -553,7 +553,7 @@ class StreamOutputTests(unittest.TestCase):
             with patch.object(enc.sys, "stdout", SimpleNamespace(buffer=stream)):
                 self.assertEqual(0, enc.main(["encode", "--game", str(self.game), str(self.model), "--stdout"]))
             self.assertEqual(fixtures.world_body(), stream.getvalue())
-        self.assertEqual(2, len(opened))
+        self.assertEqual(3, len(opened))
         self.assertFalse(self.user.exists())
         self.assert_game_unchanged()
 
@@ -563,6 +563,21 @@ class StreamOutputTests(unittest.TestCase):
         with self.assertRaisesRegex(enc.EncodeError, "same file name"):
             enc.add_bundle_file(files, "world.wrd", b"two")
         self.assertEqual(b"one", base64.b64decode(files["world.wrd"]["dataBase64"]))
+
+    def test_f32_out_and_model_invariants_reject_invalid_values(self) -> None:
+        for bad in (True, float("nan"), float("inf"), 1e40):
+            with self.subTest(bad=bad), self.assertRaises(enc.EncodeError):
+                enc.f32_out(bad)
+        model = enc.read_world_model(fixtures.world_body())
+        bad_im = json.loads(json.dumps(model))
+        bad_im["influenceMap"]["version"] = 2
+        with self.assertRaises(enc.EncodeError):
+            enc.write_world_body(bad_im)
+        bad_legacy = json.loads(json.dumps(model))
+        bad_legacy["version"] = 46
+        bad_legacy["legacyTimings"] = [0.0, 0.0, 0.0, 0.0]
+        with self.assertRaises(enc.EncodeError):
+            enc.write_world_body(bad_legacy)
 
 
 if __name__ == "__main__":

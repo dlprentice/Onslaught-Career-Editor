@@ -223,9 +223,11 @@ class TextureMetadataFileTests(unittest.TestCase):
             target, link, fifo = root / "target", root / "link", root / "fifo"
             target.write_bytes(aya(dds(4, 4)))
             link.symlink_to(target)
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
             os.mkfifo(fifo)
-            for path in (link, fifo, root):
-                with self.subTest(path=path.name), self.assertRaises(census.TextureError):
+            for path in (link, alias / "target", alias / ".." / "target", fifo, root):
+                with self.subTest(path=str(path)), self.assertRaises(census.TextureError):
                     census.read_texture_metadata(path)
 
     def test_file_source_bound_is_enforced_before_read(self):

@@ -6,14 +6,12 @@ A level archive's ERES chunk holds the terrain: a 64 x 64 grid of tiles of 9 x 9
 per world unit; the ninth row and column of a tile repeat its neighbour's first) and a height scale. The game's lookup is
 CHeightField::Collide (0x0047eb80) and the bilinear read it calls (0x0047eb00), cited by function as the decompilation
 (onslaught-decomp) describes them; this module is written from that description and copies no source. It adds a bias to each
-coordinate and a large constant, reads the float's bits as 8.8 fixed point, answers 0.0 for a position outside 0 to 512 on
-either axis (a check of those bits), and interpolates the four samples around the position with 8-bit fractions (arithmetic
-shifts, so a step down rounds down) before multiplying by the height scale. Each float operation is rounded to 32 bits, as
-the game's single-precision floating point does, so the Companion's C# port (companion/OnslaughtToolkit.Godot/Levels/
-Heightfield.cs) is checked against this module on generated vectors (tools/level_editor_vectors.py) and, locally, on every
-retail terrain. Heights are in world units with Z pointing down: the ground under the player's start in level 100 is about
--10. A position that is not finite answers 0.0 here and in the port (the game's own answer for one is whatever its bit
-tricks make of it).
+coordinate and a large constant, reads the float's bits as 8.8 fixed point, checks the five bits above the 0..512 range
+(mask 0x3E0000, returning 0.0 for nearby positions outside [0, 512) on either axis), and interpolates the four samples around
+the position with 8-bit fractions (arithmetic shifts, so a step down rounds down) before multiplying by the height scale.
+Each float operation is rounded to 32 bits, as the game's single-precision floating point does. Heights are in world units
+with Z pointing down: the ground under the player's start in level 100 is about -10. A position that is not finite answers
+0.0 here (the game's own answer for one is whatever its bit tricks make of it).
 
     python tools/heightfield_lookup.py ARCHIVE.aya X Y      the height under (X, Y) in a level archive's terrain
 """
@@ -74,6 +72,8 @@ def read_heightfield(eres: bytes) -> Heightfield:
         r.chunk_header()
         fields = struct.unpack(wrd.MAPTEX_FMT, r.take(0x4C))
         data_ptr, extra_ptr, tex_size, num = fields[0], fields[2], fields[4], fields[5]
+        if num < 0 or tex_size < 0:
+            raise DecodeError("negative mixer mip count or texture byte size")
         if data_ptr:
             r.chunk_header()
             r.take(num * tex_size)
@@ -94,6 +94,8 @@ def read_heightfield(eres: bytes) -> Heightfield:
         slot = r.take(wrd.MIXER_SLOT_SIZE)
         n, data_ptr = struct.unpack_from("<iI", slot, 0)
         if data_ptr:
+            if n < 0:
+                raise DecodeError("negative mixer slot entry count")
             r.chunk_header()
             r.take(n * 81)
     r.chunk_header()
@@ -120,7 +122,7 @@ def interpolate(samples: tuple[int, ...], px: int, py: int) -> int:
 
 
 def height_at(field: Heightfield, x: float, y: float) -> float:
-    """The height under (x, y) in world units (Z down), 0.0 outside the 0 to 512 square or for a position that is not finite."""
+    """The height under (x, y) in world units (Z down), following CHeightField::Collide's 0x3E0000 range check (0.0 for non-finite inputs or nearby out-of-range coordinates)."""
     if not (math.isfinite(f32(x)) and math.isfinite(f32(y))):
         return 0.0
     px, py = packed(x), packed(y)

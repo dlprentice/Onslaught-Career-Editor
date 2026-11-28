@@ -152,7 +152,7 @@ class RebuildTableTests(unittest.TestCase):
         for family, table in physics.VALUE_TABLES.items():
             for value_id, row in table.items():
                 roles = row[2] if len(row) > 2 else ()
-                self.assertLessEqual(len(roles), row[0].count("s"), f"{family} {value_id}")
+                self.assertEqual(len(roles), row[0].count("s"), f"{family} {value_id}")
 
 
     def test_weapon_language_text_ids_cover_all_thirteen_cases(self):

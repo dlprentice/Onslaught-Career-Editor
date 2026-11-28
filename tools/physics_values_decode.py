@@ -235,9 +235,9 @@ def parse_physics(data: bytes) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"), help="the game folder, only read")
+    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read")
     args = parser.parse_args(argv)
-    if args.game is None:
+    if args.game is None or not str(args.game):
         parser.error("name the game folder with --game or BEA_GAME")
     parsed = parse_physics((Path(args.game) / "data" / "default physics.dat").read_bytes())
     kinds = collections.Counter(s["kind"] for s in parsed["statements"])

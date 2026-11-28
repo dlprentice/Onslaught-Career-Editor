@@ -3,7 +3,7 @@
 """Census of the installed textures (data/resources/dxtntextures and data/resources/textures): every DDS header, mip
 chain and pixel format, checked against the stored bytes.
 
-For each .aya texture the envelope is inflated (reverse-engineering/asset-formats/aya-container.md) and the legacy DDS
+For each .aya texture the envelope is inflated (onslaught-preservation/formats/aya-container.md) and the legacy DDS
 header read. The tool checks that the payload is exactly the sum of the declared mip levels for the declared format,
 and that the header's own size, pitch, mip-count and caps fields agree with that chain. It then classifies how alpha is
 used at the top level: DXT1 blocks that use the transparent colour, DXT2 explicit alpha, the one-bit alpha of
@@ -235,6 +235,33 @@ def texture_metadata(source: bytes, *, envelope: str = "dds", limits: TextureMet
     return result
 
 
+def _open_nofollow_regular(path: Path) -> int:
+    """Walk every path component from anchor with O_NOFOLLOW; return an open FD to the final component."""
+    import errno as _errno
+
+    parts = path.parts
+    if len(parts) < 2:
+        raise TextureError("metadata source is not a regular file")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    current = os.open(parts[0], dir_flags)
+    try:
+        for index, name in enumerate(parts[1:]):
+            is_last = index == len(parts) - 2
+            try:
+                child = os.open(name, file_flags if is_last else dir_flags, dir_fd=current)
+            except OSError as error:
+                if error.errno in (_errno.ELOOP, _errno.ENOTDIR):
+                    raise TextureError("metadata source or parent is a symlink or not a directory") from None
+                raise
+            os.close(current)
+            current = child
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
 def read_texture_metadata(path: Path, *, envelope: str = "aya", limits: TextureMetadataLimits | None = None) -> dict:
     """Read one regular file through a retained FD; refuse a symlink, size excess or source change.
 
@@ -248,18 +275,18 @@ def read_texture_metadata(path: Path, *, envelope: str = "aya", limits: TextureM
         raise TypeError("limits must be TextureMetadataLimits")
     if envelope not in ("dds", "aya"):
         raise ValueError("envelope must be explicitly dds or aya")
-    if not hasattr(os, "O_NOFOLLOW"):
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")):
         raise TextureError("descriptor-safe metadata reads require O_NOFOLLOW")
-    path = Path(path)
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        raise TextureError("parent traversal is not allowed in metadata source path")
+    path = Path(os.path.abspath(raw_path))
     fingerprint = lambda item: (item.st_dev, item.st_ino, item.st_mode, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
-    initial_path = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(initial_path.st_mode):
-        raise TextureError("metadata source is not a regular file")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = _open_nofollow_regular(path)
     try:
         initial = os.fstat(fd)
-        if not stat.S_ISREG(initial.st_mode) or fingerprint(initial) != fingerprint(initial_path):
-            raise TextureError("metadata source changed while opening")
+        if not stat.S_ISREG(initial.st_mode):
+            raise TextureError("metadata source is not a regular file")
         if initial.st_size > limits.source_bytes:
             raise TextureError("source exceeds the admitted source-byte limit")
         chunks, length = [], 0
@@ -274,8 +301,12 @@ def read_texture_metadata(path: Path, *, envelope: str = "aya", limits: TextureM
         result = texture_metadata(b"".join(chunks), envelope=envelope, limits=limits)
         if length != initial.st_size or fingerprint(os.fstat(fd)) != fingerprint(initial):
             raise TextureError("metadata source changed while reading")
-        if fingerprint(path.stat(follow_symlinks=False)) != fingerprint(initial):
-            raise TextureError("metadata source path changed while reading")
+        verify_fd = _open_nofollow_regular(path)
+        try:
+            if fingerprint(os.fstat(verify_fd)) != fingerprint(initial):
+                raise TextureError("metadata source path changed while reading")
+        finally:
+            os.close(verify_fd)
         return result
     finally:
         os.close(fd)
@@ -373,23 +404,43 @@ def decode_level(layout: str, data: bytes, width: int, height: int):
     index = np.stack([(selectors >> (2 * p)) & 3 for p in range(16)], -1).astype(np.int64)   # (bh, bw, 16)
     rgb_out = np.take_along_axis(palette, index[..., None].repeat(3, -1), 2)  # (bh, bw, 16, 3)
     alpha = np.take_along_axis(alpha_palette, index, 2)
-    if layout != "DXT1":
+    if layout in ("DXT2", "DXT3"):
         bits = np.zeros(c0.shape, np.uint64)
         for i in range(8):
             bits |= blocks[..., i].astype(np.uint64) << np.uint64(8 * i)
         alpha = np.stack([((bits >> np.uint64(4 * p)) & np.uint64(15)).astype(np.int32) * 17 for p in range(16)], -1)
+    elif layout in ("DXT4", "DXT5"):
+        a0 = blocks[..., 0].astype(np.int32)
+        a1 = blocks[..., 1].astype(np.int32)
+        gt = a0 > a1
+        ap = np.stack([
+            a0,
+            a1,
+            np.where(gt, (6 * a0 + 1 * a1) // 7, (4 * a0 + 1 * a1) // 5),
+            np.where(gt, (5 * a0 + 2 * a1) // 7, (3 * a0 + 2 * a1) // 5),
+            np.where(gt, (4 * a0 + 3 * a1) // 7, (2 * a0 + 3 * a1) // 5),
+            np.where(gt, (3 * a0 + 4 * a1) // 7, (1 * a0 + 4 * a1) // 5),
+            np.where(gt, (2 * a0 + 5 * a1) // 7, 0),
+            np.where(gt, (1 * a0 + 6 * a1) // 7, 255),
+        ], 2)
+        abits = np.zeros(c0.shape, np.uint64)
+        for i in range(6):
+            abits |= blocks[..., 2 + i].astype(np.uint64) << np.uint64(8 * i)
+        aidx = np.stack([((abits >> np.uint64(3 * p)) & np.uint64(7)) for p in range(16)], -1).astype(np.int64)
+        alpha = np.take_along_axis(ap, aidx, 2)
     pixels = np.concatenate([rgb_out, alpha[..., None]], -1).reshape(bh, bw, 4, 4, 4)
     image = pixels.transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 4)
     return image[:height, :width].astype(np.uint8)
 
 
 def reduce_2x2(image):
-    """A 2x2 box reduction (a 1-pixel axis is averaged along the other axis only)."""
+    """A 2x2 box reduction (a 1-pixel axis is averaged along the other axis only; odd sides > 1 floor-crop)."""
     import numpy as np
 
     h, w = image.shape[:2]
     fy, fx = (2 if h > 1 else 1), (2 if w > 1 else 1)
-    return image.astype(np.float64).reshape(h // fy, fy, w // fx, fx, 4).mean((1, 3))
+    cropped = image[:(h // fy) * fy, :(w // fx) * fx]
+    return cropped.astype(np.float64).reshape(h // fy, fy, w // fx, fx, 4).mean((1, 3))
 
 
 def decode_chain(dds: bytes, h: dict) -> list:
@@ -423,7 +474,7 @@ def alpha_rule(levels: list, counts: list[list[int]]) -> bool:
         h, w = above.shape[:2]
         if h < 2 or w < 2:
             continue
-        opaque_parents = (above[..., 3].reshape(h // 2, 2, w // 2, 2) == 255).sum((1, 3))
+        opaque_parents = (above[:(h // 2) * 2, :(w // 2) * 2, 3].reshape(h // 2, 2, w // 2, 2) == 255).sum((1, 3))
         for n in range(5):
             chosen = opaque_parents == n
             counts[n][0] += int((level[..., 3][chosen] == 255).sum())
@@ -446,9 +497,13 @@ def alpha_use(layout: str, top: bytes, width: int, height: int) -> str:
             values.update((bits >> (4 * p)) & 0xF for p in range(16))
         return "none" if values == {15} else "binary" if values <= {0, 15} else "graded"
     if layout == "A1R5G5B5":
+        if len(top) < width * height * 2:
+            return "unknown"
         tops = {top[2 * i + 1] >> 7 for i in range(width * height)}
         return "none" if tops == {1} else "binary"
     if layout == "A8R8G8B8":
+        if len(top) < width * height * 4:
+            return "unknown"
         values = set(top[3::4])
         return "none" if values == {255} else "binary" if values <= {0, 255} else "graded"
     return "unknown"
@@ -457,6 +512,8 @@ def alpha_use(layout: str, top: bytes, width: int, height: int) -> str:
 def census(path: Path, mips: bool = False) -> dict:
     dds = inflate_aya(path.read_bytes())
     h = header(dds)
+    if not h["width"] or not h["height"]:
+        raise TextureError("zero DDS dimension")
     levels = chain(h)
     expected = sum(size for _, _, size in levels)
     payload = len(dds) - 128
@@ -474,18 +531,20 @@ def census(path: Path, mips: bool = False) -> dict:
     if h["caps2"]:
         problems.append(f"caps2 {h['caps2']:#x} (cube map or volume)")
     full_chain = (max(h["width"], h["height"]).bit_length())
+    top_slice = dds[128:128 + top]
+    alpha = alpha_use(h["layout"], top_slice, h["width"], h["height"]) if len(top_slice) == top else "unknown"
     return {"layout": h["layout"], "size": (h["width"], h["height"]), "levels": len(levels),
             "full_chain": len(levels) == full_chain, "power_of_two": all(v & (v - 1) == 0 for v in (h["width"], h["height"])),
-            "alpha": alpha_use(h["layout"], dds[128:128 + top], h["width"], h["height"]), "problems": problems,
+            "alpha": alpha, "problems": problems,
             "levels_rgba": decode_chain(dds, h) if mips and not problems and len(levels) > 1 else []}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"), help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--mips", action="store_true", help="decode every mip level and compare it with the level above")
     args = parser.parse_args(argv)
-    if args.game is None:
+    if args.game is None or not str(args.game):
         parser.error("name the game folder with --game or BEA_GAME")
     files = [p for shelf in SHELVES for p in sorted((Path(args.game) / "data/resources" / shelf).glob("*.aya"))]
     if not files:

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Walk PC CMSH mesh streams with the loader grammar in
-reverse-engineering/asset-formats/cmsh-fields.md and prove it accounts for every byte.
+onslaught-preservation/formats/cmsh-fields.md and prove it accounts for every byte.
 
-Each `.aya` mesh file is inflated (reverse-engineering/asset-formats/aya-container.md) and parsed in the loader's order:
+Each `.aya` mesh file is inflated (onslaught-preservation/formats/aya-container.md) and parsed in the loader's order:
 every leaf payload must be consumed exactly and the stream must end where the grammar ends. The report counts the tag
 seen in each grammar slot and pins the corpus with a manifest digest (SHA-256 over sorted "name sha256" lines). The
 install is only read.
 
-With --compose it also checks the animation lanes (reverse-engineering/asset-formats/cmsh-animation-keys.md): each
+With --compose it also checks the animation lanes (onslaught-preservation/formats/cmsh-animation-keys.md): each
 part's cached model-space frames (CPOS, CORI) must equal its parent-relative keys (VHFM, HORI, HPOS) composed down the
 hierarchy, to within single-precision rounding.
 
@@ -34,6 +34,9 @@ class GrammarError(ValueError):
     pass
 
 
+MAX_INFLATED_BYTES = 64 << 20
+
+
 def inflate_aya(data: bytes) -> bytes:
     """Concatenated members of u32le stored length + zlib stream."""
     out, pos = bytearray(), 0
@@ -44,7 +47,14 @@ def inflate_aya(data: bytes) -> bytes:
         member = data[pos + 4:pos + 4 + length]
         if length == 0 or len(member) != length:
             raise GrammarError("bad AYA member length")
-        out += zlib.decompress(member)
+        remaining = MAX_INFLATED_BYTES - len(out)
+        decoder = zlib.decompressobj()
+        chunk = decoder.decompress(member, remaining + 1)
+        if len(chunk) > remaining or decoder.unconsumed_tail:
+            raise GrammarError("AYA inflated size exceeds limit")
+        if not decoder.eof or decoder.unused_data:
+            raise GrammarError("truncated or trailing bytes in AYA member")
+        out += chunk
         pos += 4 + length
     return bytes(out)
 
@@ -75,7 +85,10 @@ class Stream:
         return chunk
 
     def skip(self) -> None:
-        self.pos += self.size - self.used
+        remaining = self.size - self.used
+        if remaining < 0 or self.pos + remaining > len(self.data):
+            raise GrammarError(f"skip of {remaining} bytes runs past the stream at offset {self.pos}")
+        self.pos += remaining
         self.used = self.size
 
 
@@ -255,18 +268,34 @@ def walk_stream(data: bytes, slots: dict[str, collections.Counter]) -> list[list
 
 def key(part: dict, frame: int) -> tuple[list[list[float]], list[float]]:
     """A part's parent-relative key at a virtual frame: the frame is clamped, then mapped through VHFM."""
-    k = part["map"][min(frame, part["vframes"] - 1)]
-    o = part["orientations"][12 * k:12 * k + 12]
-    return [o[0:3], o[4:7], o[8:11]], part["positions"][4 * k:4 * k + 3]
+    frame_map = part.get("map")
+    orientations = part.get("orientations")
+    positions = part.get("positions")
+    if not frame_map or orientations is None or positions is None or part["vframes"] <= 0:
+        raise GrammarError("part lacks animation key lanes required for --compose")
+    k = frame_map[min(frame, part["vframes"] - 1)]
+    if 12 * k + 12 > len(orientations) or 4 * k + 3 > len(positions):
+        raise GrammarError("VHFM index runs past stored orientations or positions")
+    o = orientations[12 * k:12 * k + 12]
+    return [o[0:3], o[4:7], o[8:11]], positions[4 * k:4 * k + 3]
 
 
-def model_space(parts: list[dict], index: int, frame: int) -> tuple[list[list[float]], list[float]]:
+def model_space(parts: list[dict], index: int, frame: int, _visiting: set[int] | None = None) -> tuple[list[list[float]], list[float]]:
     """Composes keys from the root: position = Pp + Op p, orientation = Op O (column vectors, rows as stored)."""
+    if not 0 <= index < len(parts):
+        raise GrammarError(f"PRNT parent index {index} out of bounds")
+    visiting = set() if _visiting is None else _visiting
+    if index in visiting:
+        raise GrammarError(f"PRNT parent cycle at part {index}")
     part = parts[index]
     if part["parent"] is None:
         po, pp = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.0]
     else:
-        po, pp = model_space(parts, part["parent"], frame)
+        visiting.add(index)
+        try:
+            po, pp = model_space(parts, part["parent"], frame, visiting)
+        finally:
+            visiting.remove(index)
     o, p = key(part, frame)
     position = [pp[r] + sum(po[r][c] * p[c] for c in range(3)) for r in range(3)]
     orientation = [[sum(po[r][k] * o[k][c] for k in range(3)) for c in range(3)] for r in range(3)]
@@ -293,15 +322,15 @@ def check_caches(meshes: list[list[dict]], totals: collections.Counter, worst: l
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"),
+    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None,
                         help="the game folder, which is only read (default: $BEA_GAME)")
     parser.add_argument("--compose", action="store_true",
                         help="also check every cached frame against the composed parent-relative keys")
     args = parser.parse_args(argv)
-    if args.game is None:
+    if args.game is None or not str(args.game):
         parser.error("name the game folder with --game or BEA_GAME")
     args.game = Path(args.game)
-    files = sorted((args.game / "data/resources/meshes").glob("*.aya"))
+    files = sorted((args.game / "data/resources/meshes").glob("*.aya", case_sensitive=False))
     if not files:
         print(f"no mesh files under {args.game}", file=sys.stderr)
         return 2

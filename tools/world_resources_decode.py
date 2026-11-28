@@ -483,6 +483,8 @@ def parse_eres(payload: bytes) -> dict:
         r.chunk_header()
         fields = struct.unpack(MAPTEX_FMT, r.take(0x4C))
         data_ptr, _u04, extra_ptr, mset, tex_size, num, size = fields[:7]
+        if num < 0 or tex_size < 0:
+            raise DecodeError("negative mixer mip count or texture byte size")
         data_sha = None
         if data_ptr:
             r.chunk_header()
@@ -526,6 +528,8 @@ def parse_eres(payload: bytes) -> dict:
         slot = r.take(MIXER_SLOT_SIZE)
         n, data_ptr = struct.unpack_from("<iI", slot, 0)
         if data_ptr:
+            if n < 0:
+                raise DecodeError("negative mixer slot entry count")
             r.chunk_header()
             r.take(n * 81)
             slots_with_data += 1
@@ -573,6 +577,8 @@ def parse_sshd(payload: bytes) -> dict:
         for _ in range(num_maps):
             r.chunk_header()
             _mx, _my, mw, mh, is_shadowed = r.unpack("5i")
+            if mw < 0 or mh < 0 or mw * mh > LIMIT:
+                raise DecodeError("implausible shadow map dimensions")
             maps += 1
             if is_shadowed:
                 shadowed += 1

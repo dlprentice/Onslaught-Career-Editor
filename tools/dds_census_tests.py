@@ -97,6 +97,29 @@ class CensusTests(unittest.TestCase):
         graded[0, 0, 3] = 128
         self.assertFalse(census.alpha_rule([graded, level], [[0, 0] for _ in range(5)]))
 
+    def test_dxt5_interpolated_alpha_odd_reduce_and_zero_dim_guards(self):
+        import numpy as np
+        # DXT5 block: a0=210, a1=0 (a0 > a1 => 6 interpolated levels); selector 0->210, 1->0, 2->(6*210+0)//7=180, 3->150
+        bits = 0 | (1 << 3) | (2 << 6) | (3 << 9)
+        block_gt = bytes([210, 0]) + bits.to_bytes(6, "little") + bytes(8)
+        img_gt = census.decode_level("DXT5", block_gt, 4, 4)
+        self.assertEqual([int(img_gt[0, i, 3]) for i in range(4)], [210, 0, 180, 150])
+        # DXT5 block: a0=100, a1=200 (a0 <= a1 => selector 6->0, 7->255, 2->(4*100+200)//5=120)
+        bits2 = 6 | (7 << 3) | (2 << 6)
+        block_le = bytes([100, 200]) + bits2.to_bytes(6, "little") + bytes(8)
+        img_le = census.decode_level("DXT5", block_le, 4, 4)
+        self.assertEqual([int(img_le[0, i, 3]) for i in range(3)], [0, 255, 120])
+        # Odd dimensions > 1 reduce cleanly without raising ValueError on reshape.
+        odd = np.full((3, 3, 4), 255, np.uint8)
+        reduced = census.reduce_2x2(odd)
+        self.assertEqual(reduced.shape, (1, 1, 4))
+        # Zero-dimension DDS is refused as TextureError instead of crashing in mip sizing.
+        zero_dds = dds(4, 4)
+        zero_dds = zero_dds[:12] + struct.pack("<II", 0, 4) + zero_dds[20:]
+        with self.assertRaisesRegex(census.TextureError, "zero DDS dimension"):
+            self.run_census(zero_dds)
+        self.assertEqual(census.alpha_use("A1R5G5B5", b"\x00", 2, 2), "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

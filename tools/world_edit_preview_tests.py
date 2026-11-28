@@ -227,6 +227,11 @@ class PreviewTests(unittest.TestCase):
         self.model["things"][0]["init"]["position"][0] = {"f32bits": "00"}
         with self.assertRaisesRegex(preview.PreviewError, "world-model-cannot-be-encoded-or-read"):
             self.inspect()
+        with self.assertRaisesRegex(preview.PreviewError, "model-must-be-object"):
+            preview.preview_bytes(self.body, b"[]")
+        self.model["header"] = None
+        with self.assertRaisesRegex(preview.PreviewError, "world-model-cannot-be-encoded-or-read"):
+            self.inspect()
         with self.assertRaises(TypeError):
             preview.preview_bytes(bytearray(self.body), data)
 

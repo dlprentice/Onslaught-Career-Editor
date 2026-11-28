@@ -173,6 +173,13 @@ class MutationTests(unittest.TestCase):
 
         self.assertEqual(list(range(actual.offset, actual.end_offset)), changed)
 
+    def test_mutate_supported_u32_rejects_bool_arguments(self) -> None:
+        parsed = decode.parse_config(synthetic_fixture())
+        with self.assertRaises(decode.BattleEngineConfigError):
+            decode.mutate_supported_u32(parsed, record_index=True, field="mGroundTurnRate", bits=0)
+        with self.assertRaises(decode.BattleEngineConfigError):
+            decode.mutate_supported_u32(parsed, record_index=0, field="mGroundTurnRate", bits=True)
+
 
 class ExactIdentityTests(unittest.TestCase):
     def test_expected_hash_mode_rejects_an_unexpected_input(self) -> None:

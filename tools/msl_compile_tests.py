@@ -537,6 +537,13 @@ class Headers(unittest.TestCase):
         record = compile_text("#define PAIR 1\ninit()\n{\n\tPause(PAIR);\n}\n")
         self.assertEqual(symbol_table(record)[-1], ("const data0", 1, 1, 3))
 
+    def test_define_preserves_slashes_in_string_and_reports_source_line(self):
+        record = compile_text('#define URL "http://example"\ninit()\n{\n\tPostEvent(URL);\n}\n')
+        strings = [s["value"] for s in record["code"]["symbols"] if s["dataType"] == 3]
+        self.assertIn("http://example", strings)
+        with self.assertRaisesRegex(mc.CompileError, r"^line 3:"):
+            compile_text("// line 1\n// line 2\n#define BAD \"unterminated\ninit(){}\n")
+
 
 class Records(unittest.TestCase):
     def test_a_compiled_record_writes_and_reads_back_through_the_world_encoder(self):

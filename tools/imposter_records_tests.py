@@ -145,6 +145,13 @@ class ImposterReaderTests(unittest.TestCase):
         self.assertEqual(item["labelStatus"], "truncated")
         self.assertEqual([s["field"] for s in item["uninterpreted"]], ["CIMP", "NEWF"])
 
+    def test_cimp_of_exact_label_end_size_emits_no_empty_tail_span(self):
+        short_cimp = bytes(4) + b"short\0".ljust(32, b"\0")  # 36 bytes = 0x24
+        body = chunk(b"CIMP", short_cimp) + chunk(b"IMSH", bytes(4)) + chunk(b"VIEW", views())
+        [item] = reader.parse_imposter_set(collection(chunk(b"IMPT", body)))["records"]
+        self.assertEqual(item["storedLabel"], "short")
+        self.assertEqual([s["field"] for s in item["uninterpreted"]], ["CIMP/mNext"])
+
 
 if __name__ == "__main__":
     unittest.main()

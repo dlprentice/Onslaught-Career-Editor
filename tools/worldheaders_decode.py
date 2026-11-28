@@ -547,7 +547,7 @@ def run_self_test(path: Path) -> int:
     size_ok = all(r.payload_size == r.computed_payload_size for r in wh.records)
     checks.append(
         ("stored payload_size == 24 + string bytes, all records",
-         size_ok, "97/97" if size_ok else "MISMATCH")
+         size_ok, f"{len(wh.records)}/{len(wh.records)}" if size_ok else "MISMATCH")
     )
 
     ver_ok = all(r.version == 3 for r in wh.records)
@@ -606,8 +606,8 @@ def main(argv: list[str]) -> int:
         "path",
         type=Path,
         nargs="?",
-        default=DEFAULT_PATH,
-        help=f"Path to worldheaders.dat (default: {DEFAULT_PATH})",
+        default=None,
+        help="Path to worldheaders.dat (default: BEA_GAME/data/worldheaders.dat or Steam install)",
     )
     ap.add_argument(
         "--self-test",
@@ -628,6 +628,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--configuration-source-path", default="data/battle engine configurations.dat",
                     help="Logical relative label for the optional configuration input")
     args = ap.parse_args(argv)
+    if args.path is None:
+        if "BEA_GAME" in os.environ and not os.environ["BEA_GAME"]:
+            ap.error("BEA_GAME is set but empty")
+        args.path = default_path()
 
     if args.metadata_json:
         if args.self_test or args.dump_json or args.world:

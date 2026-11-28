@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Walk every Goodie resource (data/resources/goodie_N_res_PC.aya) with the layout in
-reverse-engineering/asset-formats/goodie-resources.md and resolve what each Goodie shows.
+onslaught-preservation/formats/goodie-resources.md and resolve what each Goodie shows.
 
 Each archive must be the LVLR prefix and one GDIE chunk that ends exactly at the end of the stream. Its GDAT record
 must carry the archive's own number and the type the game's number rule gives. An image Goodie names one texture,
 and a model Goodie names its textures and its mesh. Every name must resolve to exactly one installed file by the
 game's own path rule. Video and level Goodies carry no content; the report lists the file or level the game picks for
-each from its number. GOODIE_CONTENT is a SHA-256 over one "number type item | item" line per archive, for comparison
-with the companion's reader. The install is only read.
+each from its number. GOODIE_CONTENT is a SHA-256 over one "number type item | item" line per archive. The install is
+only read.
 
 Run:  python ./tools/goodie_resource_walk.py --game GAME_FOLDER    (or set BEA_GAME to the game folder)
 """
@@ -66,14 +66,26 @@ def level_number(number: int) -> int | None:
     return {66: 901, 67: 902, 68: 903, 69: 904, 70: 905}.get(number)
 
 
+MAX_INFLATED_BYTES = 64 << 20
+
+
 def inflate_aya(data: bytes) -> bytes:
     out, position = bytearray(), 0
     while position < len(data):
+        if position + 4 > len(data):
+            raise GoodieError("truncated AYA member length")
         (length,) = struct.unpack_from("<I", data, position)
         member = data[position + 4:position + 4 + length]
         if length == 0 or len(member) != length:
             raise GoodieError("bad AYA member length")
-        out += zlib.decompress(member)
+        remaining = MAX_INFLATED_BYTES - len(out)
+        decoder = zlib.decompressobj()
+        chunk = decoder.decompress(member, remaining + 1)
+        if len(chunk) > remaining or decoder.unconsumed_tail:
+            raise GoodieError("AYA inflated size exceeds limit")
+        if not decoder.eof or decoder.unused_data:
+            raise GoodieError("truncated or trailing bytes in AYA member")
+        out += chunk
         position += 4 + length
     return bytes(out)
 
@@ -98,7 +110,7 @@ class Chunks:
         return Chunks(self.data, start, start + size)
 
     def read(self, count: int) -> bytes:
-        if self.position + count > self.end:
+        if count < 0 or self.position + count > self.end:
             raise GoodieError(f"a field at {self.position} runs past its chunk")
         value = self.data[self.position:self.position + count]
         self.position += count
@@ -166,6 +178,8 @@ def read_goodie(data: bytes) -> dict:
         mdat = gdat.take(b"MDAT")
         (count,) = struct.unpack("<i", mdat.read(4))
         mdat.closed("MDAT")
+        if count < 0:
+            raise GoodieError(f"negative Goodie texture count {count}")
         for _ in range(count):
             txtr = gdat.take(b"TXTR")
             goodie["textures"].append(texture_reference(txtr))
@@ -189,29 +203,37 @@ def read_goodie(data: bytes) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"), help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--list", action="store_true", help="print one line per Goodie")
     args = parser.parse_args(argv)
-    if args.game is None:
+    if args.game is None or not str(args.game):
         parser.error("name the game folder with --game or BEA_GAME")
     resources = Path(args.game) / "data" / "resources"
-    files = sorted(resources.glob("goodie_*_res_PC.aya"), key=lambda p: int(re.search(r"goodie_(\d+)_", p.name).group(1)))
-    if not files:
+    matched_files = []
+    for path in resources.glob("goodie_*_res_PC.aya", case_sensitive=False):
+        m = re.search(r"goodie_(\d+)_", path.name, re.IGNORECASE)
+        if m:
+            matched_files.append((int(m.group(1)), path))
+    matched_files.sort(key=lambda pair: (pair[0], pair[1].name.lower()))
+    if not matched_files:
         print(f"no Goodie resources under {args.game}", file=sys.stderr)
         return 2
-    shelf = {str(p.relative_to(resources)).lower(): p for folder in ("dxtntextures", "textures", "meshes")
-             for p in (resources / folder).glob("*.aya")}
-    videos = {str(p.relative_to(Path(args.game) / "data" / "video")).lower()[:-4] for p in (Path(args.game) / "data" / "video").rglob("*.vid")}
-    digest, content, failures, tally = hashlib.sha256(), hashlib.sha256(), [], {}
+    shelf = {p.relative_to(resources).as_posix().lower(): p for folder in ("dxtntextures", "textures", "meshes")
+             for p in (resources / folder).glob("*.aya", case_sensitive=False)}
+    video_root = Path(args.game) / "data" / "video"
+    videos = {p.relative_to(video_root).as_posix().lower()[:-4]
+              for p in video_root.rglob("*.vid", case_sensitive=False)} if video_root.is_dir() else set()
+    digest, content, failures, failed_archives, tally = hashlib.sha256(), hashlib.sha256(), [], set(), {}
     references = set()
-    for path in files:
+    for expected, path in matched_files:
         raw = path.read_bytes()
         digest.update(f"{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
-        expected = int(re.search(r"goodie_(\d+)_", path.name).group(1))
+        before_failures = len(failures)
         try:
             goodie = read_goodie(inflate_aya(raw))
         except (GoodieError, zlib.error, struct.error) as error:
             failures.append(f"{path.name}: {error}")
+            failed_archives.add(path.name)
             continue
         number, kind = goodie["number"], goodie["type"]
         if number != expected:
@@ -232,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             mesh = f"meshes/m_{goodie['mesh']['name']}.aya"
             if mesh.lower() not in shelf:
                 failures.append(f"{path.name}: mesh {mesh} is not installed")
-            references.add(mesh.lower())
+            else:
+                references.add(mesh.lower())
             shown.append(mesh)
         if kind == VIDEO:
             video = video_file(number)
@@ -241,11 +264,13 @@ def main(argv: list[str] | None = None) -> int:
             shown.append(f"video/{video}.vid")
         if kind == LEVEL:
             shown.append(f"level {level_number(number)}")
+        if len(failures) > before_failures:
+            failed_archives.add(path.name)
         content.update(f"{number} {kind} {' | '.join(shown)}\n".encode())
         if args.list:
             print(f"GOODIE {number:3d} {TYPE_NAMES.get(kind, kind):5s} " + " | ".join(shown))
     counts = ", ".join(f"{name} {count}" for name, count in sorted(tally.items()))
-    print(f"GOODIE_WALK: {len(files) - len(failures)} of {len(files)} archives clean; {counts}; "
+    print(f"GOODIE_WALK: {len(matched_files) - len(failed_archives)} of {len(matched_files)} archives clean; {counts}; "
           f"{len(references)} distinct installed files referenced; manifest {digest.hexdigest()}")
     print(f"GOODIE_CONTENT {content.hexdigest()}")
     for failure in failures[:40]:

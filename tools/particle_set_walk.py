@@ -8,7 +8,7 @@ shape and how a line is split, ParticleSet.cs (ReadData) the file's order, and P
 descriptor type's Load takes. particle_set_walk_tests.py checks the tables below against that C#, so the two cannot
 drift apart unnoticed.
 
-The reader ignores most of its own failures (reverse-engineering/binary-analysis/tokenarchive-semantics-2026-08-11.md:
+The reader ignores most of its own failures (onslaught-preservation/formats/particle-par.md:
 a missing or malformed number keeps the previous value, an unknown line is skipped). The walk is stricter, so that a
 walk that closes has read every value as written. It refuses (ParticleSetError, with a reason that holds no file text)
   - a line out of ReadData's order, a token the reader does not know, a number its descriptor's type does not read;
@@ -30,7 +30,7 @@ import math
 import re
 import struct
 
-SIGNATURE = "ParticleSystemEd_File_(C)2000_Lost_Toys_Ltd"  # reverse-engineering/asset-formats/particle-par.md
+SIGNATURE = "ParticleSystemEd_File_(C)2000_Lost_Toys_Ltd"  # onslaught-preservation/formats/particle-par.md
 FILE_VERSION = 1.0
 SEPARATOR = "*" * 65
 LINE_BUFFER = 999  # ReadNextToken reads at most this many bytes of a line

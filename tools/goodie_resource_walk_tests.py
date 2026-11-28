@@ -80,6 +80,12 @@ class GoodieWalkTests(unittest.TestCase):
         self.assertEqual(len(candidate) - len("dxtntextures/"), 65)
         self.assertTrue(candidate.endswith("xxxx.aya"))
 
+    def test_negative_counts_are_refused(self):
+        with self.assertRaises(walk.GoodieError):
+            walk.read_goodie(stream(3, walk.IMAGE, texture("x.tga", frames=-1)))
+        with self.assertRaises(walk.GoodieError):
+            walk.read_goodie(stream(8, walk.MODEL, chunk(b"MDAT", struct.pack("<i", -1))))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,8 +179,10 @@ def parse_imposter_set(data: bytes) -> dict:
                         unread.append({"field": "CIMP/tail", "offset": label.payload + CIMP_SIZE,
                                        "length": label.length - CIMP_SIZE})
                 else:
-                    unread.append({"field": "CIMP/tail", "offset": label.payload + CIMP_NAME_OFFSET + CIMP_NAME_SIZE,
-                                   "length": label.length - (CIMP_NAME_OFFSET + CIMP_NAME_SIZE)})
+                    tail_len = label.length - (CIMP_NAME_OFFSET + CIMP_NAME_SIZE)
+                    if tail_len > 0:
+                        unread.append({"field": "CIMP/tail", "offset": label.payload + CIMP_NAME_OFFSET + CIMP_NAME_SIZE,
+                                       "length": tail_len})
         unread.extend(span(row, row.tag) for row in fields if row.tag not in {"CIMP", "IMSH", "VIEW"})
         metadata = view_metadata(data, views)
         if views is not None and metadata["status"] != "parsed":

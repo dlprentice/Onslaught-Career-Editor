@@ -49,6 +49,7 @@ if __name__ == "__main__":
 
 import argparse
 import base64
+import binascii
 import hashlib
 import json
 import math
@@ -97,7 +98,12 @@ def f32_out(value) -> bytes:
         if set(value) != {"f32bits"} or not isinstance(bits, str) or not re.fullmatch(r"[0-9a-fA-F]{8}", bits):
             raise EncodeError("f32bits must be exactly four hex-encoded bytes")
         return bytes.fromhex(bits)
-    out = struct.pack("<f", value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise EncodeError(f"{value!r} is not a finite float32 value")
+    try:
+        out = struct.pack("<f", value)
+    except (OverflowError, struct.error, TypeError) as error:
+        raise EncodeError(f"{value!r} is not a float32 value: {error}") from None
     if struct.unpack("<f", out)[0] != value and not (value == 0 and math.copysign(1, value) < 0):
         raise EncodeError(f"{value!r} is not a float32 value")
     return out
@@ -108,7 +114,12 @@ def blob(data: bytes) -> str:
 
 
 def unblob(text: str) -> bytes:
-    return base64.b64decode(text, validate=True)
+    if not isinstance(text, str):
+        raise EncodeError("base64 blob must be text")
+    try:
+        return base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise EncodeError(f"invalid base64 blob: {error}") from None
 
 
 class Writer:
@@ -135,13 +146,23 @@ class Writer:
             self.f32(v)
 
     def cstring(self, text: str) -> None:
-        data = text.encode("latin-1")
+        if not isinstance(text, str):
+            raise EncodeError("string field must be text")
+        try:
+            data = text.encode("latin-1")
+        except UnicodeEncodeError as error:
+            raise EncodeError(f"string {text!r} is not latin-1: {error}") from None
         if b"\0" in data or len(data) > 255:
             raise EncodeError(f"string {text!r} cannot be written NUL-terminated")
         self.parts.append(data + b"\0")
 
     def lstring(self, text: str, fmt: str = "b") -> None:
-        data = text.encode("latin-1")
+        if not isinstance(text, str):
+            raise EncodeError("string field must be text")
+        try:
+            data = text.encode("latin-1")
+        except UnicodeEncodeError as error:
+            raise EncodeError(f"string {text!r} is not latin-1: {error}") from None
         self.pack(fmt, len(data))
         self.parts.append(data)
 
@@ -380,10 +401,19 @@ def read_world_model(body: bytes) -> dict:
 
 def write_world_body(model: dict) -> bytes:
     """The inverse of read_world_model."""
-    if model.get("format") != MODEL_FORMAT:
+    if not isinstance(model, dict) or model.get("format") != MODEL_FORMAT:
         raise EncodeError(f"not a {MODEL_FORMAT} model")
+    try:
+        return _write_world_body_inner(model)
+    except EncodeError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, wrd.DecodeError) as error:
+        raise EncodeError(f"malformed world model: {error}") from None
+
+
+def _write_world_body_inner(model: dict) -> bytes:
     version = model["version"]
-    if not 43 <= version <= 50:
+    if type(version) is not int or not 43 <= version <= 50:
         raise EncodeError(f"world version {version} outside 43..50 (LoadWorld refuses it)")
     w = Writer()
     w.pack("H", version)
@@ -434,6 +464,8 @@ def write_world_body(model: dict) -> bytes:
             w.floats((x, y))
             w.i32(k)
     im = model["influenceMap"]
+    if im["version"] not in (0, 1):
+        raise EncodeError(f"influence map version {im['version']!r} must be 0 or 1")
     w.pack("H", im["version"])
     nodes, links = unblob(im["nodeBytes"]), unblob(im["linkBytes"])
     if len(nodes) != im["nodes"] * (12 if im["version"] == 0 else 16) or \
@@ -455,6 +487,8 @@ def write_world_body(model: dict) -> bytes:
     w.floats((t["timeLimit"], t["fullScoreTime"], t["percentageScoreTime"], t["scorePercentage"]))
     if 45 <= version < 48:
         lt = model["legacyTimings"]
+        if not isinstance(lt, list) or len(lt) != 5:
+            raise EncodeError("legacyTimings must hold exactly five values")
         w.pack("iii", *lt[:3])
         w.floats(lt[3:])
     if version >= 47:
@@ -601,12 +635,40 @@ def read_retail(path: Path) -> bytes:
         os.close(fd)
 
 
-def level_archives(game: Path) -> dict[int, Path]:
-    folder = next((p for p in game.joinpath("data").iterdir() if p.name.casefold() == "resources"), None) \
-        if game.joinpath("data").is_dir() else None
-    if folder is None:
-        raise SystemExit(f"{game}: no data/resources folder")
-    return {int(m.group(1)): p for p in sorted(folder.iterdir()) if (m := LEVEL_ARCHIVE_RE.match(p.name))}
+def level_archives(game: Path, *, allow_dir_symlinks: bool = True) -> dict[int, Path]:
+    def is_dir(p: Path) -> bool:
+        return p.is_dir() if allow_dir_symlinks else (not p.is_symlink() and p.is_dir())
+
+    try:
+        data_dirs = [p for p in game.iterdir() if p.name.casefold() == "data" and is_dir(p)]
+    except OSError as error:
+        raise EncodeError(f"cannot list selected game folder ({error.strerror or error})") from None
+    if len(data_dirs) > 1:
+        raise EncodeError("ambiguous data folder")
+    if not data_dirs:
+        raise EncodeError("no data/resources folder")
+    try:
+        res_dirs = [p for p in data_dirs[0].iterdir() if p.name.casefold() == "resources" and is_dir(p)]
+    except OSError as error:
+        raise EncodeError(f"cannot list data folder ({error.strerror or error})") from None
+    if len(res_dirs) > 1:
+        raise EncodeError("ambiguous resources folder")
+    if not res_dirs:
+        raise EncodeError("no data/resources folder")
+    found: dict[int, Path] = {}
+    try:
+        entries = sorted(res_dirs[0].iterdir())
+    except OSError as error:
+        raise EncodeError(f"cannot list data/resources folder ({error.strerror or error})") from None
+    for p in entries:
+        m = LEVEL_ARCHIVE_RE.match(p.name)
+        if not m:
+            continue
+        level = int(m.group(1))
+        if level in found:
+            raise EncodeError(f"ambiguous level archive for level {level:03d}")
+        found[level] = p
+    return found
 
 
 def selected_game_root(path: Path) -> Path:
@@ -635,6 +697,8 @@ def add_bundle_file(files: dict, name: str, data: bytes, **metadata) -> None:
 
 def world_names(worlds: dict) -> dict[str, int]:
     """The loose file each body loads from: CWorld::Load's data\\worlds\\world%03d.wrd for its level."""
+    if "realLevel" not in worlds or "RLWD" not in worlds.get("bodies", {}):
+        raise EncodeError("archive WRES/WRLD lacks WDAT or RLWD")
     names = {"RLWD": worlds["realLevel"]}
     if "BSWD" in worlds["bodies"]:
         names["BSWD"] = worlds["baseLevel"]
@@ -668,6 +732,8 @@ def cmd_extract(args) -> int:
     require_stdout(args.stdout, args.out)
     game = selected_game_root(args.game)
     archives = level_archives(game)
+    if args.level not in archives:
+        raise EncodeError(f"no level archive for level {args.level}")
     worlds = level_worlds(b"".join(inflate(read_members(read_retail(archives[args.level])))))
     files = {}
     for tag, level in world_names(worlds).items():
@@ -683,7 +749,12 @@ def cmd_extract(args) -> int:
 def cmd_encode(args) -> int:
     require_stdout(args.stdout, args.out)
     selected_game_root(args.game)
-    body = write_world_body(json.loads(args.model.read_text()))
+    raw = read_model_file(args.model, "model")
+    try:
+        model = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise EncodeError(f"model is not valid UTF-8 JSON: {error}") from None
+    body = write_world_body(model)
     if sys.stdout.buffer.write(body) != len(body):
         raise EncodeError("world-body stdout stream accepted only part of the output")
     sys.stdout.buffer.flush()
@@ -695,13 +766,24 @@ MAX_MODEL_BYTES = 64 << 20  # world_edit_move.py's model ceiling
 
 def read_model_file(path: Path, label: str) -> bytes:
     """A model JSON file as bytes, bounded; its SHA-256 is the identity world_edit_move.py's preview pins."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        size = path.stat().st_size
-        if not 0 < size <= MAX_MODEL_BYTES:
-            raise EncodeError(f"{label}: a model file is 1 byte to {MAX_MODEL_BYTES} bytes")
-        raw = path.read_bytes()
+        fd = os.open(path, flags)
     except OSError as error:
         raise EncodeError(f"{label}: cannot read the model file ({error.strerror or error})") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise EncodeError(f"{label}: the model file is not a regular file")
+        size = info.st_size
+        if not 0 < size <= MAX_MODEL_BYTES:
+            raise EncodeError(f"{label}: a model file is 1 byte to {MAX_MODEL_BYTES} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_MODEL_BYTES + 1)
+    except OSError as error:
+        raise EncodeError(f"{label}: cannot read the model file ({error.strerror or error})") from error
+    finally:
+        os.close(fd)
     if len(raw) != size:
         raise EncodeError(f"{label}: the model file changed while it was read")
     return raw
@@ -796,7 +878,7 @@ def cmd_stage_mod(args) -> int:
     print(f"  mod.json  sha256 {summary['manifestSha256']}")
     print(f"to use it: keep the folder in the CE user folder's mods folder and add mods={args.id} to ce.ini "
           f"(a list is mods=a,b and the later one wins); the build must list world files in its Mods section. "
-          f"CE refuses mods on Windows for now, and keeps them off in replays, recordings, probes, virtual clocks, pilots "
+          f"CE loads mods on Linux and Windows, and keeps them off in replays, recordings, probes, virtual clocks, pilots "
           f"and network sessions.")
     return 0
 
@@ -815,6 +897,8 @@ def cmd_stage(args) -> int:
     require_stdout(args.stdout, args.user)
     game = selected_game_root(args.game)
     archives = level_archives(game)
+    if args.level not in archives:
+        raise EncodeError(f"no level archive for level {args.level}")
     source_path = archives[args.level]
     source = read_retail(source_path)
     worlds = level_worlds(b"".join(inflate(read_members(source))))
@@ -824,11 +908,16 @@ def cmd_stage(args) -> int:
     for tag, level in world_names(worlds).items():
         body = worlds["bodies"][tag]
         if tag == "RLWD" and args.world:
-            data = write_world_body(json.loads(args.world.read_text()))
+            raw_model = read_model_file(args.world, "--world")
+            try:
+                model = json.loads(raw_model.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as error:
+                raise EncodeError(f"--world: the model is not JSON ({error})") from None
+            data = write_world_body(model)
         else:
             data = write_world_body(read_world_model(body))
             if data != body:
-                raise SystemExit(f"{tag}: the encoder did not reproduce the archive's body")
+                raise EncodeError(f"{tag}: the encoder did not reproduce the archive's body")
         add_bundle_file(files, f"data/worlds/world{level:03d}.wrd", data, fromTag=tag,
                         identicalToArchive=data == body)
     shadow = shadow_archive(source)
@@ -846,21 +935,22 @@ def nonempty_path(value: str) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
+    default_game = os.environ.get("BEA_GAME") or None
     v = sub.add_parser("verify")
-    v.add_argument("--game", type=nonempty_path, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ)
+    v.add_argument("--game", type=nonempty_path, default=default_game, required=default_game is None)
     v.add_argument("--verbose", action="store_true")
     e = sub.add_parser("extract")
-    e.add_argument("--game", type=nonempty_path, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ)
+    e.add_argument("--game", type=nonempty_path, default=default_game, required=default_game is None)
     e.add_argument("--level", type=int, required=True)
     e.add_argument("--out", type=nonempty_path, help="legacy: refused; use --stdout")
     e.add_argument("--stdout", action="store_true", help="emit a JSON bundle; choose where stdout goes")
     c = sub.add_parser("encode")
-    c.add_argument("--game", type=nonempty_path, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ)
+    c.add_argument("--game", type=nonempty_path, default=default_game, required=default_game is None)
     c.add_argument("model", type=nonempty_path)
     c.add_argument("out", type=nonempty_path, nargs="?", help="legacy: refused; use --stdout")
     c.add_argument("--stdout", action="store_true", help="emit raw world-body bytes")
     s = sub.add_parser("stage")
-    s.add_argument("--game", type=nonempty_path, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ)
+    s.add_argument("--game", type=nonempty_path, default=default_game, required=default_game is None)
     s.add_argument("--level", type=int, required=True)
     s.add_argument("--user", type=nonempty_path, help="legacy: refused; use --stdout")
     s.add_argument("--stdout", action="store_true", help="emit a JSON bundle; no files are staged")

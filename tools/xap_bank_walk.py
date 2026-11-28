@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Walk the PC sample banks (data/sounds/sounds_<language>_pc.xap) with the layout in
-reverse-engineering/asset-formats/xap-sample-bank.md, decode every sample, and prove the layout accounts for every byte.
+onslaught-preservation/formats/xap-sample-bank.md, decode every sample, and prove the layout accounts for every byte.
 
 Each bank must end exactly where its last sample ends. Every sample's 4-bit IMA ADPCM data is decoded to 16-bit
 mono PCM; the report counts samples, names and decoded seconds per bank (at the game's 44,100 Hz), and pins the banks
@@ -39,6 +39,8 @@ class BankError(ValueError):
 
 def decode_ima(data: bytes, samples: int) -> bytes:
     """IMA ADPCM, four bits per sample, the high nibble of each byte first, from a zero prediction and step index."""
+    if samples < 0 or (samples + 1) // 2 > len(data):
+        raise BankError(f"ADPCM payload of {len(data)} bytes is too short for {samples} samples")
     out = bytearray(2 * samples)
     predicted, index = 0, 0
     for n in range(samples):
@@ -88,10 +90,10 @@ def read_bank(data: bytes) -> tuple[str, list[tuple[str, int, bytes]]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"), help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--pcm-digests", action="store_true", help="print a SHA-256 of every decoded sample")
     args = parser.parse_args(argv)
-    if args.game is None:
+    if args.game is None or not str(args.game):
         parser.error("name the game folder with --game or BEA_GAME")
     banks = sorted((Path(args.game) / "data/sounds").glob("*.xap"))
     if not banks:

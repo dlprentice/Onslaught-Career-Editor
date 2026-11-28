@@ -300,6 +300,8 @@ class OggTests(unittest.TestCase):
                 "first page lacks the beginning-of-stream flag")
         refusal(self, media.walk_ogg, good[:first] + refresh(good[first:first + 5] + b"\x02" + good[first + 6:]),
                 "beginning-of-stream flag after the first page")
+        refusal(self, media.walk_ogg, page(2, -2, 0, [identification()]) + page(0, 0, 1, [comment(), setup_header()])
+                + page(4, 0, 2, [b"\x00"]), "negative granule position")
         refusal(self, media.walk_ogg, good[:first] + page(0, 0, 1, [comment(), b"\x05vorbis"], serial=8),
                 "page belongs to another logical stream")
         refusal(self, media.walk_ogg, good[:first] + page(0, 0, 5, [comment(), b"\x05vorbis"]),
@@ -539,6 +541,9 @@ class BinkTests(unittest.TestCase):
         refusal(self, media.walk_bink, bink_file(frames, first=100), "first frame does not follow the index")
         refusal(self, media.walk_bink, bink_file(frames, last=10), "frame index does not end at the end of the file")
         refusal(self, media.walk_bink, bink_index_backwards(), "frame index is not increasing")
+        overshoot = bytearray(bink_file(frames))
+        struct.pack_into("<I", overshoot, 44 + 12 + 4, len(overshoot) + 100)
+        refusal(self, media.walk_bink, bytes(overshoot), "frame index runs past the file")
         refusal(self, media.walk_bink, bink_file([([b"\x10\x10"], b"")], tracks=2), "audio packet size runs past its frame")
         refusal(self, media.walk_bink, bink_overlong_audio(), "audio packet runs past its frame")
         refusal(self, media.walk_bink, bink_file(frames, largest=1), "largest-frame field disagrees with the index")
@@ -612,6 +617,9 @@ class PngTests(unittest.TestCase):
         refusal(self, media.walk_png, good[:-12], "no end chunk")
         refusal(self, media.walk_png, png_file(colour=6)[:8] + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 5, 0, 0, 0))
                 + png_chunk(b"IEND", b""), "unsupported image header")
+        for depth in (0, 4):
+            refusal(self, media.walk_png, media.PNG_SIGNATURE + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, depth, 2, 0, 0, 0))
+                    + png_chunk(b"IEND", b""), "unsupported image header")
         broken = media.PNG_SIGNATURE + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)) \
             + png_chunk(b"IDAT", b"not deflate") + png_chunk(b"IEND", b"")
         refusal(self, media.walk_png, broken, "image data does not inflate")
@@ -648,7 +656,7 @@ def huffman(kind: int = 0, destination: int = 0, counts: bytes = DC_COUNTS) -> b
 
 class JpegTests(unittest.TestCase):
     def test_markers_and_the_scan_extent(self):
-        data = jpeg_file()
+        data = jpeg_file(scan=b"\x12\x34\xff\x00\x56\xff\xff\xd0\x78")
         walk = media.walk_jpeg(data)
         self.assertEqual(covered(walk, len(data)), len(data))
         self.assertEqual((walk.facts["width"], walk.facts["height"], walk.facts["scans"]), (5, 3, 1))
@@ -803,6 +811,7 @@ def pe_file(*, resource: bool = True, icon_ok: bool = True, symbols: bool = Fals
     optional = bytearray(224)
     struct.pack_into("<H", optional, 0, 0x10B)
     struct.pack_into("<I", optional, 60, headers)
+    struct.pack_into("<I", optional, 92, 16)
     if resource:
         struct.pack_into("<II", optional, 96 + 16, rva, len(rsrc))
     out = bytearray(headers)
@@ -906,6 +915,23 @@ class PeTests(unittest.TestCase):
         self.assertEqual(walk.facts["overlayBytes"], 0)
         self.assertEqual(part_bytes(walk)[("pe/coff-symbols", media.OPAQUE)], 18 + 4)
 
+    def test_minimal_optional_header_without_data_directories(self):
+        headers = 0x200
+        optional = bytearray(96)
+        struct.pack_into("<H", optional, 0, 0x10B)
+        struct.pack_into("<I", optional, 60, headers)
+        struct.pack_into("<I", optional, 92, 0)
+        out = bytearray(headers)
+        out[:2] = b"MZ"
+        struct.pack_into("<I", out, 0x3C, 0x40)
+        out[0x40:0x40 + 24] = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 96, 0)
+        out[0x58:0x58 + 96] = optional
+        out[0x58 + 96:0x58 + 96 + 40] = b".text\0\0\0" + struct.pack("<IIII", 0x200, 0x1000, 0x200, headers) + bytes(16)
+        out += bytes(0x200)
+        walk = media.walk_pe(bytes(out))
+        self.assertEqual(covered(walk, len(out)), len(out))
+        self.assertEqual(walk.facts["resources"], [])
+
     def test_refusals(self):
         good = pe_file()
         refusal(self, media.walk_pe, b"ZM" + good[2:], "no MZ header")
@@ -998,6 +1024,12 @@ class ActiveMimeTests(unittest.TestCase):
         refusal(self, media.walk_active_mime, active_mime(start_field=400)[:100], "compressed stream starts past the file")
         refusal(self, media.walk_active_mime, active_mime()[:50] + b"garbage", "compressed stream does not inflate")
         refusal(self, media.walk_active_mime, active_mime()[:-4], "compressed stream is truncated")
+        limit = media.MAX_ACTIVE_MIME_INFLATED
+        media.MAX_ACTIVE_MIME_INFLATED = 32
+        try:
+            refusal(self, media.walk_active_mime, active_mime(), "compressed stream exceeds size limit")
+        finally:
+            media.MAX_ACTIVE_MIME_INFLATED = limit
 
 
 # --------------------------------------------------------------------------------------------------------------- text
@@ -1052,11 +1084,13 @@ class MarkupTests(unittest.TestCase):
 class ReasonsTests(unittest.TestCase):
     def test_every_refusal_reason_is_reached(self):
         """Run last (by name): every FormatError reason the module can give is given by some test above."""
+        import io
         loader = unittest.TestLoader()
         others = unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
             OggTests, VorbisSetupTests, BinkTests, PngTests, JpegTests, TgaTests, PeTests, ActiveMimeTests, TextTests,
             MarkupTests))
-        unittest.TextTestRunner(stream=open("/dev/null", "w"), verbosity=0).run(others)
+        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(others)
+        self.assertTrue(result.wasSuccessful())
         source = Path(media.__file__).read_text(encoding="utf-8")
         reasons = set(re.findall(r'FormatError\("([^"]+)"\)', source))
         self.assertTrue(reasons)

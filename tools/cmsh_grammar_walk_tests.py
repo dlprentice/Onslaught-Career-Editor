@@ -147,6 +147,21 @@ class WalkTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 walker.main([])
 
+    def test_stream_skip_oob_and_parent_cycle_are_refused(self):
+        slots = collections.defaultdict(collections.Counter)
+        overlong = walker.Stream(b"TEST" + struct.pack("<I", 99), slots)
+        overlong.header("test")
+        with self.assertRaises(walker.GrammarError):
+            overlong.skip()
+        with self.assertRaises(walker.GrammarError):
+            walker.Stream(b"abc", slots).take(-1)
+        cycle_parts = [
+            {"parent": 1, "vhfm": b"\x00", "hori": [((1, 0, 0), (0, 1, 0), (0, 0, 1))], "hpos": [(0.0, 0.0, 0.0)]},
+            {"parent": 0, "vhfm": b"\x00", "hori": [((1, 0, 0), (0, 1, 0), (0, 0, 1))], "hpos": [(0.0, 0.0, 0.0)]},
+        ]
+        with self.assertRaisesRegex(walker.GrammarError, "cycle"):
+            walker.model_space(cycle_parts, 0, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

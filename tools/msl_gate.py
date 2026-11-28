@@ -32,6 +32,7 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
 import msl_compile as mc  # noqa: E402
+import world_resources_decode as wrd  # noqa: E402
 import world_resources_encode as wre  # noqa: E402
 
 # (folder level, script name) -> how the installed source differs from the shipped script. Found by reading each difference: the shipped
@@ -147,37 +148,40 @@ def judge_record(game: Path, read_include, folder_level: int, record: dict) -> t
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--game", required=True, type=Path, help="an installed game folder (read only)")
+    parser.add_argument("--game", required=True, type=wre.nonempty_path, help="an installed game folder (read only)")
     parser.add_argument("--table", action="store_true", help="print one tab-separated row per script")
     parser.add_argument("--level", type=int, help="only the archive of this level")
     args = parser.parse_args(argv)
-    game = wre.selected_game_root(args.game)
-    read_include = mc.includes_from(game)
-    counts: collections.Counter = collections.Counter()
-    failures: list[str] = []
-    seen_stale: set = set()
-    rows = []
-    for level, tag, folder_level, record in scripts_of(game, args.level):
-        status, detail, compiled = judge_record(game, read_include, folder_level, record)
-        key = (folder_level, record["name"])
-        if status == "different" and key in STALE_SOURCES:
-            seen_stale.add(key)
-            description, expected = STALE_SOURCES[key]
-            try:
-                matches = compiled is not None and stale_identity(record, compiled) == expected
-            except (wre.EncodeError, ValueError, TypeError, KeyError, OverflowError):
-                matches = False
-            if matches:
-                status, detail = "stale source", description
-            else:
-                detail = "the pinned stale source comparison changed or could not be checked"
-        elif key in STALE_SOURCES:
-            failures.append(f"{key[0]} {key[1]}: listed as a stale source but it is {status}")
-            seen_stale.add(key)
-        counts[status] += 1
-        rows.append((level, tag, record["name"], status, detail))
-        if status not in ("exact", "exact, assisted", "stale source"):
-            failures.append(f"{level:03d} {tag} {record['name']}: {status}: {detail}")
+    try:
+        game = wre.selected_game_root(args.game)
+        read_include = mc.includes_from(game)
+        counts: collections.Counter = collections.Counter()
+        failures: list[str] = []
+        seen_stale: set = set()
+        rows = []
+        for level, tag, folder_level, record in scripts_of(game, args.level):
+            status, detail, compiled = judge_record(game, read_include, folder_level, record)
+            key = (folder_level, record["name"])
+            if status == "different" and key in STALE_SOURCES:
+                seen_stale.add(key)
+                description, expected = STALE_SOURCES[key]
+                try:
+                    matches = compiled is not None and stale_identity(record, compiled) == expected
+                except (wre.EncodeError, ValueError, TypeError, KeyError, OverflowError):
+                    matches = False
+                if matches:
+                    status, detail = "stale source", description
+                else:
+                    detail = "the pinned stale source comparison changed or could not be checked"
+            elif key in STALE_SOURCES:
+                failures.append(f"{key[0]} {key[1]}: listed as a stale source but it is {status}")
+                seen_stale.add(key)
+            counts[status] += 1
+            rows.append((level, tag, record["name"], status, detail))
+            if status not in ("exact", "exact, assisted", "stale source"):
+                failures.append(f"{level:03d} {tag} {record['name']}: {status}: {detail}")
+    except (wre.EncodeError, wrd.DecodeError, OSError) as error:
+        raise SystemExit(f"msl gate: {error}") from None
     if not rows:
         failures.append("no compiled scripts were found to compare: choose a game folder whose data/resources holds level archives")
     if args.level is None:

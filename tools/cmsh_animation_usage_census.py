@@ -1441,11 +1441,11 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
     membership = _level_mesh_membership(resource_root, parsed)
     calls = _animation_calls(script_root)
     world_instances = _world_instance_join(data_root, parsed, membership, calls)
-    scripts = sorted(script_root.rglob("*.msl"), key=lambda item: item.as_posix().casefold())
+    scripts = sorted(script_root.rglob("*.msl", case_sensitive=False), key=lambda item: item.as_posix().casefold())
     numeric_archives = sorted(
         (
             path
-            for path in resource_root.glob("*_res_PC.aya")
+            for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
             if path.name.split("_", 1)[0].isdigit()
         ),
         key=lambda item: item.name.casefold(),
@@ -1497,7 +1497,7 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
 
 def _output_is_ignored(path: Path) -> bool:
     candidate = os.path.normcase(os.path.abspath(path))
-    for root in (ROOT / "local-lab", ROOT / ".artifacts"):
+    for root in (ROOT / "local-data", ROOT / "local-lab", ROOT / ".artifacts"):
         allowed = os.path.normcase(os.path.abspath(root))
         try:
             if os.path.commonpath((candidate, allowed)) == allowed:
@@ -1515,7 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     output = Path(os.path.abspath(args.json_out))
     if not _output_is_ignored(output):
-        parser.error("--json-out must be under a local-lab or .artifacts directory")
+        parser.error("--json-out must be under a local-data, local-lab, or .artifacts directory")
     data_root = Path(os.path.abspath(args.data_root))
     mirror_index = Path(os.path.abspath(args.mirror_index)) if args.mirror_index else None
     protected = [data_root] + ([mirror_index] if mirror_index is not None else [])

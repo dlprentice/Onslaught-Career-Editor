@@ -117,8 +117,8 @@ TOKEN = re.compile(r"""
 """, re.VERBOSE)
 
 
-def lex(text: str) -> list[Token]:
-    tokens, line, at = [], 0, 0
+def lex(text: str, *, start_line: int = 0) -> list[Token]:
+    tokens, line, at = [], start_line, 0
     while at < len(text):
         m = TOKEN.match(text, at)
         if not m:
@@ -140,11 +140,11 @@ def preprocess(source: str, read_include: Callable[[str], str]) -> tuple[list[To
     """The source's tokens with its #include and #define lines applied, and the text they index. Lines count in the main source only."""
     defines: dict[str, list[Token]] = {}
 
-    def define_from(text: str) -> None:
-        for raw in text.split("\n"):
+    def define_from(text: str, start_line: int = 0) -> None:
+        for offset, raw in enumerate(text.split("\n")):
             m = re.match(rf"{BLANK}*#{BLANK}*define{BLANK}+([A-Za-z_][A-Za-z_0-9]*)(.*)$", raw)
             if m:
-                defines[m.group(1)] = lex(re.sub(r"//.*", "", m.group(2)))
+                defines[m.group(1)] = lex(m.group(2), start_line=start_line + offset)
 
     def read_included(path: str) -> str:
         try:
@@ -154,29 +154,29 @@ def preprocess(source: str, read_include: Callable[[str], str]) -> tuple[list[To
             return text
         except CompileError:
             raise
-        except Exception:  # noqa: BLE001 - a reader that fails any other way is a header that cannot be read; no system text, so both compilers say the same
+        except Exception:  # noqa: BLE001 - a reader that fails any other way is a header that cannot be read; no system text
             raise CompileError(f"the included file {path} could not be read") from None
 
     body: list[str] = []
     include_count = 0
     include_chars = 0
-    for raw in source.split("\n"):
+    for line_no, raw in enumerate(source.split("\n")):
         m = re.match(rf"{BLANK}*#{BLANK}*include{BLANK}+([^ \t\r\f\v]+)", raw)
         if m:
             include_count += 1
             if include_count > MAX_INCLUDES:
-                raise CompileError(f"the #include count exceeds {MAX_INCLUDES:,}")
+                raise CompileError(f"the #include count exceeds {MAX_INCLUDES:,}", line_no)
             included = read_included(m.group(1))
             header_chars = len(included)
             if header_chars > MAX_SOURCE:
-                raise CompileError(f"an included file exceeds {MAX_SOURCE:,} characters")
+                raise CompileError(f"an included file exceeds {MAX_SOURCE:,} characters", line_no)
             include_chars += header_chars
             if include_chars > MAX_INCLUDE_CHARS:
-                raise CompileError(f"included files together exceed {MAX_INCLUDE_CHARS:,} characters")
+                raise CompileError(f"included files together exceed {MAX_INCLUDE_CHARS:,} characters", line_no)
             define_from(included)
             body.append("")  # the line stays, so the lines after it keep their numbers
         elif re.match(rf"{BLANK}*#{BLANK}*define(?![A-Za-z0-9_])", raw):
-            define_from(raw)
+            define_from(raw, start_line=line_no)
             body.append("")
         else:
             body.append(raw)

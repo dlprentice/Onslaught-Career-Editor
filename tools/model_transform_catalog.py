@@ -329,7 +329,7 @@ def _report_for(paths: list[Path]) -> tuple[dict[str, Any], list[tuple[Path, tup
             "coverage": "root CMSH only; nested mesh siblings are counted as candidates, not parsed",
             "nameInterpretation": "UTF-8 decoding only when bounded bytes are valid; empty and invalid names are not "
                                   "invented or replacement-decoded; the game's display encoding is not established",
-            "evidence": "reverse-engineering/asset-formats/cmsh-animation-keys.md; "
+            "evidence": "onslaught-preservation/formats/cmsh-animation-keys.md; "
                         "onslaught-decomp CMeshPart::BuildCache @004b1a40 and "
                         "CMeshPart::EvaluateAnimatedTransform @004b5330",
         },

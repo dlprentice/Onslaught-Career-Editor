@@ -39,6 +39,12 @@ class BankTests(unittest.TestCase):
         loud = walker.decode_ima(bytes([0x77] * 400), 800)
         self.assertEqual(max(struct.unpack(f"<{800}h", loud)), 32767)
 
+    def test_decode_ima_refuses_negative_or_truncated_input(self):
+        with self.assertRaises(walker.BankError):
+            walker.decode_ima(b"\x00", -1)
+        with self.assertRaises(walker.BankError):
+            walker.decode_ima(b"\x00", 4)
+
 
 if __name__ == "__main__":
     unittest.main()

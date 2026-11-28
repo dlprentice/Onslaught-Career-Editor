@@ -438,9 +438,9 @@ def mutate_supported_u32(
     # Re-derive all classifications and field identities from bytes so a caller
     # cannot relabel an UNKNOWN or variable-width span as an admitted u32.
     parsed = parse_config(encode_config(parsed))
-    if not 0 <= record_index < len(parsed.records):
-        raise BattleEngineConfigError(f"record index {record_index} is out of range")
-    if not 0 <= bits <= 0xFFFFFFFF:
+    if type(record_index) is not int or not 0 <= record_index < len(parsed.records):
+        raise BattleEngineConfigError(f"record index {record_index!r} is out of range")
+    if type(bits) is not int or not 0 <= bits <= 0xFFFFFFFF:
         raise BattleEngineConfigError(f"bits {bits!r} do not fit u32")
 
     record = parsed.records[record_index]

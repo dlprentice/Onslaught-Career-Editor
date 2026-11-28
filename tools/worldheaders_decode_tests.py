@@ -270,6 +270,14 @@ class MetadataCliTests(unittest.TestCase):
             self.assertEqual("unparsed-configuration-input", report["records"][0]["configurations"][0]["resolution"])
             self.assertNotIn(temporary, proc.stdout)
 
+    def test_empty_bea_game_env_is_refused(self) -> None:
+        import os
+        env = {**os.environ, "BEA_GAME": ""}
+        proc = subprocess.run([sys.executable, str(Path(headers.__file__)), "--self-test"],
+                              capture_output=True, text=True, timeout=15, env=env)
+        self.assertEqual(2, proc.returncode)
+        self.assertIn("BEA_GAME", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

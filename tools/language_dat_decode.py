@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """
-Decode BEA language tables: game/data/language/*.dat
+Decode BEA language tables: <game>/data/language/*.dat
 
 These are loaded by CText__Init (0x004f21f0) from data/LANGUAGE/<lang>.DAT.
 
-Retail files in this repo are v3:
+Retail files are v3:
 - u32 magic      = 0xFFFFFFBB
-- u32 ver_flags  = 3 (high bit currently unused in shipped .dat)
+- u32 ver_flags  = 3 (high bit = mHasIDNames, unused in shipped .dat)
 - u32 count      = 2571
 - entries[count] = 0x0C bytes each:
     u32 text_id
@@ -18,7 +18,7 @@ Retail files in this repo are v3:
 - Audio C-string pool header+data (used when audio_off_bytes != 0xFFFFFFFF)
 
 This tool can optionally correlate IDs to token names using:
-  game/data/MissionScripts/text/text.stf
+  <game>/data/MissionScripts/text/text.stf
 """
 
 from __future__ import annotations
@@ -46,22 +46,24 @@ def _i32(data: bytes, off: int) -> int:
     return struct.unpack_from("<i", data, off)[0]
 
 
-def _read_utf16z(data: bytes, off_bytes: int, max_chars: int = 8192) -> str:
-    out: list[str] = []
+def _read_utf16z(data: bytes, off_bytes: int, max_chars: int = 8192, *, end_bytes: int | None = None) -> str:
+    limit = len(data) if end_bytes is None else min(len(data), end_bytes)
+    end = off_bytes
     for i in range(max_chars):
-        if off_bytes + i * 2 + 1 >= len(data):
+        pos = off_bytes + i * 2
+        if pos + 1 >= limit:
             break
-        ch = struct.unpack_from("<H", data, off_bytes + i * 2)[0]
-        if ch == 0:
+        if data[pos] == 0 and data[pos + 1] == 0:
             break
-        out.append(chr(ch))
-    return "".join(out)
+        end = pos + 2
+    return data[off_bytes:end].decode("utf-16-le", errors="replace")
 
 
-def _read_asciiz(data: bytes, off_bytes: int, max_len: int = 512) -> str:
+def _read_asciiz(data: bytes, off_bytes: int, max_len: int = 512, *, end_bytes: int | None = None) -> str:
+    limit = len(data) if end_bytes is None else min(len(data), end_bytes)
     out: list[str] = []
     for i in range(max_len):
-        if off_bytes + i >= len(data):
+        if off_bytes + i >= limit:
             break
         b = data[off_bytes + i]
         if b == 0:
@@ -166,9 +168,9 @@ def parse_text_stf(path: Path) -> dict[int, str]:
 
 
 def parse_text_stf_bytes(data: bytes) -> dict[int, str]:
-    """Parse an already-admitted byte snapshot with the same text decoding as Path.read_text."""
+    """Parse an already-admitted byte snapshot as UTF-8 text."""
     id_to_name: dict[int, str] = {}
-    with io.TextIOWrapper(io.BytesIO(data), errors="replace") as stream:
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as stream:
         lines = stream.read().splitlines()
     for line in lines:
         m = _STF_DEFINE_RE.match(line.strip())
@@ -207,10 +209,24 @@ def entry_record(
     *,
     id_to_name: dict[int, str] | None = None,
 ) -> dict[str, object]:
-    text = _read_utf16z(data, lang.text_pool_off + entry.text_off_words * 2)
+    text_pool_end = lang.text_pool_off + lang.uvar7
+    text_off = lang.text_pool_off + entry.text_off_words * 2
+    if text_off < lang.text_pool_off or text_off >= text_pool_end:
+        raise ValueError(
+            f"{lang.path}: text offset 0x{entry.text_off_words:X} words for id 0x{entry.text_id:08X} lies outside text pool"
+        )
+    text = _read_utf16z(data, text_off, end_bytes=text_pool_end)
     audio = None
     if entry.audio_off_bytes != 0xFFFFFFFF:
-        audio = _read_asciiz(data, lang.audio_pool_off + entry.audio_off_bytes)
+        if entry.audio_off_bytes >= lang.audio_pool_size:
+            raise ValueError(
+                f"{lang.path}: audio offset 0x{entry.audio_off_bytes:X} for id 0x{entry.text_id:08X} lies outside audio pool"
+            )
+        audio = _read_asciiz(
+            data,
+            lang.audio_pool_off + entry.audio_off_bytes,
+            end_bytes=lang.audio_pool_off + lang.audio_pool_size,
+        )
     return {
         "id": entry.text_id,
         "hex": f"0x{entry.text_id:08X}",
@@ -224,23 +240,24 @@ def entry_record(
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("path", type=Path, help="Path to language .dat (e.g. game/data/language/english.dat)")
+    ap.add_argument("path", type=Path, help="Path to language .dat (e.g. <game>/data/language/english.dat)")
     ap.add_argument(
         "--stf",
         type=Path,
-        default=Path("game/data/MissionScripts/text/text.stf"),
-        help="Optional text.stf to map numeric IDs to token names (default: game/data/MissionScripts/text/text.stf)",
+        default=Path("data/MissionScripts/text/text.stf"),
+        help="Optional text.stf to map numeric IDs to token names (default: data/MissionScripts/text/text.stf)",
     )
     ap.add_argument("--no-stf", action="store_true", help="Do not load text.stf name mapping")
     ap.add_argument("--id", dest="ids", action="append", default=[], help="Filter by numeric text_id (decimal or 0xHEX)")
     ap.add_argument("--name", dest="names", action="append", default=[], help="Filter by token name from text.stf")
     ap.add_argument("--only-audio", action="store_true", help="Only show entries that have an audio name")
-    ap.add_argument("--dump-tsv", action="store_true", help="Dump as TSV: id, hex, name, audio, text")
-    ap.add_argument("--dump-json", action="store_true", help="Dump filtered entries as JSON")
+    fmt_group = ap.add_mutually_exclusive_group()
+    fmt_group.add_argument("--dump-tsv", action="store_true", help="Dump as TSV: id, hex, name, audio, text")
+    fmt_group.add_argument("--dump-json", action="store_true", help="Dump filtered entries as JSON")
     args = ap.parse_args(argv)
 
-    lang = parse_lang_dat(args.path)
     data = args.path.read_bytes()
+    lang = parse_lang_dat_bytes(data, path=args.path)
     id_to_name: dict[int, str] = {}
     name_to_id: dict[str, int] = {}
     if not args.no_stf and args.stf.exists():
@@ -263,7 +280,7 @@ def main(argv: list[str]) -> int:
 
     if not args.dump_tsv and not args.dump_json:
         print(f"path: {lang.path}")
-        print(f"size: 0x{lang.path.stat().st_size:X} ({lang.path.stat().st_size} bytes)")
+        print(f"size: 0x{len(data):X} ({len(data)} bytes)")
         print(f"magic: 0x{MAGIC_V3:08X} ver={lang.ver} wide_flag={lang.wide_flag}")
         print(f"count: {lang.count}")
         print(f"entries: off=0x0C size=0x{lang.count * ENTRY_SIZE:X}")
@@ -281,7 +298,7 @@ def main(argv: list[str]) -> int:
 
     for e in _iter_entries_filtered(lang, ids=ids, only_audio=args.only_audio):
         row = entry_record(lang, data, e, id_to_name=id_to_name)
-        text = row["text"]
+        text = str(row["text"])
         audio = row["audio"]
         name = row["name"]
 
@@ -289,9 +306,9 @@ def main(argv: list[str]) -> int:
             print(
                 "{id}\t0x{id:08X}\t{name}\t{audio}\t{text}".format(
                     id=e.text_id,
-                    name=name or "",
-                    audio=audio or "",
-                    text=text.replace("\t", "\\t").replace("\n", "\\n"),
+                    name=str(name or "").replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n"),
+                    audio=str(audio or "").replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n"),
+                    text=text.replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n"),
                 )
             )
         elif args.dump_json:
@@ -304,7 +321,7 @@ def main(argv: list[str]) -> int:
     if args.dump_json:
         payload = {
             "path": str(lang.path),
-            "size": lang.path.stat().st_size,
+            "size": len(data),
             "ver": lang.ver,
             "wide_flag": lang.wide_flag,
             "count": lang.count,

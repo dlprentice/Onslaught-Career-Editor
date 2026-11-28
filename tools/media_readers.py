@@ -368,6 +368,8 @@ def walk_ogg(data: bytes) -> Walk:
                 open_packet = True
         walk.add(segment_start, end - segment_start, DECODED if audio_from is None else OPAQUE,
                  "ogg/vorbis-headers" if audio_from is None else "ogg/audio-packets")
+        if page_granule < -1:
+            raise FormatError("negative granule position")
         if page_granule != -1:
             granule = page_granule
         last_flags = flags
@@ -431,6 +433,8 @@ def walk_bink(data: bytes) -> Walk:
     for number in range(frames):
         start, end = offsets[number] & ~1, offsets[number + 1] & ~1
         keyframes += offsets[number] & 1
+        if end > len(data):
+            raise FormatError("frame index runs past the file")
         if end <= start:
             raise FormatError("frame index is not increasing")
         biggest = max(biggest, end - start)
@@ -459,6 +463,8 @@ def walk_bink(data: bytes) -> Walk:
 # ---------------------------------------------------------------------------------------------------------------- PNG
 PNG_SIGNATURE = bytes((137, 80, 78, 71, 13, 10, 26, 10))
 PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+MAX_PNG_INFLATED = 256 << 20
 _ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 
 
@@ -511,15 +517,20 @@ def walk_png(data: bytes) -> Walk:
     if not ended:
         raise FormatError("no end chunk")
     width, height, depth, colour, compression, filtering, interlace = header
-    if colour not in PNG_CHANNELS or compression or filtering or interlace > 1 or not width or not height:
+    if (colour not in PNG_CHANNELS or depth not in PNG_DEPTHS[colour]
+            or compression or filtering or interlace > 1 or not width or not height):
         raise FormatError("unsupported image header")
-    try:
-        pixels = zlib.decompress(bytes(idat))
-    except zlib.error as error:
-        raise FormatError("image data does not inflate") from error
     bits = depth * PNG_CHANNELS[colour]
     passes = _png_rows(width, height, bits, interlace)
-    if len(pixels) != sum(rows * (size + 1) for rows, size in passes):
+    expected_bytes = sum(rows * (size + 1) for rows, size in passes)
+    if expected_bytes > MAX_PNG_INFLATED:
+        raise FormatError("inflated image data has the wrong size")
+    inflater = zlib.decompressobj()
+    try:
+        pixels = inflater.decompress(bytes(idat), expected_bytes + 1)
+    except zlib.error as error:
+        raise FormatError("image data does not inflate") from error
+    if not inflater.eof or inflater.unconsumed_tail or len(pixels) != expected_bytes:
         raise FormatError("inflated image data has the wrong size")
     at = 0
     for rows, size in passes:
@@ -661,9 +672,14 @@ def walk_jpeg(data: bytes) -> Walk:
                 at = data.find(b"\xff", position)
                 if at < 0 or at + 1 >= len(data):
                     raise FormatError("entropy-coded data runs past the file")
-                following = data[at + 1]
-                if following == 0 or 0xD0 <= following <= 0xD7:
-                    position = at + 2
+                marker_pos = at + 1
+                while marker_pos < len(data) and data[marker_pos] == 0xFF:
+                    marker_pos += 1
+                if marker_pos >= len(data):
+                    raise FormatError("entropy-coded data runs past the file")
+                following = data[marker_pos]
+                if (following == 0 and marker_pos == at + 1) or 0xD0 <= following <= 0xD7:
+                    position = marker_pos + 1
                     continue
                 position = at
                 break
@@ -751,15 +767,19 @@ def walk_pe(data: bytes) -> Walk:
         raise FormatError("section table runs past the file")
     (magic,) = struct.unpack_from("<H", data, optional)
     if magic == 0x10B:
-        directories = optional + 96
-        (headers_size,) = struct.unpack_from("<I", data, optional + 60)
+        dir_offset, num_dirs_offset = 96, 92
     elif magic == 0x20B:
-        directories = optional + 112
-        (headers_size,) = struct.unpack_from("<I", data, optional + 60)
+        dir_offset, num_dirs_offset = 112, 108
     else:
         raise FormatError("unknown optional header")
-    (rsrc_rva, rsrc_size) = struct.unpack_from("<II", data, directories + 2 * 8)
-    (cert_at, cert_size) = struct.unpack_from("<II", data, directories + 4 * 8)
+    if optional_size < dir_offset:
+        raise FormatError("section table runs past the file")
+    (headers_size,) = struct.unpack_from("<I", data, optional + 60)
+    (num_dirs,) = struct.unpack_from("<I", data, optional + num_dirs_offset)
+    directories = optional + dir_offset
+    available_dirs = min(num_dirs, (optional_size - dir_offset) // 8)
+    (rsrc_rva, rsrc_size) = struct.unpack_from("<II", data, directories + 2 * 8) if available_dirs > 2 else (0, 0)
+    (cert_at, cert_size) = struct.unpack_from("<II", data, directories + 4 * 8) if available_dirs > 4 else (0, 0)
     if headers_size > len(data):
         raise FormatError("headers run past the file")
     if headers_size < table_end:
@@ -900,6 +920,7 @@ def _frame_gaps(walk: Walk, start: int, end: int, part: str) -> None:
 
 # ---------------------------------------------------------------------------------------------------------- ActiveMime
 ACTIVE_MIME_MAGIC = b"ActiveMime"
+MAX_ACTIVE_MIME_INFLATED = 64 << 20
 
 
 def walk_active_mime(data: bytes) -> Walk:
@@ -919,9 +940,11 @@ def walk_active_mime(data: bytes) -> Walk:
         raise FormatError("compressed stream starts past the file")
     inflater = zlib.decompressobj()
     try:
-        inflated = inflater.decompress(data[start:])
+        inflated = inflater.decompress(data[start:], MAX_ACTIVE_MIME_INFLATED + 1)
     except zlib.error as error:
         raise FormatError("compressed stream does not inflate") from error
+    if len(inflated) > MAX_ACTIVE_MIME_INFLATED or inflater.unconsumed_tail:
+        raise FormatError("compressed stream exceeds size limit")
     if not inflater.eof:
         raise FormatError("compressed stream is truncated")
     walk.add(0, start, DECODED, "mso/header")

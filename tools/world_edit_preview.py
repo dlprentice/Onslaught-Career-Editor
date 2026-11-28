@@ -270,7 +270,7 @@ def preview_bytes(baseline: bytes, model_json: bytes, *, baseline_sha256=None, m
     except PreviewError:
         raise
     except (decoder.DecodeError, encoder.EncodeError, KeyError, TypeError, ValueError, IndexError, OverflowError,
-            struct.error, RecursionError) as error:
+            AttributeError, struct.error, RecursionError) as error:
         raise PreviewError(f"world-model-cannot-be-encoded-or-read: {type(error).__name__}") from error
     same_length = len(baseline) == len(candidate_body)
     first = next((i for i, (a, b) in enumerate(zip(baseline, candidate_body)) if a != b), None)

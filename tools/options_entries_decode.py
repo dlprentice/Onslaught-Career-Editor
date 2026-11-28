@@ -9,7 +9,7 @@ Steam build nuance (verified in BEA.exe):
 - `CCareer__Load` @ 0x00421200 loads `defaultoptions.bea` with `flag=0`, which applies these entries + the 0x56-byte tail snapshot.
 - Loading a `.bes` career save uses `CCareer::Load(flag=1)`, which does NOT apply the options entries/tail (global options persist).
 
-See: reverse-engineering/save-file/save-format.md (Region 3: Options Block + Tail)
+See: onslaught-preservation/formats/save-format.md (Region 3: Options Block + Tail)
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ ENTRY_SIZE = 0x20
 BASE_SIZE = OPTIONS_START + TAIL_SIZE  # 0x2514
 
 # Entry ID -> semantic action name (retail Steam BEA.exe, Feb 2026).
-# Source-of-truth: reverse-engineering/binary-analysis/functions/Controller.cpp/ControlBindings.md
+# Source-of-truth: onslaught-preservation/formats/save-format.md & onslaught-decomp Controller.cpp
 ENTRY_NAMES: dict[int, str] = {
     0x1F: "Movement: Forward",
     0x20: "Movement: Backward",
