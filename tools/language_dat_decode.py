@@ -100,7 +100,7 @@ class LangDat:
 
 
 def parse_lang_dat(path: Path) -> LangDat:
-    return parse_lang_dat_bytes(path.read_bytes(), path=path)
+    return parse_lang_dat_bytes(_read_regular_bounded_value(path), path=path)
 
 
 def parse_lang_dat_bytes(data: bytes, *, path: Path = Path("<bytes>")) -> LangDat:
@@ -168,7 +168,7 @@ _STF_DEFINE_RE = re.compile(r"^#define\s+(\S+)\s+(\d+)\s*$")
 
 
 def parse_text_stf(path: Path) -> dict[int, str]:
-    return parse_text_stf_bytes(path.read_bytes())
+    return parse_text_stf_bytes(_read_regular_bounded_value(path))
 
 
 def parse_text_stf_bytes(data: bytes) -> dict[int, str]:
@@ -267,17 +267,17 @@ def _has_traversal_or_reparse(path: Path, *, allow_missing_tail: bool = False) -
     return False
 
 
-def _read_regular_bounded(path: Path, max_bytes: int | None = None) -> bytes:
+def _read_regular_bounded_value(path: Path, max_bytes: int | None = None) -> bytes:
     """Read a regular file once without following ancestor/leaf symlinks or '..' traversal, within max_bytes."""
     if max_bytes is None:
         max_bytes = MAX_INPUT_BYTES
     raw = Path(path)
     if ".." in raw.parts:
-        raise SystemExit(f"{path}: parent directory traversal is not allowed")
+        raise ValueError(f"{path}: parent directory traversal is not allowed")
     abs_path = Path(os.path.abspath(raw))
     parts = abs_path.parts
     if len(parts) < 2:
-        raise SystemExit(f"{path}: not a regular file")
+        raise ValueError(f"{path}: not a regular file")
     if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
         dir_flags = (
             os.O_RDONLY
@@ -306,28 +306,38 @@ def _read_regular_bounded(path: Path, max_bytes: int | None = None) -> bytes:
         except OSError as error:
             if current_fd is not None:
                 os.close(current_fd)
-            raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+            raise ValueError(f"{path}: cannot open ({error.strerror or error})") from None
     else:
         if _has_traversal_or_reparse(abs_path):
-            raise SystemExit(f"{path}: symlink or reparse component is not allowed")
+            raise ValueError(f"{path}: symlink or reparse component is not allowed")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             fd = os.open(abs_path, flags)
         except OSError as error:
-            raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+            raise ValueError(f"{path}: cannot open ({error.strerror or error})") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise SystemExit(f"{path}: not a regular file")
+            raise ValueError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise ValueError(f"{path}: exceeds {max_bytes}-byte limit")
         with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(max_bytes + 1)
     except OSError as error:
-        raise SystemExit(f"{path}: cannot read ({error.strerror or error})") from None
+        raise ValueError(f"{path}: cannot read ({error.strerror or error})") from None
     finally:
         os.close(fd)
     if len(data) > max_bytes:
-        raise SystemExit(f"{path}: exceeds {max_bytes}-byte limit")
+        raise ValueError(f"{path}: exceeds {max_bytes}-byte limit")
     return data
+
+
+def _read_regular_bounded(path: Path, max_bytes: int | None = None) -> bytes:
+    """CLI wrapper around _read_regular_bounded_value raising SystemExit on refusal."""
+    try:
+        return _read_regular_bounded_value(path, max_bytes=max_bytes)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
 
 
 def main(argv: list[str]) -> int:

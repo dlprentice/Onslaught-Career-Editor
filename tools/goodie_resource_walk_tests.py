@@ -91,6 +91,37 @@ class GoodieWalkTests(unittest.TestCase):
             walk.main(["--game", ""])
         self.assertEqual(caught.exception.code, 2)
 
+    def test_cli_refuses_symlinks_traversal_and_matches_uppercase_dirs(self):
+        import contextlib
+        import io
+        import tempfile
+        import zlib
+        from pathlib import Path
+
+        z = zlib.compress(stream(3, walk.IMAGE, texture("goodies\\ca_x.tga")))
+        aya = struct.pack("<I", len(z)) + z
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            res_dir = real_game / "DATA" / "RESOURCES"
+            dxtn_dir = res_dir / "DXTNTEXTURES"
+            dxtn_dir.mkdir(parents=True)
+            (res_dir / "GOODIE_3_RES_PC.AYA").write_bytes(aya)
+            (dxtn_dir / "GOODIES%CA_X.TGA(0)A8R8G8B8.AYA").write_bytes(b"")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = walk.main(["--game", str(real_game)])
+            self.assertEqual(0, rc)
+            self.assertIn("GOODIE_WALK: 1 of 1 archives clean", out.getvalue())
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                err = io.StringIO()
+                with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, walk.main(["--game", str(bad_game)]))
+
 
 if __name__ == "__main__":
     unittest.main()

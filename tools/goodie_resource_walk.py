@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -28,6 +29,7 @@ TYPE_NAMES = {IMAGE: "image", MODEL: "model", VIDEO: "video", LEVEL: "level"}
 TEXTURE_RECORD = 344
 FORMATS = ("UNKNOWN", "A1R5G5B5", "A4R4G4B4", "X8R8G8B8", "A8R8G8B8", "R5G6B5", "DXT1", "DXT2", "DXT4", "V8U8", "Q8W8V8U8")
 MESH_REFERENCE = 309
+MAX_GOODIE_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 
 class GoodieError(ValueError):
@@ -207,6 +209,94 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_GOODIE_ARCHIVE_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise GoodieError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise GoodieError(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise GoodieError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise GoodieError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise GoodieError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GoodieError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise GoodieError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise GoodieError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise GoodieError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
+def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
+    current = root
+    for part in components:
+        wanted = part.lower()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.lower() == wanted]
+        except OSError as error:
+            raise GoodieError(f"{current}: cannot list directory ({error.strerror or error})") from None
+        if len(matches) > 1:
+            names = ", ".join(sorted(entry.name for entry in matches))
+            raise GoodieError(f"ambiguous case-colliding directory under {current}: {names}")
+        if not matches:
+            return None
+        entry = matches[0]
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            raise GoodieError(f"{entry.path}: expected a regular directory")
+        current = Path(entry.path)
+    return current
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
@@ -214,29 +304,69 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    resources = Path(args.game) / "data" / "resources"
-    matched_files = []
-    for path in resources.glob("goodie_*_res_PC.aya", case_sensitive=False):
-        if path.is_symlink() or not path.is_file():
-            continue
-        m = re.search(r"goodie_(\d+)_", path.name, re.IGNORECASE)
-        if m:
-            matched_files.append((int(m.group(1)), path))
+    raw_game = Path(args.game)
+    if _has_traversal_or_reparse(raw_game):
+        print(f"game folder must not contain symlinks or '..' traversal: {args.game}", file=sys.stderr)
+        return 2
+    game_dir = Path(os.path.abspath(raw_game))
+    try:
+        game_info = os.lstat(game_dir)
+    except OSError as error:
+        print(f"cannot inspect game folder {args.game}: {error.strerror or error}", file=sys.stderr)
+        return 2
+    if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
+        print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
+        return 2
+    matched_files: list[tuple[int, Path]] = []
+    shelf: dict[str, Path] = {}
+    videos: set[str] = set()
+    try:
+        resources = _resolve_subdir_ci(game_dir, "data", "resources")
+        if resources is not None:
+            with os.scandir(resources) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    m = re.fullmatch(r"goodie_(\d+)_res_pc\.aya", entry.name, re.IGNORECASE)
+                    if m:
+                        matched_files.append((int(m.group(1)), Path(entry.path)))
+            for folder in ("dxtntextures", "textures", "meshes"):
+                folder_dir = _resolve_subdir_ci(resources, folder)
+                if folder_dir is None:
+                    continue
+                with os.scandir(folder_dir) as entries:
+                    for entry in entries:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.name.lower().endswith(".aya"):
+                            shelf[f"{folder}/{entry.name}".lower()] = Path(entry.path)
+        video_root = _resolve_subdir_ci(game_dir, "data", "video")
+        if video_root is not None:
+            for root_dir, dirnames, filenames in os.walk(video_root, followlinks=False):
+                root_path = Path(root_dir)
+                dirnames[:] = sorted(d for d in dirnames if not (root_path / d).is_symlink())
+                for fname in filenames:
+                    if not fname.lower().endswith(".vid"):
+                        continue
+                    candidate = root_path / fname
+                    if not candidate.is_symlink() and candidate.is_file():
+                        videos.add(candidate.relative_to(video_root).as_posix().lower()[:-4])
+    except GoodieError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     matched_files.sort(key=lambda pair: (pair[0], pair[1].name.lower()))
     if not matched_files:
         print(f"no Goodie resources under {args.game}", file=sys.stderr)
         return 2
-    shelf = {p.relative_to(resources).as_posix().lower(): p for folder in ("dxtntextures", "textures", "meshes")
-             for p in (resources / folder).glob("*.aya", case_sensitive=False)
-             if not p.is_symlink() and p.is_file()}
-    video_root = Path(args.game) / "data" / "video"
-    videos = {p.relative_to(video_root).as_posix().lower()[:-4]
-              for p in video_root.rglob("*.vid", case_sensitive=False)
-              if not p.is_symlink() and p.is_file()} if not video_root.is_symlink() and video_root.is_dir() else set()
     digest, content, failures, failed_archives, tally = hashlib.sha256(), hashlib.sha256(), [], set(), {}
     references = set()
     for expected, path in matched_files:
-        raw = path.read_bytes()
+        try:
+            raw = _read_regular_bounded(path)
+        except GoodieError as error:
+            failures.append(f"{path.name}: {error}")
+            failed_archives.add(path.name)
+            continue
         digest.update(f"{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
         before_failures = len(failures)
         try:

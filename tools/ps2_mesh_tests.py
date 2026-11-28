@@ -494,6 +494,54 @@ class CommandLineTests(unittest.TestCase):
             with self.assertRaisesRegex(pm.Ps2MeshError, "not an extracted level archive"):
                 pm.main(["convert", str(junk), "x", "--out", str(Path(tmp) / "o")])
 
+    def test_census_refuses_symlink_or_traversal_game_and_matches_mixed_case_dirs(self):
+        import json
+        import zlib
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            member_path = root / "m.bin"
+            member_bytes = ArchiveTests().member()
+            member_path.write_bytes(member_bytes)
+            pc_stream = pm.convert_member_mesh(member_bytes, "fenrir-test.msh")
+            z = zlib.compress(pc_stream)
+            pc_aya = struct.pack("<I", len(z)) + z
+
+            real_game = root / "real_game"
+            mesh_dir = real_game / "DATA" / "Resources" / "Meshes"
+            mesh_dir.mkdir(parents=True)
+            (mesh_dir / "M_FENRIR-TEST.MSH.AYA").write_bytes(pc_aya)
+
+            code, out, err = self.run_main("census", str(member_path), "--game", str(real_game))
+            self.assertEqual(0, code, err)
+            counts = json.loads(out)
+            self.assertEqual(1, counts.get("meshes compared"))
+            self.assertNotIn("meshes without a loose PC twin", counts)
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                with self.subTest(game=bad_game):
+                    bad_code, _out, bad_err = self.run_main("census", str(member_path), "--game", str(bad_game))
+                    self.assertEqual(2, bad_code, bad_err)
+
+            # Non-POSIX fallback in _read_regular_bounded must also reject ancestor symlinks.
+            real_sub = root / "real_sub"
+            real_sub.mkdir()
+            sub_member = real_sub / "m.bin"
+            sub_member.write_bytes(member_bytes)
+            sym_sub = root / "sym_sub"
+            sym_sub.symlink_to(real_sub, target_is_directory=True)
+            real_hasattr = hasattr
+            def no_o_directory(obj, name):
+                if obj is os and name == "O_DIRECTORY":
+                    return False
+                return real_hasattr(obj, name)
+            with mock.patch("builtins.hasattr", side_effect=no_o_directory):
+                with self.assertRaisesRegex(pm.Ps2MeshError, "symlink|reparse"):
+                    pm._read_regular_bounded(sym_sub / "m.bin", pm.MAX_STREAM)
+
 
 # ---- the retail gates ---------------------------------------------------------------------------------------------------------
 def member_731():

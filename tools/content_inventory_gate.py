@@ -605,13 +605,27 @@ def texture_record_fields(asset: dict, record: bytes, report: "Report") -> dict:
 PNG_SIGNATURE = bytes((137, 80, 78, 71, 13, 10, 26, 10))
 PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}  # samples per pixel by colour type (the PNG specification)
 PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+MAX_PNG_INFLATED = 256 << 20
+_PNG_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 TGA_FOOTER = b"TRUEVISION-XFILE.\0"
+
+
+def _png_rows(width: int, height: int, bits: int, interlace: int) -> list[tuple[int, int]]:
+    if interlace == 0:
+        return [(height, (width * bits + 7) // 8)]
+    passes = []
+    for x0, y0, dx, dy in _PNG_ADAM7:
+        w = (width - x0 + dx - 1) // dx if width > x0 else 0
+        h = (height - y0 + dy - 1) // dy if height > y0 else 0
+        if w and h:
+            passes.append((h, (w * bits + 7) // 8))
+    return passes
 
 
 def png_fields(data: bytes) -> dict:
     if data[:8] != PNG_SIGNATURE:
         raise Unreadable("not a PNG")
-    at, header, ended, transparency = 8, None, False, False
+    at, header, idat, ended, transparency = 8, None, bytearray(), False, False
     while at < len(data) and not ended:
         if at + 12 > len(data):
             raise Unreadable("truncated PNG chunk")
@@ -627,6 +641,8 @@ def png_fields(data: bytes) -> dict:
             header = struct.unpack_from(">IIBBBBB", data, at + 8)
         elif header is None:
             raise Unreadable("first PNG chunk is not IHDR")
+        elif kind == b"IDAT":
+            idat += data[at + 8:at + 8 + length]
         elif kind == b"IEND":
             if length != 0:
                 raise Unreadable("invalid PNG end chunk")
@@ -640,6 +656,24 @@ def png_fields(data: bytes) -> dict:
     if (colour not in PNG_SAMPLES or depth not in PNG_DEPTHS[colour]
             or compression or filtering or interlace > 1 or not width or not height):
         raise Unreadable("unsupported PNG image header")
+    bits = depth * PNG_SAMPLES[colour]
+    passes = _png_rows(width, height, bits, interlace)
+    expected_bytes = sum(rows * (size + 1) for rows, size in passes)
+    if expected_bytes > MAX_PNG_INFLATED:
+        raise Unreadable("inflated PNG image data has the wrong size")
+    inflater = zlib.decompressobj()
+    try:
+        pixels = inflater.decompress(bytes(idat), expected_bytes + 1)
+    except zlib.error as error:
+        raise Unreadable("PNG image data does not inflate") from error
+    if not inflater.eof or inflater.unconsumed_tail or inflater.unused_data or len(pixels) != expected_bytes:
+        raise Unreadable("inflated PNG image data has the wrong size")
+    pos = 0
+    for rows, size in passes:
+        for _ in range(rows):
+            if pixels[pos] > 4:
+                raise Unreadable("unknown PNG row filter")
+            pos += size + 1
     alpha = "present" if colour in (4, 6) or transparency else "none"
     return expect({"bitDepth": depth, "colourType": colour, "interlace": interlace, "transparencyChunk": transparency},
                   format="png", width=width, height=height, alpha=alpha, channels=PNG_SAMPLES[colour])
@@ -667,40 +701,88 @@ def tga_fields(data: bytes) -> dict:
                   channels=4 if alpha_bits else 3)
 
 
+JPEG_START = bytes((255, 216, 255))
 JPEG_FRAMES = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 JPEG_PROCESS_NAMES = {0xC0: "baseline", 0xC1: "extended sequential", 0xC2: "progressive", 0xC3: "lossless"}
 
 
+def _check_jpeg_dqt(body: bytes) -> None:
+    at = 0
+    while at < len(body):
+        precision, destination = body[at] >> 4, body[at] & 15
+        width = precision + 1
+        if precision > 1 or destination > 3 or at + 1 + 64 * width > len(body):
+            raise Unreadable("malformed JPEG quantization table segment")
+        table = body[at + 1:at + 1 + 64 * width]
+        if any(int.from_bytes(table[index:index + width], "big") == 0 for index in range(0, len(table), width)):
+            raise Unreadable("JPEG quantization table holds a zero element")
+        at += 1 + 64 * width
+
+
+def _check_jpeg_dht(body: bytes) -> None:
+    at = 0
+    while at < len(body):
+        if at + 17 > len(body) or body[at] >> 4 > 1 or body[at] & 15 > 3:
+            raise Unreadable("malformed JPEG Huffman table segment")
+        counts = body[at + 1:at + 17]
+        if sum(counts) > 256 or at + 17 + sum(counts) > len(body):
+            raise Unreadable("malformed JPEG Huffman table segment")
+        if sum(count << (16 - length) for length, count in enumerate(counts, 1)) >= 1 << 16:
+            raise Unreadable("JPEG Huffman table codes overfill their tree")
+        at += 17 + sum(counts)
+
+
+def _check_jpeg_sos(body: bytes, frame_marker: int, identifiers: list[int]) -> None:
+    count = body[0] if body else 0
+    if not 1 <= count <= 4 or len(body) != 4 + 2 * count:
+        raise Unreadable("malformed JPEG scan header")
+    selected = [body[1 + 2 * index] for index in range(count)]
+    if any(body[2 + 2 * index] >> 4 > 3 or body[2 + 2 * index] & 15 > 3 for index in range(count)):
+        raise Unreadable("malformed JPEG scan header")
+    if len(set(selected)) != count or not set(selected) <= set(identifiers):
+        raise Unreadable("JPEG scan names a component the frame lacks")
+    start, end, approximation = body[1 + 2 * count], body[2 + 2 * count], body[3 + 2 * count]
+    if end > 63 or start > end or approximation >> 4 > 13 or approximation & 15 > 13:
+        raise Unreadable("malformed JPEG scan header")
+    if frame_marker in (0xC0, 0xC1) and (start, end, approximation) != (0, 63, 0):
+        raise Unreadable("malformed JPEG scan header")
+
+
 def jpeg_fields(data: bytes) -> dict:
-    """The first frame header's size and component count, found by walking the segments from the start of image."""
-    if data[:2] != b"\xff\xd8":
+    """Walk the full JPEG segment stream from SOI to EOI and validate frame, table, and scan headers."""
+    if len(data) < 3 or data[:3] != JPEG_START:
         raise Unreadable("no JPEG start of image")
-    at = 2
-    while at < len(data) and data[at] == 0xFF:
+    at, frame, scans, ended = 2, None, 0, False
+    while at < len(data) and not ended:
+        if data[at] != 0xFF:
+            raise Unreadable("expected JPEG marker")
         while at < len(data) and data[at] == 0xFF:
             at += 1
         if at >= len(data):
-            break
+            raise Unreadable("truncated JPEG marker")
         marker = data[at]
         at += 1
         if marker == 0x00:
             raise Unreadable("invalid JPEG marker 0x00")
-        if marker == 0xD9 or marker == 0xDA:
+        if marker == 0xD9:
+            ended = True
             break
         if marker == 0x01 or 0xD0 <= marker <= 0xD8:
             continue
         if at + 2 > len(data):
-            break
+            raise Unreadable("truncated JPEG segment length")
         seg_len = struct.unpack_from(">H", data, at)[0]
         if seg_len < 2 or at + seg_len > len(data):
             raise Unreadable("truncated JPEG segment")
+        body = data[at + 2:at + seg_len]
         if marker in JPEG_FRAMES:
             if seg_len < 8:
                 raise Unreadable("truncated JPEG frame header")
+            if frame is not None:
+                raise Unreadable("more than one JPEG frame header")
             precision, height, width, components = struct.unpack_from(">BHHB", data, at + 2)
             if not width or not height or not components or seg_len != 8 + 3 * components:
                 raise Unreadable("malformed JPEG frame header")
-            body = data[at + 2:at + seg_len]
             identifiers = [body[6 + 3 * index] for index in range(components)]
             for index in range(components):
                 sampling, table = body[7 + 3 * index], body[8 + 3 * index]
@@ -708,10 +790,42 @@ def jpeg_fields(data: bytes) -> dict:
                     raise Unreadable("malformed JPEG frame component specification")
             if len(set(identifiers)) != components:
                 raise Unreadable("duplicate JPEG frame component identifiers")
-            return expect({"precision": precision, "process": JPEG_PROCESS_NAMES.get(marker, "other")},
-                          format="jpeg", width=width, height=height, alpha="none", channels=components)
+            frame = (marker, precision, width, height, components, identifiers)
+        elif marker == 0xDB:
+            _check_jpeg_dqt(body)
+        elif marker == 0xC4:
+            _check_jpeg_dht(body)
+        elif marker == 0xDD and len(body) != 2:
+            raise Unreadable("malformed JPEG restart interval segment")
+        elif marker == 0xDA:
+            if frame is None:
+                raise Unreadable("JPEG scan before frame header")
+            _check_jpeg_sos(body, frame[0], frame[5])
         at += seg_len
-    raise Unreadable("no frame header before the first scan")
+        if marker == 0xDA:
+            scans += 1
+            while True:
+                ff = data.find(b"\xff", at)
+                if ff < 0 or ff + 1 >= len(data):
+                    raise Unreadable("JPEG entropy-coded data runs past EOF")
+                marker_pos = ff + 1
+                while marker_pos < len(data) and data[marker_pos] == 0xFF:
+                    marker_pos += 1
+                if marker_pos >= len(data):
+                    raise Unreadable("JPEG entropy-coded data runs past EOF")
+                following = data[marker_pos]
+                if (following == 0 and marker_pos == ff + 1) or 0xD0 <= following <= 0xD7:
+                    at = marker_pos + 1
+                    continue
+                at = ff
+                break
+    if not ended:
+        raise Unreadable("no JPEG end of image")
+    if frame is None or not scans:
+        raise Unreadable("no JPEG frame or scan")
+    frame_marker, precision, width, height, components, _identifiers = frame
+    return expect({"precision": precision, "process": JPEG_PROCESS_NAMES.get(frame_marker, "other")},
+                  format="jpeg", width=width, height=height, alpha="none", channels=components)
 
 
 def icon_fields(asset: dict, body: bytes) -> dict:
@@ -1127,15 +1241,39 @@ class Report:
         self.failures.append(line)
 
 
+MAX_INVENTORY_TEXT_BYTES = 256 * 1024 * 1024
+
+
+def _read_inventory_text(path: Path, max_bytes: int = MAX_INVENTORY_TEXT_BYTES) -> str:
+    fd = _open_regular_nofollow(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        if info.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"file exceeds {max_bytes}-byte limit", os.fspath(path))
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise OSError(errno.EFBIG, f"file exceeds {max_bytes}-byte limit", os.fspath(path))
+    return data.decode("utf-8")
+
+
 def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
     report = Report()
     if _has_traversal_or_reparse(inventory) or not inventory.is_dir():
         report.fail("the selected inventory folder is a link or is not a directory")
         return report
     inventory = Path(os.path.abspath(inventory))
-    coverage = json.loads((inventory / "coverage.json").read_text(encoding="utf-8"))
-    rows = [json.loads(line) for line in (inventory / "files.jsonl").read_text(encoding="utf-8").splitlines()]
-    items = [json.loads(line) for line in (inventory / "items.jsonl").read_text(encoding="utf-8").splitlines()]
+    try:
+        coverage = json.loads(_read_inventory_text(inventory / "coverage.json"))
+        rows = [json.loads(line) for line in _read_inventory_text(inventory / "files.jsonl").splitlines()]
+        items = [json.loads(line) for line in _read_inventory_text(inventory / "items.jsonl").splitlines()]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        report.fail(f"inventory artifact is a link, non-regular, or unreadable ({error})")
+        return report
     if sum(row["storedBytes"] for row in rows) != coverage["installBytes"] or len(rows) != coverage["installFiles"]:
         report.fail("the run's files do not sum to its install")
     unread = coverage["proofs"].get(inv.MSL_UNREAD)
@@ -1149,13 +1287,22 @@ def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
         return report
     if Image is None:
         report.count("image checks skipped: Pillow is not installed")
-    record_rows = [json.loads(line) for line in (inventory / "records.jsonl").read_text(encoding="utf-8").splitlines()]
+    try:
+        record_rows = [json.loads(line) for line in _read_inventory_text(inventory / "records.jsonl").splitlines()]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        report.fail(f"records.jsonl: inventory artifact is a link, non-regular, or unreadable ({error})")
+        return report
     placed = stream_records(record_rows)
     records = {record["id"]: record for record in record_rows}
     items_by_id = {item["id"]: item for item in items}
     metadata_path = inventory / "asset-metadata.jsonl"
-    metadata = [json.loads(line) for line in metadata_path.read_text(encoding="utf-8").splitlines()] \
-        if metadata_path.is_file() else None
+    metadata: list[dict] | None = None
+    if os.path.lexists(metadata_path):
+        try:
+            metadata = [json.loads(line) for line in _read_inventory_text(metadata_path).splitlines()]
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            report.fail(f"asset-metadata.jsonl: inventory artifact is a link, non-regular, or unreadable ({error})")
+            return report
     by_file: dict[str, list[dict]] = collections.defaultdict(list)
     check_schema(rows, items, metadata, coverage, report)
     if metadata is None:

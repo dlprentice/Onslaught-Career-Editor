@@ -1704,13 +1704,19 @@ class CmshStaticPreviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=input_parent) as input_temp, tempfile.TemporaryDirectory(dir=output_parent) as output_temp:
             input_root, output_root = Path(input_temp), Path(output_temp)
             (input_root / "a.aya").write_bytes(fixture)
-            (input_root / "b.aya").write_bytes(fixture)
-            original_read = Path.read_bytes
+            target = input_root / "b.aya"
+            target.write_bytes(fixture)
+            original_open = preview.os.open
+            truncated = False
 
-            def changed_second(path: Path) -> bytes:
-                return b"" if path.name == "b.aya" else original_read(path)
+            def truncate_before_open(path: object, *args: object, **kwargs: object) -> int:
+                nonlocal truncated
+                if not truncated and str(path) == "b.aya":
+                    truncated = True
+                    target.write_bytes(b"")
+                return original_open(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_bytes", changed_second):
+            with mock.patch.object(preview.os, "open", side_effect=truncate_before_open):
                 with self.assertRaisesRegex(preview.CmshProfileError, "candidate changed"):
                     preview.publish_anonymous_previews(checkout, input_root, output_root)
             self.assertEqual([], list(output_root.iterdir()))

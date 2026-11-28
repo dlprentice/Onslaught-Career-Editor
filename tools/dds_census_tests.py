@@ -138,6 +138,46 @@ class CensusTests(unittest.TestCase):
         with self.assertRaisesRegex(census.TextureError, "trailing"):
             census.inflate_aya(struct.pack("<I", len(member)) + member)
 
+    def test_census_and_cli_refuse_symlinks_traversal_and_match_uppercase_dirs(self):
+        import contextlib
+        import io
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            tex_dir = real_game / "DATA" / "RESOURCES" / "DXTNTEXTURES"
+            tex_dir.mkdir(parents=True)
+            tex_file = tex_dir / "T.AYA"
+            tex_file.write_bytes(aya(dds(4, 4)))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = census.main(["--game", str(real_game)])
+            self.assertEqual(0, rc)
+            self.assertIn("DDS_CENSUS: 1 textures; 0 problems", out.getvalue())
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            leaf_link = root / "leaf.aya"
+            leaf_link.symlink_to(tex_file)
+            for bad_file in (
+                leaf_link,
+                sym_game / "DATA" / "RESOURCES" / "DXTNTEXTURES" / "T.AYA",
+                sym_game / ".." / "real_game" / "DATA" / "RESOURCES" / "DXTNTEXTURES" / "T.AYA",
+            ):
+                with self.subTest(bad_file=bad_file), self.assertRaises(census.TextureError):
+                    census.census(bad_file)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                err = io.StringIO()
+                with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, census.main(["--game", str(bad_game)]))
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.aya"
+                os.mkfifo(fifo)
+                with self.assertRaises(census.TextureError):
+                    census.census(fifo)
+
 
 if __name__ == "__main__":
     unittest.main()

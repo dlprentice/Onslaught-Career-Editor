@@ -19,10 +19,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import stat
 import struct
 import sys
 from pathlib import Path
 from typing import NamedTuple
+
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -138,17 +142,90 @@ def height_bits(field: Heightfield, x: float, y: float) -> int:
     return struct.unpack("<I", struct.pack("<f", height_at(field, x, y)))[0]
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_ARCHIVE_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise DecodeError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise DecodeError(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise DecodeError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise DecodeError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise DecodeError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise DecodeError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise DecodeError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise DecodeError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise DecodeError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 4:
+    if len(argv) != 4 or not argv[1]:
         print(__doc__)
         return 2
-    members = wrd_archive_members(Path(argv[1]).read_bytes())
-    chunk = next((payload for tag, payload in members if tag == "ERES"), None)
-    if chunk is None:
-        print("no ERES chunk in that archive", file=sys.stderr)
-        return 1
-    print(f"{height_at(read_heightfield(chunk), float(argv[2]), float(argv[3])):.6f}")
-    return 0
+    try:
+        x = float(argv[2])
+        y = float(argv[3])
+        members = wrd_archive_members(_read_regular_bounded(Path(argv[1])))
+        chunk = next((payload for tag, payload in members if tag == "ERES"), None)
+        if chunk is None:
+            print("no ERES chunk in that archive", file=sys.stderr)
+            return 1
+        print(f"{height_at(read_heightfield(chunk), x, y):.6f}")
+        return 0
+    except (DecodeError, ValueError, OSError) as error:
+        print(f"heightfield_lookup: {error}", file=sys.stderr)
+        return 2
 
 
 def wrd_archive_members(source: bytes) -> list[tuple[str, bytes]]:

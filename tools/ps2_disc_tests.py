@@ -294,6 +294,22 @@ class HostileImageTests(Workspace):
             fifo = self.dir / "pipe.iso"
             os.mkfifo(fifo)
             self.refused(fifo, "not a regular file")
+        real_dir = self.dir / "real-dir"
+        real_dir.mkdir()
+        real_iso = real_dir / "image.iso"
+        real_iso.write_bytes(Image().bytes)
+        sym_dir = self.dir / "sym-dir"
+        sym_dir.symlink_to(real_dir, target_is_directory=True)
+        leaf_link = self.dir / "leaf-link.iso"
+        leaf_link.symlink_to(real_iso)
+        for bad_path in (
+            leaf_link,
+            sym_dir / "image.iso",
+            sym_dir / ".." / "real-dir" / "image.iso",
+        ):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(disc.Ps2DiscError):
+                    disc.read_member(bad_path)
 
     def test_a_chd_is_refused_by_name(self) -> None:
         self.refused(self.write(b"MComprHD" + bytes(40 * SECTOR - 8), "image.chd"), "CHD images are not read")

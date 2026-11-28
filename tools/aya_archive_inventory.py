@@ -44,7 +44,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from safe_generated_output import SecuredOutputRoot
+from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError
 
 
 MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
@@ -534,28 +534,99 @@ def _texture_refs_from_loose_name(file_name: str) -> set[str]:
     return refs
 
 
+def _resolve_resource_subdir_ci(resource_root: Path, wanted_lower: str) -> Path | None:
+    try:
+        with os.scandir(resource_root) as entries:
+            matches = [entry for entry in entries if entry.name.lower() == wanted_lower]
+    except OSError as error:
+        raise ArchiveObservationError("unavailable_input") from error
+    if len(matches) > 1:
+        names = ", ".join(sorted(entry.name for entry in matches))
+        raise ValueError(f"ambiguous case-colliding resource directory under {resource_root}: {names}")
+    if not matches:
+        return None
+    entry = matches[0]
+    try:
+        info = os.lstat(entry.path)
+    except OSError as error:
+        raise ArchiveObservationError("unavailable_input") from error
+    if _metadata_is_reparse(info):
+        raise ArchiveObservationError("reparse_input")
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return Path(entry.path)
+
+
 def build_asset_resolver(resource_root: Path) -> AssetResolver:
+    raw_root = Path(resource_root)
+    if ".." in raw_root.parts:
+        raise ArchiveObservationError("reparse_input")
+    abs_root = Path(os.path.abspath(raw_root))
+    current = Path(abs_root.anchor)
+    exists = True
+    for component in abs_root.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            exists = False
+            break
+        except OSError as error:
+            raise ArchiveObservationError("unavailable_input") from error
+        if _metadata_is_reparse(info):
+            raise ArchiveObservationError("reparse_input")
+
     texture_index: dict[str, list[str]] = {}
     mesh_index: dict[str, list[str]] = {}
+    if not exists:
+        return AssetResolver(
+            resource_root=str(abs_root),
+            texture_index=texture_index,
+            mesh_index=mesh_index,
+        )
+    try:
+        root_info = os.lstat(abs_root)
+    except OSError as error:
+        raise ArchiveObservationError("unavailable_input") from error
+    if _metadata_is_reparse(root_info):
+        raise ArchiveObservationError("reparse_input")
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise ArchiveObservationError("not_regular_input")
 
     for texture_dir_name in ("dxtntextures", "textures"):
-        texture_root = resource_root / texture_dir_name
-        if texture_root.is_symlink() or not texture_root.is_dir():
+        texture_root = _resolve_resource_subdir_ci(abs_root, texture_dir_name)
+        if texture_root is None:
             continue
-        for path in sorted(
-            (p for p in texture_root.glob("*.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-            key=lambda p: p.name.casefold(),
-        ):
+        with os.scandir(texture_root) as entries:
+            candidates = sorted(
+                (
+                    Path(entry.path)
+                    for entry in entries
+                    if entry.name.lower().endswith(".aya")
+                    and not entry.is_symlink()
+                    and entry.is_file(follow_symlinks=False)
+                ),
+                key=lambda p: p.name.casefold(),
+            )
+        for path in candidates:
             refs = _texture_refs_from_loose_name(path.name)
             for ref in refs:
                 texture_index.setdefault(ref, []).append(str(path))
 
-    mesh_root = resource_root / "meshes"
-    if not mesh_root.is_symlink() and mesh_root.is_dir():
-        for path in sorted(
-            (p for p in mesh_root.glob("*.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-            key=lambda p: p.name.casefold(),
-        ):
+    mesh_root = _resolve_resource_subdir_ci(abs_root, "meshes")
+    if mesh_root is not None:
+        with os.scandir(mesh_root) as entries:
+            candidates = sorted(
+                (
+                    Path(entry.path)
+                    for entry in entries
+                    if entry.name.lower().endswith(".aya")
+                    and not entry.is_symlink()
+                    and entry.is_file(follow_symlinks=False)
+                ),
+                key=lambda p: p.name.casefold(),
+            )
+        for path in candidates:
             name = path.name.lower()
             if not name.endswith(".aya"):
                 continue
@@ -567,7 +638,7 @@ def build_asset_resolver(resource_root: Path) -> AssetResolver:
                 mesh_index.setdefault(alias, []).append(str(path))
 
     return AssetResolver(
-        resource_root=str(resource_root),
+        resource_root=str(abs_root),
         texture_index=texture_index,
         mesh_index=mesh_index,
     )
@@ -2058,7 +2129,11 @@ def main(argv: list[str]) -> int:
     dump_tags = {tag.upper() for tag in args.dump_tag}
     dump_indices = set(args.dump_index)
     carve_tags = {tag.upper() for tag in args.carve_from_tag}
-    resolver = build_asset_resolver(args.resource_root) if args.resolve_assets else None
+    try:
+        resolver = build_asset_resolver(args.resource_root) if args.resolve_assets else None
+    except (ArchiveObservationError, ValueError, OSError) as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
 
     try:
         paths = iter_archive_paths(args.inputs, args.glob)
@@ -2086,130 +2161,134 @@ def main(argv: list[str]) -> int:
 
     paths = [_absolutize_preserving_traversal(path) for path in paths]
     protected_sources = tuple(paths)
-    with contextlib.ExitStack() as output_stack:
-        dump_output = None
-        json_output = None
-        asset_manifest_output = None
-        observation_output = None
-        if args.dump_dir is not None:
-            args.dump_dir = _absolutize_preserving_traversal(args.dump_dir)
-            dump_output = output_stack.enter_context(
-                SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
-            )
-        if args.json_out is not None:
-            args.json_out = _absolutize_preserving_traversal(args.json_out)
-            json_output = output_stack.enter_context(
-                SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
-            )
-        if args.asset_manifest_out is not None:
-            args.asset_manifest_out = _absolutize_preserving_traversal(args.asset_manifest_out)
-            asset_manifest_output = output_stack.enter_context(
-                SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
-            )
-        if args.observation_records_out is not None:
-            args.observation_records_out = _absolutize_preserving_traversal(args.observation_records_out)
-            observation_output = output_stack.enter_context(
-                SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
-            )
-
-        manifest: list[dict[str, object]] = []
-        archive_cache: list[tuple[Path, bytes, list[ChunkEntry]]] = []
-        observation_records: list[dict[str, object]] = []
-        had_error = False
-
-        for ordinal, path in enumerate(paths, 1):
-            compressed: bytes | None = None
-            try:
-                compressed = read_held_archive(path)
-                summary, raw, chunks, member_count = _summarize_archive_bytes(
-                    path, compressed, envelope_kind=args.envelope
+    try:
+        with contextlib.ExitStack() as output_stack:
+            dump_output = None
+            json_output = None
+            asset_manifest_output = None
+            observation_output = None
+            if args.dump_dir is not None:
+                args.dump_dir = _absolutize_preserving_traversal(args.dump_dir)
+                dump_output = output_stack.enter_context(
+                    SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
                 )
-                if args.expect_numeric_schedule:
-                    validate_numeric_resource_schedule(chunks)
-                print_summary(summary)
-                if args.expect_numeric_schedule:
-                    print("  numeric_schedule : PASS")
-                if args.show_chunks > 0:
-                    print_chunk_table(raw, chunks, args.show_chunks, preview_bytes=args.preview_bytes)
+            if args.json_out is not None:
+                args.json_out = _absolutize_preserving_traversal(args.json_out)
+                json_output = output_stack.enter_context(
+                    SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
+                )
+            if args.asset_manifest_out is not None:
+                args.asset_manifest_out = _absolutize_preserving_traversal(args.asset_manifest_out)
+                asset_manifest_output = output_stack.enter_context(
+                    SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
+                )
+            if args.observation_records_out is not None:
+                args.observation_records_out = _absolutize_preserving_traversal(args.observation_records_out)
+                observation_output = output_stack.enter_context(
+                    SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
+                )
 
-                item = asdict(summary)
-                if args.json_include_chunks:
-                    item["chunks"] = [
-                        _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
-                        for chunk in chunks
-                    ]
-                elif args.show_chunks > 0:
-                    item["chunks"] = [
-                        _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
-                        for chunk in chunks[: args.show_chunks]
-                    ]
+            manifest: list[dict[str, object]] = []
+            archive_cache: list[tuple[Path, bytes, list[ChunkEntry]]] = []
+            observation_records: list[dict[str, object]] = []
+            had_error = False
 
-                if args.dump_dir is not None:
-                    assert dump_output is not None
-                    dumped = dump_selected_chunks(
-                        path,
-                        raw,
-                        chunks,
-                        output=dump_output,
-                        dump_dir=args.dump_dir,
-                        dump_tags=dump_tags,
-                        dump_indices=dump_indices,
-                        dump_limit_per_tag=args.dump_limit_per_tag,
-                        dump_with_header=args.dump_with_header,
-                        carve_tags=carve_tags,
-                        extract_embedded_mesh_bodies=args.extract_embedded_mesh_bodies,
-                        embedded_mesh_profile=args.embedded_mesh_profile,
-                        resolver=resolver,
-                        preview_bytes=args.preview_bytes,
+            for ordinal, path in enumerate(paths, 1):
+                compressed: bytes | None = None
+                try:
+                    compressed = read_held_archive(path)
+                    summary, raw, chunks, member_count = _summarize_archive_bytes(
+                        path, compressed, envelope_kind=args.envelope
                     )
-                    if dumped:
-                        print(f"  dumped_chunks : {len(dumped)} -> {args.dump_dir / _safe_name(path.stem)}")
-                        item["dumped_chunks"] = dumped
+                    if args.expect_numeric_schedule:
+                        validate_numeric_resource_schedule(chunks)
+                    print_summary(summary)
+                    if args.expect_numeric_schedule:
+                        print("  numeric_schedule : PASS")
+                    if args.show_chunks > 0:
+                        print_chunk_table(raw, chunks, args.show_chunks, preview_bytes=args.preview_bytes)
 
-                print("")
-                manifest.append(item)
-                archive_cache.append((path, raw, chunks))
-                if args.observation_records_out is not None:
-                    observation_records.append(
-                        _observed_archive_record(path, 0, compressed, raw, chunks, member_count)
-                    )
-            except ArchiveObservationError as error:
-                had_error = True
-                if args.observation_records_out is not None:
-                    observation_records.append(
-                        _rejected_archive_record(path, 0, error.category, compressed)
-                    )
-                print(f"{path}")
-                print(f"  [ERR] {error.category}")
-                print("")
-            except Exception as exc:
-                had_error = True
-                if args.observation_records_out is not None:
-                    observation_records.append(
-                        _rejected_archive_record(path, 0, "internal_error", compressed)
-                    )
-                print(f"{path}")
-                print(f"  [ERR] {exc}")
-                print("")
+                    item = asdict(summary)
+                    if args.json_include_chunks:
+                        item["chunks"] = [
+                            _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
+                            for chunk in chunks
+                        ]
+                    elif args.show_chunks > 0:
+                        item["chunks"] = [
+                            _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
+                            for chunk in chunks[: args.show_chunks]
+                        ]
 
-        if args.json_out is not None:
-            assert json_output is not None
-            json_output.atomic_write_json(args.json_out, manifest)
-            print(f"[OK] wrote JSON manifest: {args.json_out}")
+                    if args.dump_dir is not None:
+                        assert dump_output is not None
+                        dumped = dump_selected_chunks(
+                            path,
+                            raw,
+                            chunks,
+                            output=dump_output,
+                            dump_dir=args.dump_dir,
+                            dump_tags=dump_tags,
+                            dump_indices=dump_indices,
+                            dump_limit_per_tag=args.dump_limit_per_tag,
+                            dump_with_header=args.dump_with_header,
+                            carve_tags=carve_tags,
+                            extract_embedded_mesh_bodies=args.extract_embedded_mesh_bodies,
+                            embedded_mesh_profile=args.embedded_mesh_profile,
+                            resolver=resolver,
+                            preview_bytes=args.preview_bytes,
+                        )
+                        if dumped:
+                            print(f"  dumped_chunks : {len(dumped)} -> {args.dump_dir / _safe_name(path.stem)}")
+                            item["dumped_chunks"] = dumped
 
-        if args.asset_manifest_out is not None:
-            assert asset_manifest_output is not None
-            asset_manifest = build_asset_manifest(archive_cache, resolver=resolver)
-            asset_manifest_output.atomic_write_json(args.asset_manifest_out, asset_manifest)
-            print(f"[OK] wrote asset manifest: {args.asset_manifest_out}")
+                    print("")
+                    manifest.append(item)
+                    archive_cache.append((path, raw, chunks))
+                    if args.observation_records_out is not None:
+                        observation_records.append(
+                            _observed_archive_record(path, 0, compressed, raw, chunks, member_count)
+                        )
+                except ArchiveObservationError as error:
+                    had_error = True
+                    if args.observation_records_out is not None:
+                        observation_records.append(
+                            _rejected_archive_record(path, 0, error.category, compressed)
+                        )
+                    print(f"{path}")
+                    print(f"  [ERR] {error.category}")
+                    print("")
+                except Exception as exc:
+                    had_error = True
+                    if args.observation_records_out is not None:
+                        observation_records.append(
+                            _rejected_archive_record(path, 0, "internal_error", compressed)
+                        )
+                    print(f"{path}")
+                    print(f"  [ERR] {exc}")
+                    print("")
 
-        if args.observation_records_out is not None:
-            assert observation_output is not None
-            observation_output.atomic_write_bytes(
-                args.observation_records_out,
-                render_observation_records(_observation_report(observation_records)),
-            )
-            print(f"[OK] wrote observation records: {args.observation_records_out}")
+            if args.json_out is not None:
+                assert json_output is not None
+                json_output.atomic_write_json(args.json_out, manifest)
+                print(f"[OK] wrote JSON manifest: {args.json_out}")
+
+            if args.asset_manifest_out is not None:
+                assert asset_manifest_output is not None
+                asset_manifest = build_asset_manifest(archive_cache, resolver=resolver)
+                asset_manifest_output.atomic_write_json(args.asset_manifest_out, asset_manifest)
+                print(f"[OK] wrote asset manifest: {args.asset_manifest_out}")
+
+            if args.observation_records_out is not None:
+                assert observation_output is not None
+                observation_output.atomic_write_bytes(
+                    args.observation_records_out,
+                    render_observation_records(_observation_report(observation_records)),
+                )
+                print(f"[OK] wrote observation records: {args.observation_records_out}")
+    except UnsafeGeneratedOutputError as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
 
     return 1 if had_error else 0
 

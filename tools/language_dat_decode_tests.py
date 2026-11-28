@@ -177,30 +177,39 @@ class LanguageDatDecodeTests(unittest.TestCase):
             leaf_stf_link = root / "link.stf"
             leaf_stf_link.symlink_to(stf_file)
 
-            # Leaf symlink, ancestor symlink, and '..' traversal on the .dat input must all fail closed.
+            # Leaf symlink, ancestor symlink, and '..' traversal on the .dat input must all fail closed
+            # for both CLI main() and direct library callers parse_lang_dat() / parse_text_stf().
             for bad_dat in (
                 leaf_dat_link,
                 sym_dir / "english.dat",
                 sym_dir / ".." / "real" / "english.dat",
             ):
-                with self.subTest(bad_dat=bad_dat), self.assertRaises(SystemExit):
-                    decoder.main([str(bad_dat), "--no-stf"])
+                with self.subTest(bad_dat=bad_dat):
+                    with self.assertRaises(SystemExit):
+                        decoder.main([str(bad_dat), "--no-stf"])
+                    with self.assertRaises(ValueError):
+                        decoder.parse_lang_dat(bad_dat)
 
             # Explicit --stf must fail closed on leaf symlink, ancestor symlink, traversal, or missing file
-            # instead of silently dropping token names.
+            # instead of silently dropping token names; parse_text_stf() must also refuse symlinks/traversal.
             for bad_stf in (
                 leaf_stf_link,
                 sym_dir / "text.stf",
                 sym_dir / ".." / "real" / "text.stf",
                 root / "missing.stf",
             ):
-                with self.subTest(bad_stf=bad_stf), self.assertRaises(SystemExit):
-                    decoder.main([str(dat_file), "--stf", str(bad_stf), "--dump-json"])
+                with self.subTest(bad_stf=bad_stf):
+                    with self.assertRaises(SystemExit):
+                        decoder.main([str(dat_file), "--stf", str(bad_stf), "--dump-json"])
+                    with self.assertRaises(ValueError):
+                        decoder.parse_text_stf(bad_stf)
 
             # Bounded read refuses files over MAX_INPUT_BYTES.
             with mock.patch.object(decoder, "MAX_INPUT_BYTES", len(raw) - 1):
                 with self.assertRaises(SystemExit):
                     decoder.main([str(dat_file), "--no-stf"])
+                with self.assertRaises(ValueError):
+                    decoder.parse_lang_dat(dat_file)
 
             # FIFO fails without blocking.
             if hasattr(os, "mkfifo"):
@@ -208,6 +217,10 @@ class LanguageDatDecodeTests(unittest.TestCase):
                 os.mkfifo(fifo)
                 with self.assertRaises(SystemExit):
                     decoder.main([str(fifo), "--no-stf"])
+                with self.assertRaises(ValueError):
+                    decoder.parse_lang_dat(fifo)
+                with self.assertRaises(ValueError):
+                    decoder.parse_text_stf(fifo)
 
 
 if __name__ == "__main__":

@@ -335,6 +335,45 @@ class CommandLineTests(unittest.TestCase):
         self.assertNotIn(b"opaque-a-0", completed.stdout)
         self.assertEqual("bea-battle-engine-config-receipt-v1", receipt["schema"])
 
+    def test_cli_refuses_symlinks_traversal_and_fifo_on_input_and_layout(self) -> None:
+        data = synthetic_fixture()
+        layout = decode.render_layout_tsv(decode.parse_config(data)).encode("utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            real_cfg = real_dir / "cfg.dat"
+            real_cfg.write_bytes(data)
+            real_layout = real_dir / "layout.tsv"
+            real_layout.write_bytes(layout)
+            sym_dir = root / "sym"
+            sym_dir.symlink_to(real_dir, target_is_directory=True)
+            leaf_cfg = root / "leaf.dat"
+            leaf_cfg.symlink_to(real_cfg)
+            leaf_layout = root / "leaf.tsv"
+            leaf_layout.symlink_to(real_layout)
+
+            for bad_cfg in (leaf_cfg, sym_dir / "cfg.dat", sym_dir / ".." / "real" / "cfg.dat"):
+                with self.subTest(bad_cfg=bad_cfg):
+                    res = subprocess.run([sys.executable, str(TOOL), str(bad_cfg)], capture_output=True, check=False)
+                    self.assertEqual(1, res.returncode)
+                    self.assertIn(b"ERROR:", res.stderr)
+            for bad_layout in (leaf_layout, sym_dir / "layout.tsv", sym_dir / ".." / "real" / "layout.tsv"):
+                with self.subTest(bad_layout=bad_layout):
+                    res = subprocess.run(
+                        [sys.executable, str(TOOL), str(real_cfg), "--check-layout", str(bad_layout)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(1, res.returncode)
+                    self.assertIn(b"ERROR:", res.stderr)
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.dat"
+                os.mkfifo(fifo)
+                res = subprocess.run([sys.executable, str(TOOL), str(fifo)], capture_output=True, check=False)
+                self.assertEqual(1, res.returncode)
+                self.assertIn(b"ERROR:", res.stderr)
+
     def test_layout_check_accepts_lf_or_crlf_but_rejects_content_drift(self) -> None:
         data = synthetic_fixture()
         layout = decode.render_layout_tsv(decode.parse_config(data)).encode("utf-8")

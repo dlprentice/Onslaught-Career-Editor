@@ -815,6 +815,31 @@ class CommandLineTests(ImportCase):
         self.assertFalse((real_parent / "fresh-ce").exists())
         self.assertFalse((ce / "mods").exists())
 
+        # read_source() must also refuse leaf symlinks, ancestor symlinks, and '..' traversal
+        # for both raw LVLR member files and disc images.
+        real_src_dir = self.root / "real-src"
+        real_src_dir.mkdir()
+        real_member = real_src_dir / "888_member.aya"
+        real_member.write_bytes(self.member_path.read_bytes())
+        real_iso = real_src_dir / "disc.iso"
+        real_iso.write_bytes(self.image().read_bytes())
+        sym_src_dir = self.root / "sym-src"
+        sym_src_dir.symlink_to(real_src_dir, target_is_directory=True)
+        leaf_member = self.root / "leaf-member.aya"
+        leaf_member.symlink_to(real_member)
+        leaf_iso = self.root / "leaf-disc.iso"
+        leaf_iso.symlink_to(real_iso)
+        for bad_source in (
+            leaf_member,
+            sym_src_dir / "888_member.aya",
+            sym_src_dir / ".." / "real-src" / "888_member.aya",
+            leaf_iso,
+            sym_src_dir / "disc.iso",
+            sym_src_dir / ".." / "real-src" / "disc.iso",
+        ):
+            with self.subTest(source=bad_source), self.assertRaises(imp.ImportFailure):
+                imp.read_source(bad_source)
+
 
 @unittest.skipUnless(os.environ.get("BEA_PS2_IMAGE") and os.environ.get("BEA_GAME"), "the retail gate needs BEA_PS2_IMAGE and BEA_GAME (both read only)")
 class RetailGate(unittest.TestCase):

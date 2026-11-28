@@ -1531,7 +1531,10 @@ class GateReaderTests(unittest.TestCase):
     def test_a_png_s_details_come_from_its_header_and_its_chunks(self):
         def png(depth: int, colour: int, interlace: int, chunks: bytes) -> bytes:
             header = struct.pack(">IIBBBBB", 5, 3, depth, colour, 0, 0, interlace)
-            return inv.media.PNG_SIGNATURE + media_fixtures.png_chunk(b"IHDR", header) + chunks \
+            bits = depth * gate.PNG_SAMPLES[colour]
+            raw_pixels = b"".join(b"\x00" + bytes(size) for rows, size in gate._png_rows(5, 3, bits, interlace) for _ in range(rows))
+            idat = media_fixtures.png_chunk(b"IDAT", inv.zlib.compress(raw_pixels))
+            return inv.media.PNG_SIGNATURE + media_fixtures.png_chunk(b"IHDR", header) + chunks + idat \
                 + media_fixtures.png_chunk(b"IEND", b"")
 
         plain = gate.png_fields(png(8, 2, 0, b""))
@@ -1866,6 +1869,66 @@ class BoundaryTests(unittest.TestCase):
             for bad_inv in (sym_parent / "inv", sym_parent / ".." / "real" / "inv"):
                 with self.subTest(inventory=bad_inv):
                     self.assertTrue(gate.run(game, bad_inv, compose=False).failures)
+
+            # Replacing any of the 5 inventory JSON/JSONL files inside a real inventory directory
+            # with a symlink must fail closed rather than following the symlink.
+            for fname in ("coverage.json", "files.jsonl", "items.jsonl", "records.jsonl", "asset-metadata.jsonl"):
+                with self.subTest(symlinked_inventory_file=fname):
+                    inv_copy = root / f"inv-sym-{fname}"
+                    shutil.copytree(out, inv_copy)
+                    target = root / f"external-{fname}"
+                    target.write_bytes((inv_copy / fname).read_bytes())
+                    (inv_copy / fname).unlink()
+                    (inv_copy / fname).symlink_to(target)
+                    failures = gate.run(game, inv_copy, compose=False).failures
+                    self.assertTrue(
+                        any("link, non-regular, or unreadable" in line for line in failures),
+                        (fname, failures),
+                    )
+
+        # png_fields and jpeg_fields must match media_readers.walk_png and walk_jpeg on structural errors.
+        png_ihdr_only = (
+            media_fixtures.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + media_fixtures.png_chunk(b"IEND", b"")
+        )
+        png_corrupt_idat = (
+            media_fixtures.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + media_fixtures.png_chunk(b"IDAT", b"not-zlib")
+            + media_fixtures.png_chunk(b"IEND", b"")
+        )
+        png_bad_filter = (
+            media_fixtures.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + media_fixtures.png_chunk(b"IDAT", inv.zlib.compress(b"\x09\x00\x00\x00"))
+            + media_fixtures.png_chunk(b"IEND", b"")
+        )
+        for label, bad_png in (
+            ("no IDAT", png_ihdr_only),
+            ("corrupt IDAT", png_corrupt_idat),
+            ("invalid row filter", png_bad_filter),
+        ):
+            with self.subTest(png=label):
+                with self.assertRaises(ValueError):
+                    gate.png_fields(bad_png)
+                with self.assertRaises(media_fixtures.media.FormatError):
+                    media_fixtures.media.walk_png(bad_png)
+
+        sof0 = media_fixtures.segment(0xC0, struct.pack(">BHHB", 8, 2, 2, 1) + b"\x01\x11\x00")
+        sos = media_fixtures.segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34"
+        more_bad_jpegs = [
+            ("SOI + SOF0 only (no SOS/EOI)", media_fixtures.media.JPEG_START[:2] + sof0),
+            ("SOI + SOF0 + EOI (no SOS)", media_fixtures.media.JPEG_START[:2] + sof0 + b"\xff\xd9"),
+            ("duplicate SOF0", media_fixtures.media.JPEG_START[:2] + sof0 + sof0 + sos + b"\xff\xd9"),
+            ("missing EOI", media_fixtures.media.JPEG_START[:2] + sof0 + sos),
+        ]
+        for label, bad_jpg in more_bad_jpegs:
+            with self.subTest(jpeg=label):
+                with self.assertRaises(ValueError):
+                    gate.jpeg_fields(bad_jpg)
+                with self.assertRaises(media_fixtures.media.FormatError):
+                    media_fixtures.media.walk_jpeg(bad_jpg)
 
 
 if __name__ == "__main__":

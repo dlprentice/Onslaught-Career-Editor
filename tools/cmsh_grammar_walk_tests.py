@@ -188,6 +188,34 @@ class WalkTests(unittest.TestCase):
         with self.assertRaisesRegex(walker.GrammarError, "negative vertex buffer"):
             self.walk(mesh(parts=1, pieces=-1, stride=36))
 
+    def test_cli_refuses_symlinks_traversal_and_matches_uppercase_dirs(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+
+        z = zlib.compress(mesh())
+        aya = struct.pack("<I", len(z)) + z
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            meshes = real_game / "DATA" / "RESOURCES" / "MESHES"
+            meshes.mkdir(parents=True)
+            (meshes / "M_BOX.AYA").write_bytes(aya)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = walker.main(["--game", str(real_game)])
+            self.assertEqual(0, rc)
+            self.assertIn("CMSH_WALK: 1 of 1 streams", out.getvalue())
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                err = io.StringIO()
+                with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, walker.main(["--game", str(bad_game)]))
+
 
 if __name__ == "__main__":
     unittest.main()

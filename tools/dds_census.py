@@ -554,8 +554,84 @@ def census_bytes(raw: bytes, mips: bool = False) -> dict:
             "levels_rgba": decode_chain(dds, h) if mips and not problems and len(levels) > 1 else []}
 
 
+MAX_CENSUS_SOURCE_BYTES = 64 * 1024 * 1024
+
+
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_CENSUS_SOURCE_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise TextureError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    if all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")):
+        try:
+            fd = _open_nofollow_regular(abs_path)
+        except OSError as error:
+            raise TextureError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise TextureError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise TextureError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise TextureError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise TextureError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise TextureError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise TextureError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
+def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
+    current = root
+    for part in components:
+        wanted = part.lower()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.lower() == wanted]
+        except OSError as error:
+            raise TextureError(f"{current}: cannot list directory ({error.strerror or error})") from None
+        if len(matches) > 1:
+            names = ", ".join(sorted(entry.name for entry in matches))
+            raise TextureError(f"ambiguous case-colliding directory under {current}: {names}")
+        if not matches:
+            return None
+        entry = matches[0]
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            raise TextureError(f"{entry.path}: expected a regular directory")
+        current = Path(entry.path)
+    return current
+
+
 def census(path: Path, mips: bool = False) -> dict:
-    return census_bytes(path.read_bytes(), mips)
+    return census_bytes(_read_regular_bounded(path), mips)
 
 
 def _nonempty_path(value: str) -> Path:
@@ -571,11 +647,42 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    files = [
-        p for shelf in SHELVES
-        for p in sorted((Path(args.game) / "data/resources" / shelf).glob("*.aya", case_sensitive=False))
-        if not p.is_symlink() and p.is_file()
-    ]
+    raw_game = Path(args.game)
+    if _has_traversal_or_reparse(raw_game):
+        print(f"game folder must not contain symlinks or '..' traversal: {args.game}", file=sys.stderr)
+        return 2
+    game_dir = Path(os.path.abspath(raw_game))
+    try:
+        game_info = os.lstat(game_dir)
+    except OSError as error:
+        print(f"cannot inspect game folder {args.game}: {error.strerror or error}", file=sys.stderr)
+        return 2
+    if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
+        print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
+        return 2
+    files: list[tuple[str, Path]] = []
+    try:
+        resources = _resolve_subdir_ci(game_dir, "data", "resources")
+        if resources is not None:
+            for shelf in SHELVES:
+                shelf_dir = _resolve_subdir_ci(resources, shelf)
+                if shelf_dir is None:
+                    continue
+                with os.scandir(shelf_dir) as entries:
+                    found = sorted(
+                        (
+                            Path(entry.path)
+                            for entry in entries
+                            if entry.name.lower().endswith(".aya")
+                            and not entry.is_symlink()
+                            and entry.is_file(follow_symlinks=False)
+                        ),
+                        key=lambda p: p.name.casefold(),
+                    )
+                files.extend((shelf, p) for p in found)
+    except TextureError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     if not files:
         print(f"no textures under {args.game}", file=sys.stderr)
         return 2
@@ -584,15 +691,18 @@ def main(argv: list[str] | None = None) -> int:
     failures, mip_rows, binary_alpha = [], [], 0
     worst_rgb = {label: 0.0 for _, label in SIZE_BANDS}
     rule = [[0, 0] for _ in range(5)]
-    for path in files:
-        raw = path.read_bytes()
-        digest.update(f"{path.parent.name}/{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
+    for shelf, path in files:
+        try:
+            raw = _read_regular_bounded(path)
+        except TextureError as error:
+            failures.append(f"{path.name}: {error}")
+            continue
+        digest.update(f"{shelf}/{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
         try:
             row = census_bytes(raw, args.mips)
         except (TextureError, zlib.error, struct.error) as error:
             failures.append(f"{path.name}: {error}")
             continue
-        shelf = path.parent.name
         tally["format"][f"{shelf} {row['layout']}"] += 1
         tally["alpha"][f"{row['layout']} {row['alpha']}"] += 1
         tally["mips"][f"{row['levels']} level{'s' if row['levels'] != 1 else ''}" + (" (full chain)" if row["full_chain"] and row["levels"] > 1 else "")] += 1
@@ -607,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                 band = next(label for limit, label in SIZE_BANDS if min(width, height) >= limit)
                 worst_rgb[band] = max(worst_rgb[band], rgb)
             worst = max(errors, key=lambda e: e[0])
-            mip_rows.append((worst[0], errors.index(worst) + 1, row["layout"], f"{path.parent.name}/{path.name}"))
+            mip_rows.append((worst[0], errors.index(worst) + 1, row["layout"], f"{shelf}/{path.name}"))
             binary_alpha += alpha_rule(row["levels_rgba"], rule)
     print(f"DDS_CENSUS: {len(files)} textures; {len(failures)} problems; manifest {digest.hexdigest()}")
     for key in ("format", "alpha", "mips", "shape"):

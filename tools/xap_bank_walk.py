@@ -15,12 +15,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import stat
 import struct
 import sys
 from pathlib import Path
 
 SAMPLE_RATE = 44_100
 NAME_BYTES = 64
+MAX_BANK_BYTES = 256 * 1024 * 1024
 
 # The IMA ADPCM tables (public reference values).
 INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
@@ -94,6 +96,94 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_BANK_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise BankError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise BankError(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise BankError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise BankError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise BankError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BankError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise BankError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise BankError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise BankError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
+def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
+    current = root
+    for part in components:
+        wanted = part.lower()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.lower() == wanted]
+        except OSError as error:
+            raise BankError(f"{current}: cannot list directory ({error.strerror or error})") from None
+        if len(matches) > 1:
+            names = ", ".join(sorted(entry.name for entry in matches))
+            raise BankError(f"ambiguous case-colliding directory under {current}: {names}")
+        if not matches:
+            return None
+        entry = matches[0]
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            raise BankError(f"{entry.path}: expected a regular directory")
+        current = Path(entry.path)
+    return current
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
@@ -101,16 +191,47 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    banks = sorted(
-        p for p in (Path(args.game) / "data/sounds").glob("*.xap", case_sensitive=False)
-        if not p.is_symlink() and p.is_file()
-    )
+    raw_game = Path(args.game)
+    if _has_traversal_or_reparse(raw_game):
+        print(f"game folder must not contain symlinks or '..' traversal: {args.game}", file=sys.stderr)
+        return 2
+    game_dir = Path(os.path.abspath(raw_game))
+    try:
+        game_info = os.lstat(game_dir)
+    except OSError as error:
+        print(f"cannot inspect game folder {args.game}: {error.strerror or error}", file=sys.stderr)
+        return 2
+    if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
+        print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
+        return 2
+    try:
+        sounds_dir = _resolve_subdir_ci(game_dir, "data", "sounds")
+        banks = []
+        if sounds_dir is not None:
+            with os.scandir(sounds_dir) as entries:
+                banks = sorted(
+                    (
+                        Path(entry.path)
+                        for entry in entries
+                        if entry.name.lower().endswith(".xap")
+                        and not entry.is_symlink()
+                        and entry.is_file(follow_symlinks=False)
+                    ),
+                    key=lambda p: p.name.casefold(),
+                )
+    except BankError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     if not banks:
         print(f"no sample banks under {args.game}", file=sys.stderr)
         return 2
     digest, failures = hashlib.sha256(), []
     for path in banks:
-        raw = path.read_bytes()
+        try:
+            raw = _read_regular_bounded(path)
+        except BankError as error:
+            failures.append(f"{path.name}: {error}")
+            continue
         digest.update(f"{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
         try:
             magic, samples = read_bank(raw)

@@ -701,17 +701,42 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
             traversed = Path(temporary) / "sym_dir" / ".." / "real" / "source.aya"
             self._assert_category("reparse_input", lambda: self._api("read_held_archive")(traversed))
 
-            # build_asset_resolver must match .AYA case-insensitively and skip symlinked entries.
+            # build_asset_resolver must match .AYA and resource subdirs case-insensitively,
+            # skip symlinked entries, and reject symlinked or traversed resource roots.
             res_root = Path(temporary) / "resources"
-            (res_root / "dxtntextures").mkdir(parents=True)
-            (res_root / "meshes").mkdir(parents=True)
-            (res_root / "dxtntextures" / "TEX_A.TGA(0)dxt1.AYA").write_bytes(b"")
-            (res_root / "meshes" / "M_SHIP.MSH.AYA").write_bytes(b"")
-            (res_root / "meshes" / "m_link.msh.aya").symlink_to(real_src)
+            (res_root / "DXTNTEXTURES").mkdir(parents=True)
+            (res_root / "MESHES").mkdir(parents=True)
+            (res_root / "DXTNTEXTURES" / "TEX_A.TGA(0)dxt1.AYA").write_bytes(b"")
+            (res_root / "MESHES" / "M_SHIP.MSH.AYA").write_bytes(b"")
+            (res_root / "MESHES" / "m_link.msh.aya").symlink_to(real_src)
             resolver = inventory.build_asset_resolver(res_root)
             self.assertIn("ship.msh", resolver.mesh_index)
             self.assertNotIn("link.msh", resolver.mesh_index)
             self.assertIn("tex_a.tga", resolver.texture_index)
+            sym_res = Path(temporary) / "sym_res"
+            sym_res.symlink_to(res_root, target_is_directory=True)
+            for bad_res in (sym_res, sym_res / ".." / "resources"):
+                self._assert_category("reparse_input", lambda p=bad_res: inventory.build_asset_resolver(p))
+
+            # CLI main() must handle traversal inputs with output flags cleanly (exit 1, no traceback)
+            # and reject symlinked --resource-root cleanly.
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
+                rc_json = inventory.main([str(traversed), "--json-out", str(Path(temporary) / "out.json")])
+            self.assertEqual(1, rc_json)
+            self.assertIn("[ERR]", err_buf.getvalue())
+            err_buf2 = io.StringIO()
+            with contextlib.redirect_stderr(err_buf2), contextlib.redirect_stdout(io.StringIO()):
+                rc_dump = inventory.main([
+                    str(traversed), "--dump-dir", str(Path(temporary) / "dump"), "--dump-tag", "AYAD",
+                ])
+            self.assertEqual(1, rc_dump)
+            self.assertIn("[ERR]", err_buf2.getvalue())
+            err_buf3 = io.StringIO()
+            with contextlib.redirect_stderr(err_buf3), contextlib.redirect_stdout(io.StringIO()):
+                rc_res = inventory.main([str(real_src), "--resolve-assets", "--resource-root", str(sym_res)])
+            self.assertEqual(1, rc_res)
+            self.assertIn("[ERR]", err_buf3.getvalue())
 
             real_fstat = os.fstat
             calls = 0
@@ -1257,12 +1282,13 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
             self.assertIn("reparse_input", captured.getvalue())
             self.assertNotIn("envelope_kind", captured.getvalue())
 
-            # With an output path, SecuredOutputRoot must also fail closed and write nothing.
-            from safe_generated_output import UnsafeGeneratedOutputError
-
+            # With an output path, SecuredOutputRoot must also fail closed cleanly (exit 1, no traceback) and write nothing.
             out_json = root / "out" / "manifest.json"
-            with self.assertRaises(UnsafeGeneratedOutputError):
-                inventory.main([str(traversed), "--json-out", str(out_json)])
+            err_out = io.StringIO()
+            with contextlib.redirect_stderr(err_out), contextlib.redirect_stdout(io.StringIO()):
+                rc_out = inventory.main([str(traversed), "--json-out", str(out_json)])
+            self.assertEqual(1, rc_out)
+            self.assertIn("[ERR]", err_out.getvalue())
             self.assertFalse(out_json.exists())
 
 

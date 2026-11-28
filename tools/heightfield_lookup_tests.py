@@ -187,6 +187,48 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(hf.DecodeError):
             hf.read_heightfield(payload[:8] + struct.pack("<i", 6) + payload[12:])
 
+    def test_cli_reads_regular_archive_and_refuses_symlinks_traversal_and_fifo(self) -> None:
+        import contextlib
+        import io
+        import os
+        import tempfile
+        import zlib
+        from pathlib import Path
+
+        eres = eres_with_heightfield(ramp_samples(), hf.f32(0.5))
+        stream = b"ERES" + struct.pack("<I", len(eres)) + eres
+        aya = b"".join(
+            struct.pack("<I", len(z)) + z
+            for z in (zlib.compress(stream[i:i + 32768]) for i in range(0, len(stream), 32768))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            archive = real_dir / "100_res_PC.aya"
+            archive.write_bytes(aya)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = hf.main(["heightfield_lookup.py", str(archive), "3.0", "2.0"])
+            self.assertEqual(0, rc)
+            self.assertEqual("1015.000000", out.getvalue().strip())
+
+            sym_dir = root / "sym"
+            sym_dir.symlink_to(real_dir, target_is_directory=True)
+            leaf = root / "leaf.aya"
+            leaf.symlink_to(archive)
+            for bad in (leaf, sym_dir / "100_res_PC.aya", sym_dir / ".." / "real" / "100_res_PC.aya"):
+                err = io.StringIO()
+                with self.subTest(bad=bad), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, hf.main(["heightfield_lookup.py", str(bad), "3.0", "2.0"]))
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.aya"
+                os.mkfifo(fifo)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(2, hf.main(["heightfield_lookup.py", str(fifo), "3.0", "2.0"]))
+
 
 if __name__ == "__main__":
     unittest.main()

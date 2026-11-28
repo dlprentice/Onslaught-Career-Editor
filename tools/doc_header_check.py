@@ -156,11 +156,11 @@ FIELD_RE = re.compile(
 # wave-shard date ratchet would silently never fire.
 ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 ISO_STAMP_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_.:+-])"
     r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})"
     r"(?:\.\d+)?"
     r"(?:[Zz]|([+-])(\d{2}):?(\d{2}))?"
-    r"(?![A-Za-z0-9_]|[.:+-][A-Za-z0-9_])"
+    r"(?![A-Za-z0-9_:+-]|\.[A-Za-z0-9_.:+-])"
 )
 
 # A retail virtual address. The image is based at 0x00400000 and is 2,506,752
@@ -1127,6 +1127,62 @@ def _self_test() -> int:
             FULLPASS_ROOT + "W001/adversarial/B01.md",
             _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02.abc"),
             ["Reviewed At"],
+        ),
+        (
+            "shard with repeated dots after seconds fails and does not get pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:02..5",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with repeated colons after seconds fails and does not get pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:02::00",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with repeated plus after seconds fails and does not get pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:02++02:00",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with repeated minus after seconds fails and does not get pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:02--05:00",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
         ),
         (
             "shard with valid timezone offset passes",

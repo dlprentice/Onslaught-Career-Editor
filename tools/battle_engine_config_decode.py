@@ -14,10 +14,14 @@ import csv
 import hashlib
 import io
 import json
+import os
+import stat
 import struct
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 
 EXPECTED_RECORD_COUNT = 6
@@ -630,6 +634,79 @@ def _canonicalize_checked_layout(data: bytes) -> bytes:
     return canonical
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise BattleEngineConfigError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise BattleEngineConfigError(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise BattleEngineConfigError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise BattleEngineConfigError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise BattleEngineConfigError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BattleEngineConfigError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise BattleEngineConfigError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise BattleEngineConfigError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise BattleEngineConfigError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -637,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             "in memory; never writes the input or an installation."
         )
     )
-    parser.add_argument("path", type=Path, help="input file (opened read-only)")
+    parser.add_argument("path", type=_nonempty_path, help="input file (opened read-only)")
     parser.add_argument(
         "--exact",
         action="store_true",
@@ -656,13 +733,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--check-layout",
-        type=Path,
+        type=_nonempty_path,
         help="fail unless generated TSV bytes equal this tracked contract",
     )
     arguments = parser.parse_args(argv)
 
     try:
-        data = arguments.path.read_bytes()
+        data = _read_regular_bounded(arguments.path)
         parsed = parse_exact_baseline(data) if arguments.exact else parse_config(data)
         encoded = encode_config(parsed)
         if encoded != data:
@@ -671,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
         layout = render_layout_tsv(parsed, exact_baseline=arguments.exact)
         if arguments.check_layout is not None:
             expected_layout = _canonicalize_checked_layout(
-                arguments.check_layout.read_bytes()
+                _read_regular_bounded(arguments.check_layout)
             )
             actual_layout = layout.encode("utf-8")
             if actual_layout != expected_layout:

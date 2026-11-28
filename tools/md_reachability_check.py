@@ -213,9 +213,9 @@ def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(start <= position < end for start, end in ranges)
 
 
-def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
+def _scan_link_target(text: str, start: int, limit: int | None = None) -> Tuple[str, int] | None:
     """Scan a Markdown inline-link target starting just after ``](``, preserving parenthesized titles."""
-    n = len(text)
+    n = len(text) if limit is None else min(limit, len(text))
     i = start
     while i < n and text[i] in " \t":
         i += 1
@@ -249,7 +249,7 @@ def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
                 paren_depth -= 1
             i += 1
         if paren_depth != 0:
-            line_end = text.find("\n", start)
+            line_end = text.find("\n", start, n)
             close = text.find(")", start, n if line_end < 0 else line_end)
             return (text[start:close], close + 1) if close >= 0 else None
 
@@ -288,7 +288,7 @@ def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
             if j < n and text[j] == ")":
                 return text[start:j], j + 1
 
-    line_end = text.find("\n", start)
+    line_end = text.find("\n", start, n)
     close = text.find(")", start, n if line_end < 0 else line_end)
     if close >= 0:
         return text[start:close], close + 1
@@ -304,17 +304,21 @@ def _code_span_end(position: int, code_ranges: List[Tuple[int, int]], code_start
     return None
 
 
-def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str]:
+def _iter_inline_links_range(
+    text: str,
+    start: int,
+    end: int,
+    code_ranges: List[Tuple[int, int]],
+    code_starts: List[int],
+) -> List[str]:
     targets: List[str] = []
-    code_starts = [start for start, _end in code_ranges]
-    n = len(text)
-    i = 0
-    while i < n:
+    i = start
+    while i < end:
         code_end = _code_span_end(i, code_ranges, code_starts)
         if code_end is not None:
-            i = code_end
+            i = min(code_end, end)
             continue
-        if text[i] == "\\" and i + 1 < n:
+        if text[i] == "\\" and i + 1 < end:
             i += 2
             continue
         if text[i] != "[":
@@ -324,16 +328,16 @@ def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str
         bracket_depth = 0
         saw_nested_bracket = False
         close_bracket = -1
-        while j < n:
+        while j < end:
             span_end = _code_span_end(j, code_ranges, code_starts)
             if span_end is not None:
-                j = span_end
+                j = min(span_end, end)
                 continue
             ch = text[j]
-            if ch == "\\" and j + 1 < n:
+            if ch == "\\" and j + 1 < end:
                 j += 2
                 continue
-            if ch == "\n" and j + 1 < n and text[j + 1] == "\n":
+            if ch == "\n" and j + 1 < end and text[j + 1] == "\n":
                 break
             if ch == "[":
                 bracket_depth += 1
@@ -350,18 +354,27 @@ def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str
             j += 1
         if (
             close_bracket >= 0
-            and close_bracket + 1 < n
+            and close_bracket + 1 < end
             and text[close_bracket + 1] == "("
             and _code_span_end(close_bracket + 1, code_ranges, code_starts) is None
         ):
-            scanned = _scan_link_target(text, close_bracket + 2)
+            scanned = _scan_link_target(text, close_bracket + 2, limit=end)
             if scanned is not None:
                 raw_target, end_pos = scanned
                 targets.append(raw_target)
-                i = (i + 1) if saw_nested_bracket else end_pos
+                if saw_nested_bracket:
+                    targets.extend(
+                        _iter_inline_links_range(text, i + 1, close_bracket, code_ranges, code_starts)
+                    )
+                i = end_pos
                 continue
         i += 1
     return targets
+
+
+def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str]:
+    code_starts = [start for start, _end in code_ranges]
+    return _iter_inline_links_range(text, 0, len(text), code_ranges, code_starts)
 
 
 def _link_destination(t: str) -> str:
@@ -478,7 +491,9 @@ def self_test() -> int:
                 "Inline `` ``` `` before fence:\n"
                 "```md\n[fenced](orphan.md)\n```\n"
                 "````md\n```\n[nested](orphan.md)\n```\n````\n"
-                "~~~\n[tilde](orphan.md)\n~~~\n",
+                "~~~\n[tilde](orphan.md)\n~~~\n"
+                '[a [b]](target.md "see [fake](orphan.md)") '
+                '[![img](titled.md "inner [fake2](orphan.md)")](target.md "outer [fake3](orphan.md)")\n',
                 encoding="utf-8",
             )
             (root / "target.md").write_text("# Target\n", encoding="utf-8")

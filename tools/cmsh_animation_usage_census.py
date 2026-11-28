@@ -1541,7 +1541,7 @@ def _output_is_ignored(path: Path) -> bool:
     for root in (ROOT / "local-data", ROOT / "local-lab", ROOT / ".artifacts"):
         allowed = os.path.normcase(os.path.abspath(root))
         try:
-            if os.path.commonpath((candidate, allowed)) == allowed:
+            if candidate != allowed and os.path.commonpath((candidate, allowed)) == allowed:
                 return True
         except ValueError:
             continue

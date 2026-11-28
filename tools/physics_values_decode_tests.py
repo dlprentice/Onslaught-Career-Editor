@@ -170,6 +170,32 @@ class RebuildTableTests(unittest.TestCase):
             physics.main(["--game", ""])
         self.assertEqual(caught.exception.code, 2)
 
+    def test_cli_refuses_symlinks_traversal_and_matches_uppercase_dirs(self):
+        import contextlib
+        import io
+        import tempfile
+
+        payload = script((8, "Rock", [(1, struct.pack("<f", 1.0))]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            data_dir = real_game / "DATA"
+            data_dir.mkdir(parents=True)
+            (data_dir / "DEFAULT PHYSICS.DAT").write_bytes(payload)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = physics.main(["--game", str(real_game)])
+            self.assertEqual(0, rc)
+            self.assertIn("statements 1", out.getvalue())
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                err = io.StringIO()
+                with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, physics.main(["--game", str(bad_game)]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -400,6 +400,44 @@ def _absolutize_preserving_traversal(path: Path) -> Path:
     return Path(os.path.abspath(raw))
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
+    current = root
+    for part in components:
+        wanted = part.lower()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.lower() == wanted]
+        except OSError as error:
+            raise Ps2MeshError(f"{current}: cannot list directory ({error.strerror or error})") from None
+        if len(matches) > 1:
+            names = ", ".join(sorted(entry.name for entry in matches))
+            raise Ps2MeshError(f"ambiguous case-colliding directory under {current}: {names}")
+        if not matches:
+            return None
+        entry = matches[0]
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            raise Ps2MeshError(f"{entry.path}: expected a regular directory")
+        current = Path(entry.path)
+    return current
+
+
 def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
     raw = Path(path)
     if ".." in raw.parts:
@@ -426,6 +464,8 @@ def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
                 os.close(current_fd)
             raise Ps2MeshError(f"{path}: cannot open ({error.strerror or error})") from None
     else:
+        if _has_traversal_or_reparse(abs_path):
+            raise Ps2MeshError(f"{path}: symlink or reparse component is not allowed")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             fd = os.open(abs_path, flags)
@@ -477,12 +517,28 @@ def cmd_census(args) -> int:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import cmsh_static_preview as cs
+    raw_game = Path(args.game)
+    if _has_traversal_or_reparse(raw_game):
+        raise Ps2MeshError(f"{args.game}: game folder must not contain symlinks or '..' traversal")
+    game_dir = Path(os.path.abspath(raw_game))
+    try:
+        game_info = os.lstat(game_dir)
+    except OSError as error:
+        raise Ps2MeshError(f"{args.game}: cannot inspect game folder ({error.strerror or error})") from None
+    if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
+        raise Ps2MeshError(f"{args.game}: game folder is not a regular directory")
     loose: dict[str, Path] = {}
-    mesh_dir = args.game / "data" / "resources" / "meshes"
-    if not mesh_dir.is_symlink() and mesh_dir.is_dir():
-        for p in sorted(mesh_dir.glob("*.aya", case_sensitive=False)):
-            if p.is_symlink() or not p.is_file():
+    mesh_dir = _resolve_subdir_ci(game_dir, "data", "resources", "meshes")
+    if mesh_dir is not None:
+        with os.scandir(mesh_dir) as entries:
+            aya_entries = sorted(
+                (entry for entry in entries if entry.name.lower().endswith(".aya")),
+                key=lambda entry: entry.name.casefold(),
+            )
+        for entry in aya_entries:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                 continue
+            p = Path(entry.path)
             key = p.name.lower()
             if key in loose:
                 raise Ps2MeshError(f"ambiguous case-colliding loose mesh archive: {loose[key].name} and {p.name}")

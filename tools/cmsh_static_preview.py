@@ -2152,6 +2152,56 @@ def _validate_no_reparse_descendant(path: Path, root: Path, trusted_checkout: Pa
         raise CmshProfileError("invalid framing", 0, "input directory")
 
 
+def _read_candidate_bounded_nofollow(source: Path, expected: os.stat_result) -> bytes:
+    parts = source.parts
+    if len(parts) < 2 or ".." in parts:
+        raise CmshProfileError("invalid framing", 0, "held candidate file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise CmshProfileError("invalid framing", 0, "held candidate file") from error
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(source, flags)
+        except OSError as error:
+            raise CmshProfileError("invalid framing", 0, "held candidate file") from error
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_dev != expected.st_dev
+            or opened.st_ino != expected.st_ino
+            or opened.st_size > MAX_SOURCE
+        ):
+            raise CmshProfileError("invalid framing", 0, "held candidate file")
+        if opened.st_size != expected.st_size:
+            raise CmshProfileError("invalid framing", 0, "candidate changed during read")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(MAX_SOURCE + 1)
+    except OSError as error:
+        raise CmshProfileError("invalid framing", 0, "held candidate file") from error
+    finally:
+        os.close(fd)
+    if len(data) != expected.st_size or len(data) > MAX_SOURCE:
+        raise CmshProfileError("invalid framing", 0, "candidate changed during read")
+    return data
+
+
 def publish_anonymous_previews(
     checkout: Path,
     input_directory: Path,
@@ -2215,9 +2265,7 @@ def publish_anonymous_previews(
                 metadata = os.lstat(source)
                 if _has_reparse_point(source) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise CmshProfileError("invalid framing", 0, "held candidate file")
-                data = source.read_bytes()
-                if len(data) != metadata.st_size:
-                    raise CmshProfileError("invalid framing", 0, "candidate changed during read")
+                data = _read_candidate_bounded_nofollow(source, metadata)
                 anonymous = f"candidate-{ordinal:04d}"
                 try:
                     obj = convert_aya_bytes(

@@ -50,6 +50,32 @@ class BankTests(unittest.TestCase):
             walker.main(["--game", ""])
         self.assertEqual(caught.exception.code, 2)
 
+    def test_cli_refuses_symlinks_traversal_and_matches_uppercase_dirs(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            sounds = real_game / "DATA" / "SOUNDS"
+            sounds.mkdir(parents=True)
+            (sounds / "TEST.XAP").write_bytes(bank([("Hud\\beep", 8, bytes(2))]))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = walker.main(["--game", str(real_game)])
+            self.assertEqual(0, rc)
+            self.assertIn("XAP_WALK: 1 of 1 banks", out.getvalue())
+
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+            for bad_game in (sym_game, sym_game / ".." / "real_game"):
+                err = io.StringIO()
+                with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
+                    self.assertEqual(2, walker.main(["--game", str(bad_game)]))
+
 
 if __name__ == "__main__":
     unittest.main()

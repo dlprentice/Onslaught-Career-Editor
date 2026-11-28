@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import collections
 import os
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ SUPPORTED_VERSION = 18
 MAX_STATEMENTS = 10_000
 MAX_VALUES = 1_024
 MAX_VALUE_BYTES = 1_048_576
+MAX_PHYSICS_FILE_BYTES = 64 * 1024 * 1024
 
 STATEMENT_KINDS = {1: "unit", 2: "weapon", 3: "weapon-mode", 4: "round", 5: "spawner", 6: "explosion", 7: "component",
                    8: "feature", 9: "hazard"}
@@ -239,13 +241,125 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_PHYSICS_FILE_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise PhysicsError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise PhysicsError(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise PhysicsError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise PhysicsError(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise PhysicsError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PhysicsError(f"{path}: not a regular file")
+        if info.st_size > max_bytes:
+            raise PhysicsError(f"{path}: exceeds {max_bytes}-byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise PhysicsError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise PhysicsError(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
+def _resolve_file_ci(root: Path, *components: str) -> Path:
+    current = root
+    for index, part in enumerate(components):
+        is_last = index == len(components) - 1
+        wanted = part.lower()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.lower() == wanted]
+        except OSError as error:
+            raise PhysicsError(f"{current}: cannot list directory ({error.strerror or error})") from None
+        if len(matches) > 1:
+            names = ", ".join(sorted(entry.name for entry in matches))
+            raise PhysicsError(f"ambiguous case-colliding path under {current}: {names}")
+        if not matches:
+            raise PhysicsError(f"missing {'/'.join(components)} under {root}")
+        entry = matches[0]
+        if entry.is_symlink():
+            raise PhysicsError(f"{entry.path}: symlink is not allowed")
+        if is_last:
+            if not entry.is_file(follow_symlinks=False):
+                raise PhysicsError(f"{entry.path}: expected a regular file")
+        elif not entry.is_dir(follow_symlinks=False):
+            raise PhysicsError(f"{entry.path}: expected a regular directory")
+        current = Path(entry.path)
+    return current
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read")
     args = parser.parse_args(argv)
     if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    parsed = parse_physics((Path(args.game) / "data" / "default physics.dat").read_bytes())
+    raw_game = Path(args.game)
+    if _has_traversal_or_reparse(raw_game):
+        print(f"game folder must not contain symlinks or '..' traversal: {args.game}", file=sys.stderr)
+        return 2
+    game_dir = Path(os.path.abspath(raw_game))
+    try:
+        game_info = os.lstat(game_dir)
+    except OSError as error:
+        print(f"cannot inspect game folder {args.game}: {error.strerror or error}", file=sys.stderr)
+        return 2
+    if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
+        print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
+        return 2
+    try:
+        physics_path = _resolve_file_ci(game_dir, "data", "default physics.dat")
+        parsed = parse_physics(_read_regular_bounded(physics_path))
+    except (PhysicsError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
     kinds = collections.Counter(s["kind"] for s in parsed["statements"])
     status = collections.Counter(v["status"] for s in parsed["statements"] for v in s["values"])
     roles = collections.Counter(role for s in parsed["statements"] for v in s["values"] if v["status"] == "read"

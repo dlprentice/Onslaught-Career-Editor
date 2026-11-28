@@ -65,9 +65,9 @@ class ImportFailure(ValueError):
 def read_source(source: Path, *, strict_pins: bool = False) -> tuple[bytes, dict]:
     """The 888 member's bytes and a record of where they came from: an extracted member (a file that starts with the archive tag) or the member of an image."""
     try:
-        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
-    except OSError as error:
-        raise ImportFailure(f"cannot read {source}: {error.strerror or error}") from None
+        fd = _open_regular_nofollow(source, str(source))
+    except ImportFailure as error:
+        raise ImportFailure(f"cannot read {source}: {error}") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):

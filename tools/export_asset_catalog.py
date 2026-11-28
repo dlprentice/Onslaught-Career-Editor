@@ -628,8 +628,74 @@ def bundle_rel(path: Path, bundle_root: Path, label: str) -> str:
     return str(relative).replace("/", "\\")
 
 
+MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024
+
+
+def _has_traversal_or_reparse_manifest(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def read_json(path: Path) -> object:
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise SystemExit(f"catalog manifest must not contain '..' traversal: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise SystemExit(f"catalog manifest is not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise SystemExit(f"catalog manifest cannot be opened ({error.strerror or error}): {path}") from None
+    else:
+        if _has_traversal_or_reparse_manifest(abs_path):
+            raise SystemExit(f"catalog manifest contains a symlink or reparse component: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise SystemExit(f"catalog manifest cannot be opened ({error.strerror or error}): {path}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"catalog manifest is not a regular file: {path}")
+        if info.st_size > MAX_MANIFEST_JSON_BYTES:
+            raise SystemExit(f"catalog manifest exceeds {MAX_MANIFEST_JSON_BYTES}-byte limit: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(MAX_MANIFEST_JSON_BYTES + 1)
+    except OSError as error:
+        raise SystemExit(f"catalog manifest cannot be read ({error.strerror or error}): {path}") from None
+    finally:
+        os.close(fd)
+    if len(data) > MAX_MANIFEST_JSON_BYTES:
+        raise SystemExit(f"catalog manifest exceeds {MAX_MANIFEST_JSON_BYTES}-byte limit: {path}")
+    return json.loads(data.decode("utf-8"))
 
 
 def legacy_export_attempt(row: dict[str, object], bundle_root: Path, kind: str) -> dict[str, object]:

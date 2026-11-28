@@ -1206,6 +1206,19 @@ class CatalogSourceInspectionTests(unittest.TestCase):
                 self.assertRaisesRegex(UnsafeGeneratedOutputError, "overlap protected source"):
             catalog.main()
 
+        # read_json() must refuse leaf symlinks, ancestor symlinks, and '..' traversal.
+        real_json_dir = self.repo / "real_json"
+        real_json_dir.mkdir()
+        real_json = real_json_dir / "m.json"
+        real_json.write_text("[]", encoding="utf-8")
+        sym_json_dir = self.repo / "sym_json"
+        sym_json_dir.symlink_to(real_json_dir, target_is_directory=True)
+        leaf_json = self.repo / "leaf.json"
+        leaf_json.symlink_to(real_json)
+        for bad_json in (leaf_json, sym_json_dir / "m.json", sym_json_dir / ".." / "real_json" / "m.json"):
+            with self.subTest(bad_json=bad_json), self.assertRaises(SystemExit):
+                catalog.read_json(bad_json)
+
 
 if __name__ == "__main__":
     unittest.main()

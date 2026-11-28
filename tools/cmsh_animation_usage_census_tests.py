@@ -845,6 +845,9 @@ class OutputBoundaryTests(unittest.TestCase):
         self.assertFalse(census._output_is_ignored(Path("C:/elsewhere/local-lab/census.json")))
         self.assertFalse(census._output_is_ignored(census.ROOT / "local-lab" / ".." / "tools" / "census.json"))
         self.assertFalse(census._output_is_ignored(census.ROOT / "tools" / ".." / "local-lab" / "census.json"))
+        # Ignored directory roots themselves are not valid --json-out file targets (their parent is ROOT).
+        for root_dir in (census.ROOT / "local-data", census.ROOT / "local-lab", census.ROOT / ".artifacts"):
+            self.assertFalse(census._output_is_ignored(root_dir), root_dir)
 
     def test_traversal_and_ancestor_symlinks_are_refused(self) -> None:
         with tempfile.TemporaryDirectory(prefix="census-traversal-") as directory:
@@ -874,6 +877,15 @@ class OutputBoundaryTests(unittest.TestCase):
                     "--json-out", str(census.ROOT / "local-lab" / ".." / "local-lab" / "report.json"),
                 ])
             self.assertEqual(2, caught.exception.code)
+            for ignored_root in (census.ROOT / "local-data", census.ROOT / "local-lab", census.ROOT / ".artifacts"):
+                stderr_root = io.StringIO()
+                with self.subTest(ignored_root=ignored_root), contextlib.redirect_stderr(stderr_root), \
+                        self.assertRaises(SystemExit) as caught_root:
+                    census.main([
+                        "--data-root", str(data_root),
+                        "--json-out", str(ignored_root),
+                    ])
+                self.assertEqual(2, caught_root.exception.code)
             self.assertFalse(out_dir.exists())
 
 

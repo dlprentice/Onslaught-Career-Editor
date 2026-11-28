@@ -247,20 +247,92 @@ class _ZipSource:
             self._handle.close()
 
 
-def _open_image(image):
-    """The image as a source: a zip (by its first local-header signature) or a plain ISO; a CHD is refused. A path that
-    is not a regular file is refused before anything is read (opened without blocking, so a named pipe cannot stall
-    the reader)."""
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
 
-    path = Path(image)
-    if path.is_dir():
+
+def _open_regular_nofollow(path: Path) -> int:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise Ps2DiscError(f"cannot open image at {path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
         raise Ps2DiscError(f"the image at {path} is not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except FileNotFoundError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise Ps2DiscError(f"no image file at {path}") from error
+        except IsADirectoryError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise Ps2DiscError(f"the image at {path} is not a regular file") from error
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise Ps2DiscError(f"cannot open image at {path}: {error.strerror or error}") from error
+    if _has_traversal_or_reparse(abs_path):
+        raise Ps2DiscError(f"cannot open image at {path}: symlink or reparse component is not allowed")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        return os.open(abs_path, flags)
     except FileNotFoundError as error:
         raise Ps2DiscError(f"no image file at {path}") from error
+    except IsADirectoryError as error:
+        raise Ps2DiscError(f"the image at {path} is not a regular file") from error
     except OSError as error:
         raise Ps2DiscError(f"cannot open image at {path}: {error.strerror or error}") from error
+
+
+def _open_image(image):
+    """The image as a source: a zip (by its first local-header signature) or a plain ISO; a CHD is refused. A path that
+    is not a regular file, or traverses '..' or any symlink, is refused before anything is read (opened without blocking,
+    so a named pipe cannot stall the reader)."""
+
+    path = Path(image)
+    descriptor = _open_regular_nofollow(path)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise Ps2DiscError(f"the image at {path} is not a regular file")
