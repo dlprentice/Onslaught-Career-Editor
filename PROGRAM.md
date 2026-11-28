@@ -1,7 +1,7 @@
 # Execution Program
 
 Status: active — cross-project work queue and Toolkit backlog
-Last updated: 2026-11-21 (repurposed repository into the Onslaught Modding & Content Toolkit; standalone Companion GUI retired into Onslaught CE; frozen reverse-engineering copy removed in favour of onslaught-preservation)
+Last updated: 2026-11-28 (updated Onslaught CE release-line reference to 0.1.17.x)
 Summary: the cross-project work queue across Onslaught CE, the byte-matching decompilation, the Godot rebuild, game documentation and this Modding & Content Toolkit.
 
 [`GOAL.md`](GOAL.md) sets the direction. Toolkit capability claims belong in [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md) and checks in [`VALIDATION.md`](VALIDATION.md); Onslaught CE, `onslaught-decomp`, `onslaught-godot` and `onslaught-preservation` each own their detailed release and evidence records.
@@ -10,7 +10,7 @@ Summary: the cross-project work queue across Onslaught CE, the byte-matching dec
 
 | Area | Current state and remaining outcome | Detailed owner |
 | --- | --- | --- |
-| Onslaught CE releases & player experience | Latest public release: 0.1.13. CE follows an incremental release cadence (`0.1.14` through `0.1.19`) leading to `0.2.0` for the full milestone. Physical Windows validation of fixes, controls, high-resolution UI readability and device recovery remain gated per release. | [Onslaught CE releases](https://github.com/dlprentice/onslaught-ce/releases/latest) |
+| Onslaught CE releases & player experience | Current public preview release line: `0.1.17.x`, continuing incrementally toward `0.2.0` for the full milestone. Physical Windows validation of fixes, controls, high-resolution UI readability and device recovery remain gated per release. | [Onslaught CE releases](https://github.com/dlprentice/onslaught-ce/releases/latest) |
 | Native CE Career, Backups, Mods & Editor UI | Player-facing Career/Service Record, Goodies, Cheats, Settings, Backups, Music/Lore, Mods and 3D `.ceproject` Map Editor workflows live natively in Onslaught CE; the former standalone Companion GUI in this repository was retired on 2026-11-21. Remaining CE work includes Windows parity/backup custody, full in-game career edit coordination, persistent terrain authoring and complete edit–play–return loops. | [Onslaught CE](https://github.com/dlprentice/onslaught-ce) |
 | Online multiplayer, Commander & direct unit play | Required for CE 0.2.0: cross-platform Linux/Windows co-op and versus/skirmish play with lobby browser and voice/text chat; continuous real-time 3D RTS Commander; and direct control of eligible infantry, vehicles, guns and structures with safe AI hand-back. | [Onslaught CE](https://github.com/dlprentice/onslaught-ce) and [`GOAL.md`](GOAL.md) |
 | Explorable 3D museum | Required for CE 0.2.0: an explorable 3D museum reached through CE's menus, distinct from the Goodies gallery. | [Onslaught CE](https://github.com/dlprentice/onslaught-ce) |

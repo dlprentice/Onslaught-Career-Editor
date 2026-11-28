@@ -1,10 +1,10 @@
 # Community & Preservation
 
 - **Status:** live preservation record — who is reachable, what the community has
-  published, and the project's rights boundary. Two corrections landed
-  2026-07-28 and are marked at the lines they affect; the modding-surface
-  section had asserted the opposite of what this repository measures.
-- **Last updated:** 2026-11-28 (updated post-repurpose Toolkit scope and rights-boundary citations)
+  published, and the project's rights boundary. Historical errata (including the
+  2026-07-28 modding-surface correction) are recorded in
+  [onslaught-preservation's lore errata](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
+- **Last updated:** 2026-11-28 (updated post-repurpose Toolkit scope, rights-boundary citations, and header errata note)
 - **Summary:** community contributors and resources, the mods and tools that
   exist for this title, what the retail modding surface actually is, and the
   rights boundary this project operates under.

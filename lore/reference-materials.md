@@ -4,7 +4,7 @@
   where an entry here disagrees with a measurement in
   [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), the measurement
   wins.
-- **Last updated:** 2026-11-28 (repointed RE reference wording to `onslaught-preservation`)
+- **Last updated:** 2026-11-28 (repointed RE reference wording and retired standalone app-release wording)
 - **Summary:** where the claims in this directory came from — maintainer-local
   reference material, external archives, publications, presentations, interviews
   and primary sources.
@@ -12,7 +12,7 @@
 ### Maintainer-Local Reference Inventory
 
 These paths describe optional local research material. The files are ignored
-and are not tracked in this repository or included in app releases.
+and are not tracked in this repository or distributed with it.
 
 | File | Description |
 |------|-------------|

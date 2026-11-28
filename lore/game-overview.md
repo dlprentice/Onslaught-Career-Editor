@@ -4,10 +4,10 @@
   from published material and developer recollection. The cheat table is the
   exception: it is backed by measurement, and where this page disagrees with
   [cheat-codes.md](https://github.com/dlprentice/onslaught-preservation/blob/main/mechanics/cheats/cheat-codes.md) that
-  page wins. Two changes landed 2026-07-28, each marked at the line it affects:
-  one correction, and one note recording that the cheat table below is not
-  exhaustive.
-- **Last updated:** 2026-08-02
+  page wins. The cheat-table scope note is marked inline below, and earlier
+  errata are recorded in
+  [onslaught-preservation's lore errata](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
+- **Last updated:** 2026-11-28 (updated cheat-table career-editing note and removed stale inline-marker count)
 - **Summary:** release dates by platform, marketing copy, the "Onslaught" naming
   history, Battle Engine types and modes, how it was received, and the retail
   cheat codes.
@@ -133,8 +133,8 @@ Steam/retail PC codes (entered as save/player name substring):
 
 | Code | Effect | Notes |
 |------|--------|-------|
-| `MALLOY` | All goodies unlocked | Runtime-only cheat path; patcher can replicate save-state result |
-| `TURKEY` | All missions unlocked | Runtime-only cheat path; patcher can replicate save-state result |
+| `MALLOY` | All goodies unlocked | Runtime-only cheat path; career save editing lives natively in [Onslaught CE](https://github.com/dlprentice/onslaught-ce) |
+| `TURKEY` | All missions unlocked | Runtime-only cheat path; career save editing lives natively in [Onslaught CE](https://github.com/dlprentice/onslaught-ce) |
 | `Maladim` | God mode toggle | Live-confirmed: with `Maladim` in the save/player name, start a mission, pause, open `Controller Options`, and the cheat-gated line appears as `God OFF` / `God ON`. While on, normal combat damage stops sticking. Already-lost hull is **not** restored by toggling it back on. See [cheat-codes.md](https://github.com/dlprentice/onslaught-preservation/blob/main/mechanics/cheats/cheat-codes.md). |
 
 **This table is not the whole cheat table.** Three further strings decode out of

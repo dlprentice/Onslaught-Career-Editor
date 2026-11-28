@@ -13,7 +13,7 @@
   is carried from [world-lore.md](world-lore.md) and [characters.md](characters.md)
   and is marked as fiction. Where this page and a measurement disagree, the
   measurement wins.
-- **Last updated:** 2026-11-28 (repointed source-synthesis citations to `onslaught-preservation`)
+- **Last updated:** 2026-11-28 (aligned faction propulsion summary with `world-lore.md` and repointed physics framing reference to `tools/physics_values_decode.py`)
 - **Summary:** all 160 literal top-level unit-record names, all 25 resolved
   behaviour-type ids, and the major runtime class families that turn those
   records into the player's machine, armies, bosses, and infrastructure.
@@ -125,8 +125,10 @@ data slot rather than being a scripted hack.
 
 In-universe frame (fiction, from
 [world-lore.md](world-lore.md#the-two-civilizations)): Forseti machines are
-curved and streamlined with clean-energy weapons; Muspell machines are jagged
-and heavy with traditional explosives, and both fly on stolen hover tech. The
+curved and streamlined with clean-energy weapons, Mag Thruster aircraft, and
+hover-engine ground vehicles; Muspell machines are jagged and heavy with
+traditional explosives, jet aircraft, and ground units retrofitted with stolen
+Forseti hover tech. The
 code does not know factions as such — it knows allegiance flags
 (`CEnemyAlligence`, `CFriendlyAlligence`, `CNeutralAlligence` RTTI classes)
 and lets mission data assign sides. The same `CGroundVehicle` class serves both
@@ -219,7 +221,8 @@ flags.
 
 The pinned `default physics.dat` is 175,603 bytes, SHA-256
 `e1fb3dedbeb29b4b4151da2c8cbbdc940b716b1a2321e1d6a9ba1542c74ada14`.
-Following the exact framing used by the repository's materializer consumes all
+Following the exact framing decoded by
+[`tools/physics_values_decode.py`](../tools/physics_values_decode.py) consumes all
 777 statements and encounters **160 type-1 unit statements with 160 different
 literal top-level names**. This table preserves spelling and capitalization; a
 name is evidence that a record ships, not that normal campaign play reaches it.

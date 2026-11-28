@@ -1,7 +1,7 @@
 # Tools
 
 Status: active — the Onslaught Modding & Content Toolkit surface
-Last updated: 2026-11-28 (registered aya_cross_platform_compare_tests.py alongside language_dat_decode_tests.py and options_entries_decode_tests.py)
+Last updated: 2026-11-28 (completed `world_resources_encode.py` CLI flag examples alongside test-suite registration)
 Summary: what each tool in `tools/` does, Python prerequisites, how to run the JSON Content Catalogue and Content Inventory, and the safety and documentation gates.
 
 `tools/` is the executable core of the **Onslaught Modding & Content Toolkit**: the `src/`-verified JSON Content Catalogue, byte-level Content Inventory, read-only format decoders, round-trip world and Mission Script Language tools, Onslaught CE mod stagers, and repository safety/documentation gates.
@@ -91,7 +91,7 @@ python3 -B tools/content_inventory_gate.py --game /path/to/game --inventory loca
 All world and modding tools read local inputs without modifying the installation. Format specs live in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/formats/README.md).
 
 - [`world_resources_decode.py`](world_resources_decode.py): pure decoder for level archive payloads (`WRES`, `ERES`, `SURF`, `SSHD`, `VSDS`, `PMIB`, `DMKR`) in PC loader order, refusing unread trailing bytes.
-- [`world_resources_encode.py`](world_resources_encode.py) ([tests](world_resources_encode_tests.py)): byte-exact inverse encoder for `WRES` world bodies (`verify --game DIR`, `extract --stdout`, `encode MODEL.json --stdout`, `stage --stdout`, `stage --as-mod --out PARENT --id ID --name TEXT`).
+- [`world_resources_encode.py`](world_resources_encode.py) ([tests](world_resources_encode_tests.py)): byte-exact inverse encoder for `WRES` world bodies (`verify --game DIR`, `extract --game DIR --level N --stdout`, `encode --game DIR MODEL.json --stdout`, `stage --game DIR --level N --stdout`, `stage --game DIR --level N --as-mod --world MODEL.json --out PARENT --id ID --name TEXT`; `--game` may be omitted when `BEA_GAME` is set).
 - [`world_mod_stage.py`](world_mod_stage.py) ([tests](world_mod_stage_tests.py)): packages edited world bodies (`data/worlds/worldNNN.wrd`) and loader-admitted `files={path: bytes}` (replacement files and added multiplayer level archives `data/resources/NNN_res_PC.aya` for levels `850`–`899`, validated by `check_level_archive` and `inline_mesh_walk.py`) into an Onslaught CE mod folder (`PARENT/ID/mod.json`), enforcing CE's loader bounds and publishing via `safe_generated_output.py`.
 - [`inline_mesh_walk.py`](inline_mesh_walk.py) ([tests](inline_mesh_walk_tests.py)): mirrors CE's added-archive inline-mesh walker (`check_inline_mesh(stream, first_id)`) for unnamed rigid meshes and chained meshes (up to 16 in a chain), enforcing bounded counts, sizes and indices with the loader's refusal reasons before a mod is staged.
 - [`mod_starter.py`](mod_starter.py) ([tests](mod_starter_tests.py), [Mod Author Quickstart](../docs/MOD-AUTHOR-QUICKSTART.md)): discovers valid replaceable `data/...` targets and level IDs from a JSON Content Catalogue (`--catalog --list-targets`), scaffolds schema-1 Onslaught CE starter mods safely via `safe_generated_output.py`, and validates them against `bea --check-mods` (`--validate-with`).

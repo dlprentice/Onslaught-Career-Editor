@@ -1,7 +1,7 @@
 # The goal
 
 Status: standing maintainer objective; not complete
-Last updated: 2026-11-21 (repurposed repository as the Onslaught Modding & Content Toolkit; standalone Companion GUI retired into Onslaught CE)
+Last updated: 2026-11-28 (updated Onslaught CE release-line reference to 0.1.17.x)
 Summary: what David wants from the Onslaught preservation ecosystem now, where each part is owned, and the evidence and safety rules that still apply.
 
 This is the maintainer's statement of what is wanted across the project. Measurements can correct implementation claims; they cannot narrow or mark this objective complete. Earlier Ghidra-campaign records remain in Git history and the private historical archive.
@@ -27,7 +27,7 @@ Progress changes an outcome: a player or modder can do something useful that was
 
 [PROGRAM.md](PROGRAM.md) owns the dated cross-project chart and work queue. Product repositories own their detailed release, design and evidence records; [CURRENT_CAPABILITIES.md](CURRENT_CAPABILITIES.md) owns this repository's demonstrated Toolkit capabilities.
 
-**CE release cadence.** CE follows an incremental release cadence (`0.1.14` through `0.1.19`) leading to `0.2.0` for the full milestone. Each release requires passing its Linux and native Windows gates plus maintainer go-ahead.
+**CE release cadence.** CE follows an incremental preview release cadence (currently on the `0.1.17.x` line) leading to `0.2.0` for the full milestone. Each release requires passing its Linux and native Windows gates plus maintainer go-ahead.
 
 ## Evidence and safeguards
 

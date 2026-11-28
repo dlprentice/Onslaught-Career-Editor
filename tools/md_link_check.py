@@ -968,11 +968,27 @@ def _scan_inline_protected_in_span(
     code_ranges: List[Tuple[int, int]] = []
     ignored_html_ranges: List[Tuple[int, int]] = []
     html_tag_ranges: List[Tuple[int, int]] = []
+    open_brackets = 0
     i = span_start
     while i < span_end:
         ch = text[i]
         if markdown_inline and ch == "\\" and i + 1 < span_end:
             i += 2
+            continue
+        if markdown_inline and ch == "[":
+            open_brackets += 1
+            i += 1
+            continue
+        if markdown_inline and ch == "]":
+            if open_brackets > 0:
+                open_brackets -= 1
+                if i + 1 < span_end and text[i + 1] == "(":
+                    scanned = _scan_link_target(text, i + 2, limit=span_end, strict=True)
+                    if scanned is not None:
+                        _raw_target, end_pos = scanned
+                        i = end_pos
+                        continue
+            i += 1
             continue
         if markdown_inline and ch == "`":
             start = i
@@ -1104,13 +1120,20 @@ def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(start <= position < end for start, end in ranges)
 
 
-def _scan_link_target(text: str, start: int, limit: int | None = None) -> Tuple[str, int] | None:
+def _scan_link_target(
+    text: str,
+    start: int,
+    limit: int | None = None,
+    *,
+    strict: bool = False,
+) -> Tuple[str, int] | None:
     """Scan a Markdown inline-link target starting just after ``](``.
 
     Handles angle-bracketed destinations (``<path>``), balanced parentheses in
     destinations (``file_(1).md``), and quoted/parenthesized titles that contain
-    parentheses (``b.md "see (notes)"``), with a same-line fallback so malformed
-    unquoted spaces are still reported as broken paths.
+    parentheses (``b.md "see (notes)"``), with a same-line fallback (disabled
+    when ``strict=True``) so malformed unquoted spaces are still reported as
+    broken paths.
     """
     n = len(text) if limit is None else min(limit, len(text))
     i = start
@@ -1146,6 +1169,8 @@ def _scan_link_target(text: str, start: int, limit: int | None = None) -> Tuple[
                 paren_depth -= 1
             i += 1
         if paren_depth != 0:
+            if strict:
+                return None
             line_end = text.find("\n", start, n)
             close = text.find(")", start, n if line_end < 0 else line_end)
             return (text[start:close], close + 1) if close >= 0 else None
@@ -1185,6 +1210,8 @@ def _scan_link_target(text: str, start: int, limit: int | None = None) -> Tuple[
             if j < n and text[j] == ")":
                 return text[start:j], j + 1
 
+    if strict:
+        return None
     line_end = text.find("\n", start, n)
     close = text.find(")", start, n if line_end < 0 else line_end)
     if close >= 0:
@@ -1224,17 +1251,14 @@ def _iter_inline_links_range(
         j = i + 1
         bracket_depth = 0
         saw_nested_bracket = False
-        has_label = False
         close_bracket = -1
         while j < end:
             span_end = _code_span_end(j, code_ranges, code_starts)
             if span_end is not None:
-                has_label = True
                 j = min(span_end, end)
                 continue
             ch = text[j]
             if ch == "\\" and j + 1 < end:
-                has_label = True
                 j += 2
                 continue
             if ch == "\n" and j + 1 < end and text[j + 1] == "\n":
@@ -1242,7 +1266,6 @@ def _iter_inline_links_range(
             if ch == "[":
                 bracket_depth += 1
                 saw_nested_bracket = True
-                has_label = True
                 j += 1
                 continue
             if ch == "]":
@@ -1250,14 +1273,11 @@ def _iter_inline_links_range(
                     close_bracket = j
                     break
                 bracket_depth -= 1
-                has_label = True
                 j += 1
                 continue
-            has_label = True
             j += 1
         if (
             close_bracket >= 0
-            and has_label
             and close_bracket + 1 < end
             and text[close_bracket + 1] == "("
             and _code_span_end(close_bracket + 1, code_ranges, code_starts) is None
@@ -1754,6 +1774,8 @@ def self_test() -> int:
         "\\\\\\<a id=\"escaped3\"></a>\n",
         "<!-- c1 --> <!-- <a id=\"hidden-after-c1\"></a> -->\n",
         "<pre>a</pre> <pre><a id=\"hidden-after-pre\"></a></pre>\n",
+        "[ok](b.md \"<a id='title-fake-anchor'>\")\n",
+        "[ok](b.md '<a id=\"title-fake-anchor-sq\">')\n",
     ):
         if anchors_in(non_heading_doc) != set():
             failures.append(f"anchors_in({non_heading_doc!r})={sorted(anchors_in(non_heading_doc))}, expected []")
@@ -2015,6 +2037,30 @@ def self_test() -> int:
                 '[ok1](#legacy) [ok2](#after-ml-comment) [ok3](#after-pre) [bad](#escaped)\n',
                 [("#escaped", "anchor")],
                 4,
+            ),
+            (
+                "empty alt image and empty label link",
+                '![](missing-empty-alt.png) [](missing-empty-label.md) ![](pic_(1).png) [](b.md) []()\n',
+                [("missing-empty-alt.png", "path"), ("missing-empty-label.md", "path")],
+                4,
+            ),
+            (
+                "tick in link title does not swallow later broken link",
+                '[ok](b.md "see `") [broken](missing-after-title-tick.md) `\n',
+                [("missing-after-title-tick.md", "path")],
+                2,
+            ),
+            (
+                "html comment in link title does not swallow later broken link",
+                '[ok](b.md "see <!--") [broken](missing-after-title-comment.md) -->\n',
+                [("missing-after-title-comment.md", "path")],
+                2,
+            ),
+            (
+                "html anchor in link title does not inject anchor",
+                '[ok](b.md "<a id=\'fake-title-id\'>") [bad](#fake-title-id)\n',
+                [("#fake-title-id", "anchor")],
+                2,
             ),
         ]
         for label, content, want_broken, want_total in inline_html_cases:

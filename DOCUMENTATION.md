@@ -1,7 +1,7 @@
 # Documentation standard — five fields, derived from what this repository already does, and mechanically enforced
 
 Status: active — the header contract for tracked documentation
-Last updated: 2026-11-21 (repointed historical RE citations to onslaught-preservation after the frozen local reverse-engineering copy was removed)
+Last updated: 2026-11-28 (updated retired local `reverse-engineering/` examples to explicit historical provenance)
 Summary: every tracked document declares whether it is live, how old its claim
 is, and what it settles; a finding additionally declares whether its evidence is
 MEASURED, SOURCE, INFERRED or UNKNOWN, and names its specimen when it quotes
@@ -44,8 +44,8 @@ routinely lands on the continuation line.
 
 Free text, non-empty, not a placeholder. Deliberately **not** a closed
 vocabulary: documents carrying a `Status:` use it to say things a
-fixed token cannot, and the sharpest of them is
-`reverse-engineering/game-mechanics/shield-retail-to-core-translation-policy.md`:
+fixed token cannot, as illustrated by the archived RE policy note
+`shield-retail-to-core-translation-policy.md` (retired from local `reverse-engineering/` to Git history and `onslaught-preservation`):
 
 > Status: **source-backed ownership accepted; rate remains blocked**
 
@@ -80,17 +80,19 @@ two different jobs:
 - **`Verdict:`** when the document makes a claim about the game. Put it first,
   in a blockquote, and make the **title a claim rather than a topic**. This is
   the strongest pattern in the repository and the one that lets a reader stop
-  after ten lines. `reverse-engineering/binary-analysis/terrain-third-light-2026-07-26.md`:
+  after ten lines — for example, in the archived RE finding
+  `terrain-third-light-2026-07-26.md` (retired from local `reverse-engineering/` to Git history):
 
   > Verdict: **two independent falsifications, both precise negatives.**
 
-  A negative verdict is a first-class verdict. `reverse-engineering/binary-analysis/cockpit-lighting-law-2026-07-26.md`
-  states its own uselessness up front — "No renderer change is warranted by this
-  note" — and names the premises it falsified in the same block. That is a good
-  document.
+  A negative verdict is a first-class verdict. Similarly, the archived finding
+  `cockpit-lighting-law-2026-07-26.md` stated its own uselessness up front — "No
+  renderer change is warranted by this note" — and named the premises it
+  falsified in the same block. That is a good document.
 
 - **`Summary:`** when the document makes no claim — an index, a guide, a
-  reference table. `reverse-engineering/quick-reference/cli-parameters.md` already does this.
+  reference table (such as [`README.MD`](README.MD), [`tools/README.md`](tools/README.md),
+  or the archived `cli-parameters.md`).
 
 Say what your verdict rests on, and say explicitly when a prior note is
 corroboration rather than evidence.
@@ -126,8 +128,8 @@ here:
 
 When a document mixes grades, grade it by its **weakest load-bearing claim** and
 partition the body — the structural form
-`## Measured retail input` / `## Source-backed ownership`, already used by
-`reverse-engineering/game-mechanics/shield-retail-to-core-translation-policy.md`, is the model.
+`## Measured retail input` / `## Source-backed ownership` (used in the archived
+`shield-retail-to-core-translation-policy.md`) is the model.
 
 ### `Specimen:` — which binary?
 
@@ -166,13 +168,14 @@ Class is resolved from the path, so nothing has to declare its own type.
 | `FINDING` | A dated write-up that claims something about the game | default for in-scope prose | Status, Date, Verdict, Evidence, + Specimen when it quotes a retail address |
 | `INDEX` | A front door or reference that makes no claim of its own | `_index.md`, `README.md`, `*INDEX*.md` | Status, Date, Summary |
 | `GOVERNANCE` | States what is wanted or required, not what is true | explicit list in the checker | Status, Date, Summary |
-| `FUNCTION-NOTE` | Per-function RE note | `binary-analysis/functions/**/*.md` (except `_index.md`, an INDEX) | `Source File:` trailer naming its `Binary:`, `Last updated:` |
+| `FUNCTION-NOTE` | Per-function RE note (retired to Git history / `onslaught-preservation`; the class stays in the checker) | `binary-analysis/functions/**/*.md` (except `_index.md`, an INDEX) | `Source File:` trailer naming its `Binary:`, `Last updated:` |
 | `WAVE-SHARD` | Fullpass wave review shard (all now in the private RE archive; the class stays in the checker) | `ghidra-fullpass-findings/W*/{primary,adversarial}/*.md` | `Phase:`, `Function count:`, `Reviewed at:` (ISO 8601) |
 
 - **`GOVERNANCE` carries no `Evidence:` and no `Verdict:`.** These documents say
   what is wanted or required. [`GOAL.md`](GOAL.md) is explicitly not superseded
   by measurement; grading it as evidence would be a category error.
-- **`FUNCTION-NOTE` is exempt from the `Specimen:` rule.** 321 of 322 quote a
+- **`FUNCTION-NOTE` is exempt from the `Specimen:` rule.** In the historical
+  function-note corpus (now retired to Git history), 321 of 322 quoted a
   retail address, so the rule would fire on all but one while adding no truth:
   they index functions rather than establish a byte finding, and their own
   trailer already names the binary. Since 2026-10-15 the byte-matching decompilation,

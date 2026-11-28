@@ -10,7 +10,7 @@
   and the pinned source corpus. Faction flavor is carried from
   [world-lore.md](world-lore.md) and marked as fiction. Where this page and a
   measurement disagree, the measurement wins.
-- **Last updated:** 2026-11-21 (replaced private lab path with archive pointer)
+- **Last updated:** 2026-11-28 (corrected `Warspite *` weapon key count to match the census table)
 - **Summary:** all 139 literal weapon-record names, the
   weapon → weapon-mode → round → explosion data model that drives them, and
   what the numbers actually say for the two tutorial weapons measured end to
@@ -169,8 +169,9 @@ bosses reuse it rather than owning three implementations.
 The data table adds exact boss/enemy keys beyond those executable strings:
 `Carver AAM Launcher`, `Carver Laser Cannon`, `Fenrir Beam Laser`,
 `Fenrir Iron Bomb Launcher`, `Gill-M Breath`, `Gill-M Spit`, the five `Hive *`
-keys, `Sentinel Main Gun`, `Thunderhead Missile Launcher`, six `Warspite *`
-keys, and tentacle beam/pulse lasers. Their presence is a data-record fact, not
+keys, `Sentinel Main Gun`, `Thunderhead Missile Launcher`, four further
+`Warspite *` keys (five `Warspite *` keys in total), and tentacle beam/pulse
+lasers. Their presence is a data-record fact, not
 proof that every firing path is reachable in normal play.
 
 ## Complete named weapon-record census

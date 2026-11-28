@@ -1,7 +1,7 @@
 # Onslaught Modding & Content Toolkit: agent guide
 
 Status: active — the single instruction file for this repository; `CLAUDE.md` only points here
-Last updated: 2026-11-21 (updated for repurposing into the Onslaught Modding & Content Toolkit; retired Companion GUI and frozen reverse-engineering copy removed)
+Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: what this repository holds, which documents own its state, and the evidence, data, safety and licensing rules that apply here.
 
 This repository (`Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, asset/format decoders, mod-staging tools, canonical lore library and project overview. If guide files exist above this checkout on your machine, follow them too. Contributors start with [CONTRIBUTING.md](CONTRIBUTING.md#where-to-contribute) and [README.MD](README.MD#setup-and-checks); no private checkout is required.
@@ -29,7 +29,7 @@ Where related work lives:
 
 ## Ground rules
 
-- **Read-only on game installs:** Toolkit inspection, catalogue, inventory and mod-staging tools must never write into a game installation. Outputs go to explicit directories outside the game tree via `tools/safe_generated_output.py` (or stdout).
+- **Read-only on game installs:** Toolkit inspection, catalogue, inventory and mod-staging tools must never write into a game installation. Fresh outputs go to explicit directories outside the game tree via `tools/safe_generated_output.py` (or stdout); `tools/level888_ps2_import.py stage` writes only to an explicit CE user folder outside the game tree with game-install conflict checks and backup/rename/rollback.
 - **Save preservation:** Do not synthesize `.bes` saves from scratch; start from a real baseline and preserve length, reserved fields and unknown bytes. [`tests_shared/fixtures/gold_career_save.bin`](tests_shared/fixtures/README.md) is the one tracked save fixture.
 - **Public-repo boundary:** Never track retail binaries or assets, converted retail material, generated catalogues/inventories, arbitrary saves, raw debugger logs, bulky captures, Ghidra databases or backups, decompiler output, decomp source, credentials or `.env*`. Never quote original-game bytes or private machine paths in tracked text. `npm run test:safety` enforces both; reviewed exceptions live in `tools/public_allowlist_safety_check.py`.
 - **Evidence rules:** Every behaviour or format claim cites a controlled measurement, byte comparison, focused test or pinned function in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp) (cited by function, never quoted). `references/Onslaught` is a source reference, not proof of retail behaviour. Write unknowns explicitly as open questions with a falsifier.

@@ -1,8 +1,8 @@
 # Mod Author Quickstart
 
 Status: active — mod-authoring guide for the Onslaught Modding & Content Toolkit
-Last updated: 2026-11-27
-Summary: end-to-end guide for discovering replaceable game targets with the JSON Content Catalogue, scaffolding a schema-1 Onslaught CE mod with `tools/mod_starter.py`, validating it against `bea --check-mods`, and extending engine behavior via Onslaught CE's `ce_hooks.h` v2.0.
+Last updated: 2026-11-28
+Summary: end-to-end guide for discovering replaceable game targets with the JSON Content Catalogue, scaffolding a schema-1 Onslaught CE mod with `tools/mod_starter.py`, validating it against `bea --check-mods`, and extending engine behavior via Onslaught CE's `ce_hooks.h` v3.0.
 Evidence: SOURCE — verified against `tools/mod_starter.py`, `tools/mod_starter_tests.py`, `tools/world_mod_stage.py`, `tools/content_catalog.py`, and Onslaught CE's `mods.cpp` schema-1 loader contract.
 
 This guide walks through creating, validating, and enabling an **Onslaught CE** schema-1 mod using your own lawfully obtained PC copy of *Battle Engine Aquila* and the Toolkit's stdlib-only Python tools.
@@ -104,6 +104,6 @@ Every time you edit a payload file inside `data/...`, regenerate `mod.json` so i
 
 Note that Onslaught CE automatically disables mods during faithful replays, session recordings, probes, virtual-clock runs, and network sessions so deterministic verification stays unperturbed.
 
-## 6. Going Deeper: Engine Extensions (`ce_hooks.h` v2.0)
+## 6. Going Deeper: Engine Extensions (`ce_hooks.h` v3.0)
 
-Asset and world mods run through the schema-1 mod folder without recompiling the engine. If you want to add new C++ gameplay mechanics, HUD overlays, camera overrides, or custom spawn logic inside Onslaught CE itself, see the [Onslaught CE repository](https://github.com/dlprentice/onslaught-ce) (`docs/mod-author-quickstart.md` and `docs/ce-hooks-api.md`) for the 21-point `ce_hooks.h` v2.0 extension API, `SIM` vs `RENDER` write-fences, and `CE_GATE_LAYER` neutrality rules.
+Asset and world mods run through the schema-1 mod folder without recompiling the engine. If you want to add new C++ gameplay mechanics, HUD overlays, camera overrides, or custom spawn logic inside Onslaught CE itself, see the [Onslaught CE repository](https://github.com/dlprentice/onslaught-ce) (`docs/mod-author-quickstart.md` and `docs/ce-hooks-api.md`) for the 25-point `ce_hooks.h` v3.0 extension API, `SIM` vs `RENDER` write-fences, and `CE_GATE_LAYER` neutrality rules.

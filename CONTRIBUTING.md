@@ -1,7 +1,7 @@
 # Contributing
 
 Status: active — the contributor entry point
-Last updated: 2026-11-21 (updated for repurposing into the Onslaught Modding & Content Toolkit; standalone Companion GUI and frozen reverse-engineering copy retired)
+Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: which public repository takes which kind of work, what a first contribution needs and runs, what must never be added to the repository, and which checks a change owes.
 
 This public repository holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, format/modding tools (`tools/`), canonical lore (`lore/`, `lore-book/`) and the project overview ([`GOAL.md`](GOAL.md), [`PROGRAM.md`](PROGRAM.md)). Keep changes focused and use the existing validation gates.
@@ -60,7 +60,7 @@ New code files start with an `SPDX-License-Identifier: GPL-3.0-only` comment.
 
 Never commit retail binaries, game assets, converted copies, generated catalogues/inventories, arbitrary saves, Ghidra databases or backups, decompiler output, decomp source, debugger logs, private captures, credentials or `.env*` files. Use ignored `local-data/` ([`LOCAL_LAB_OVERLAY.md`](LOCAL_LAB_OVERLAY.md)) for local inputs and generated outputs.
 
-- All Toolkit tools must treat the game installation as read-only and write outputs only to explicit output directories outside the game tree (via `tools/safe_generated_output.py`) or stdout.
+- All Toolkit tools must treat the game installation as read-only and write outputs only to stdout, to fresh explicit output directories outside the game tree via `tools/safe_generated_output.py`, or (for `tools/level888_ps2_import.py stage`) to an explicit Onslaught CE user folder outside the game tree guarded by game-install conflict checks and backup/rename/rollback.
 - Save-related tools must start from real baselines and preserve unknown bytes rather than synthesizing `.bes` saves from scratch.
 - `lore/` is the canonical public lore/history source; errata history lives in [onslaught-preservation's `history/lore-errata.md`](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
 

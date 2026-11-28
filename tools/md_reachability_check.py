@@ -442,16 +442,20 @@ def self_test() -> int:
                 got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
                 if got != set():
                     failures.append(f"nested_ignore {label}: outgoing={got}, expected set()")
-            # Inline HTML attributes with backticks or comment openers must not hide real links.
+            # Inline HTML attributes and link titles with backticks or comment openers must not hide real links.
             for label, content in (
                 ("html attr tick", '<a title="`">ok</a> [real](target.md) `\n'),
                 ("html attr comment open", '<span title="<!--"> [real](target.md) -->\n'),
+                ("link title tick", '[first](titled.md "see `") [real](target.md) `\n'),
+                ("link title comment open", '[first](titled.md "see <!--") [real](target.md) -->\n'),
+                ("empty label link", '[](target.md)\n'),
             ):
                 case_md = root / f"inline_html_{label.replace(' ', '_')}.md"
                 case_md.write_text(content, encoding="utf-8")
                 got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
-                if got != {"target.md"}:
-                    failures.append(f"inline_html {label}: outgoing={got}, expected {{'target.md'}}")
+                expected_inline = {"titled.md", "target.md"} if label.startswith("link title") else {"target.md"}
+                if got != expected_inline:
+                    failures.append(f"inline_html {label}: outgoing={got}, expected {expected_inline}")
             # Under follow_backticks=True, HTML comments, raw HTML blocks, and indented code must not leak reachability,
             # while genuine inline backtick paths in prose and HTML containers still resolve.
             bt_ignore_cases = [
@@ -466,6 +470,7 @@ def self_test() -> int:
                 ("escaped backtick", "See \\`orphan.md` here\n"),
                 ("double tick snippet", "See ``a `orphan.md` b`` here\n"),
                 ("html attr backtick", '<a title="`orphan.md`">ok</a>\n'),
+                ("link title backtick", '[ok](#top "see `orphan.md`")\n'),
                 ("unbalanced space backtick", "See ` orphan.md` here\n"),
                 ("anchor in backtick", "See `orphan.md#other.md` here\n"),
             ]

@@ -1,7 +1,7 @@
 # Security And Private Data Reporting
 
 Status: active disclosure guidance
-Last updated: 2026-11-21 (updated for the repurposed Onslaught Modding & Content Toolkit; retired Companion GUI references removed)
+Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: how to report a defect that touches local paths, generated outputs, mod staging or private data boundaries, and the safety contracts a report is judged against.
 
 The Onslaught Modding & Content Toolkit reads local game installations and produces private local catalogues, inventories, format reports and staged mod folders. Reports should expose only what is needed to reproduce the defect.
@@ -9,7 +9,7 @@ The Onslaught Modding & Content Toolkit reads local game installations and produ
 ## Consequential safety contracts
 
 - Every Toolkit reader and inspector treats the selected game installation as read-only and never modifies or patches game files or executables.
-- Writing tools publish through `tools/safe_generated_output.py` (descriptor-relative no-follow directory traversal, atomic rename, refusal of symlinks, hard links, existing destinations or output roots overlapping a protected game installation).
+- Fresh-output writing tools publish through `tools/safe_generated_output.py` (descriptor-relative no-follow directory traversal, atomic rename, refusal of symlinks, hard links, existing destinations or output roots overlapping a protected game installation). `tools/level888_ps2_import.py stage` writes into an explicit Onslaught CE user folder outside the game tree using game-install conflict refusal, explicit opt-in flags (`--into-my-real-folder`, `--replace`), and backup/rename/rollback.
 - Generated catalogues and inventories use bundle-relative paths, carry the generated-retail-derived JSON marker (refused from Git by `npm run test:safety`) and stay inside ignored `local-data/`.
 - Save-related logic never synthesizes `.bes` saves from scratch and preserves unknown bytes.
 

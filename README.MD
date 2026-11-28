@@ -46,8 +46,8 @@ This is an unofficial community project. It is not affiliated with or endorsed b
 | [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp) | Byte-matching decompilation of the retail executable (5,482/5,482 mapped functions match purely from source in the maintainer tree; 5,449/5,482 in the public export excluding DirectX SDK sample files); GPL-3.0-only |
 | [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation) | Maintained home of *Battle Engine Aquila* game documentation: file formats, saves, mechanics, levels and engine; CC BY-SA 4.0 |
 | [onslaught-godot](https://github.com/dlprentice/onslaught-godot) | Proof-of-concept Godot 4 C# rebuild compared Present by Present with recorded runs; GPL-3.0-only |
-| [`stuart73/Onslaught`](https://github.com/stuart73/Onslaught) | Stuart Gillam's GPL Onslaught source release; pinned as [`references/Onslaught`](references/Onslaught) |
-| [`stuart73/AYAResourceExtractor`](https://github.com/stuart73/AYAResourceExtractor) | Stuart Gillam's resource extractor; pinned as [`references/AYAResourceExtractor`](references/AYAResourceExtractor) |
+| [`dlprentice/Onslaught`](https://github.com/dlprentice/Onslaught) (fork of [`stuart73/Onslaught`](https://github.com/stuart73/Onslaught)) | Pinned fork of Stuart Gillam's GPL Onslaught source release; checked out at [`references/Onslaught`](references/Onslaught) |
+| [`dlprentice/AYAResourceExtractor`](https://github.com/dlprentice/AYAResourceExtractor) (fork of [`stuart73/AYAResourceExtractor`](https://github.com/stuart73/AYAResourceExtractor)) | Pinned fork of Stuart Gillam's resource extractor; checked out at [`references/AYAResourceExtractor`](references/AYAResourceExtractor) |
 
 The two forks under `references/` are pinned references, not contribution targets.
 

@@ -1,7 +1,7 @@
 # Repository and Toolkit Map
 
 Status: active source-routing index
-Last updated: 2026-11-27 (added Level 888 builder, PS2 disc/mesh importers and inline-mesh walker to the Toolkit map)
+Last updated: 2026-11-28 (clarified generated-output vs explicit CE user-folder staging boundary)
 Summary: stable ownership, dependency direction, and entry-point routing for the Onslaught Modding & Content Toolkit, with links to the companion repositories in the ecosystem.
 
 This repository (`dlprentice/Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, byte-level Content Inventory, format/modding tools, canonical lore library and cross-project overview. This index answers **where code and responsibility live**. Use [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md) for demonstrated capability, [`GOAL.md`](GOAL.md) for the direction and [`VALIDATION.md`](VALIDATION.md) for gate selection.
@@ -24,7 +24,8 @@ flowchart LR
     CAT --> WRD["world_resources_decode / world_resources_encode / world_mod_stage / named_things / worldheaders_decode"]
     CAT --> DATA["dds_census / game_tables_decode / battle_engine_config_decode / xap_bank_walk / language_dat_decode / particle_set_walk / physics_values_decode"]
     EDIT["world_edit_move / world_edit_preview / world_thing_index / heightfield_lookup / level_asset_xref"] --> WRD
-    WRITERS["All writing tools"] --> SAFE["tools/safe_generated_output.py"]
+    WRITERS["Fresh-output writers"] --> SAFE["tools/safe_generated_output.py"]
+    STAGE888["level888_ps2_import.py stage"] -. "explicit CE user dir (outside game tree, backup/rollback)" .-> CEUSER["Onslaught CE user folder"]
 ```
 
 ## Content catalogue & inventory

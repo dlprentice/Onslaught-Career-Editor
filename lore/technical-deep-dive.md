@@ -5,9 +5,9 @@
   presentation. It is not a measurement of the shipped PC executable, and where
   it disagrees with one in
   [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
-  measurement wins**. One correction landed 2026-07-28 and is marked at the row
-  it affects.
-- **Last updated:** 2026-11-28 (repointed RE reference wording to `onslaught-preservation`)
+  measurement wins**. Historical errata are recorded in
+  [onslaught-preservation's lore errata](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
+- **Last updated:** 2026-11-28 (corrected resource-file rebuild wording and removed stale inline-marker note)
 - **Summary:** the constraints the team worked under, their memory and resource
   systems, and the cross-platform architecture that let one codebase build for
   PC, Xbox and PS2.
@@ -30,7 +30,7 @@ From the post-mortem:
 
 > "The process relied on an incredibly risky system of **saving objects to disk by writing the entire contents of a C++ class structure** and then manually fixing up pointers and other information when it was reloaded."
 
-Any struct change invalidated all existing save files and required hours of rebuilding.
+Any struct change invalidated all existing resource files and required hours of rebuilding.
 
 ### Cross-Platform Architecture
 

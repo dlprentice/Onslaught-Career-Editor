@@ -6,10 +6,10 @@
   [discord-archive-extract-2026-03.md](https://github.com/dlprentice/onslaught-preservation/blob/main/history/community-history.md); the
   raw channel dumps were retired after extraction, so those cannot be
   re-verified from this repository. **Named people are real and living**: do not
-  merge, infer or extend an identity here without a source that states it. One
-  correction and one explicitly-inferred lead landed 2026-07-28 and are marked
-  at the lines they affect.
-- **Last updated:** 2026-11-28 (updated `references/Onslaught` pin citation)
+  merge, infer or extend an identity here without a source that states it.
+  Historical errata are recorded in
+  [onslaught-preservation's lore errata](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
+- **Last updated:** 2026-11-28 (updated `references/Onslaught` pin citation, reconciled Discord first-name note for Jim with the credits table, and removed stale inline-marker claim)
 - **Summary:** the credited development team, the 2003 PC port team, and where
   the people traced so far are now.
 
@@ -85,7 +85,7 @@ After the console versions were complete, the core team moved onto other project
 | Jeremy Longley | Co-Director | Now at FunFair Technologies |
 | Ben Carter | Lead Programmer | Wrote GDM post-mortem |
 | Jez Elford | Lead Art Director | Concept art |
-| Jim (surname unknown) | Level Designer | With Alex |
+| Jim (first name only in Discord) | Level Designer | Worked with Alex; Lost Toys website credits above list Jim Thompson as level designer (not merged without confirmation) |
 | Neil (surname unknown) | Artist | Created breakable building models |
 | Darran Thomas | Art Director / Founder | Stuart has Facebook contact |
 
