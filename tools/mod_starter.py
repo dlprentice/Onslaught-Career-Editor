@@ -524,22 +524,42 @@ def extract_wres_from_level_archive(game_dir: Path, level: int) -> bytes:
     _, archive_path = resolve_game_file(game_dir, rel)
     raw = read_regular_bounded(archive_path, MAX_FILE_BYTES)
     data = inflate_aya_archive(raw, label=rel, max_bytes=MAX_FILE_BYTES)
-    for tag, at, size in _iter_chunks(data, 0, len(data), label=rel):
-        if tag != b"WRES":
-            continue
-        for wtag, wat, wsize in _iter_chunks(data, at, at + size, label=rel):
-            if wtag != b"WRLD":
-                continue
-            for ktag, kat, ksize in _iter_chunks(data, wat, wat + wsize, label=rel):
-                if ktag == b"RLWD":
-                    if not 0 < ksize <= MAX_WORLD_BYTES:
-                        raise ModStarterError(
-                            f"{rel}: RLWD world payload size {ksize} outside 1..{MAX_WORLD_BYTES}"
-                        )
-                    return data[kat : kat + ksize]
-            raise ModStarterError(f"{rel}: WRES/WRLD contains no RLWD real-world body")
+    wres_chunks = [
+        (at, size) for tag, at, size in _iter_chunks(data, 0, len(data), label=rel) if tag == b"WRES"
+    ]
+    if not wres_chunks:
+        raise ModStarterError(f"{rel}: no top-level WRES chunk found in level archive")
+    if len(wres_chunks) > 1:
+        raise ModStarterError(f"{rel}: world layout contains duplicate WRES chunks")
+    at, size = wres_chunks[0]
+    wrld_chunks = [
+        (wat, wsize) for wtag, wat, wsize in _iter_chunks(data, at, at + size, label=rel) if wtag == b"WRLD"
+    ]
+    if not wrld_chunks:
         raise ModStarterError(f"{rel}: WRES contains no WRLD chunk")
-    raise ModStarterError(f"{rel}: no top-level WRES chunk found in level archive")
+    if len(wrld_chunks) > 1:
+        raise ModStarterError(f"{rel}: world layout contains duplicate WRLD chunks")
+    wat, wsize = wrld_chunks[0]
+    seen_tags: set[bytes] = set()
+    rlwd_body: bytes | None = None
+    for ktag, kat, ksize in _iter_chunks(data, wat, wat + wsize, label=rel):
+        if ktag in (b"WDAT", b"BSWD", b"RLWD"):
+            if ktag in seen_tags:
+                raise ModStarterError(
+                    f"{rel}: world layout contains duplicate {ktag.decode('ascii')} chunks"
+                )
+            seen_tags.add(ktag)
+        if ktag == b"WDAT" and ksize != 8:
+            raise ModStarterError(f"{rel}: world layout WDAT is {ksize} bytes, expected 8")
+        if ktag == b"RLWD":
+            if not 0 < ksize <= MAX_WORLD_BYTES:
+                raise ModStarterError(
+                    f"{rel}: RLWD world payload size {ksize} outside 1..{MAX_WORLD_BYTES}"
+                )
+            rlwd_body = data[kat : kat + ksize]
+    if rlwd_body is None:
+        raise ModStarterError(f"{rel}: WRES/WRLD contains no RLWD real-world body")
+    return rlwd_body
 
 
 def scaffold_mod(
@@ -634,7 +654,17 @@ def _iter_catalog_records(catalog_path: Path):
         if jsonl.is_file():
             target = jsonl
         else:
-            candidates = sorted(p for p in target.glob("*.json", case_sensitive=False) if not p.is_symlink() and p.is_file())
+            try:
+                with os.scandir(target) as entries:
+                    candidates = sorted(
+                        Path(entry.path)
+                        for entry in entries
+                        if entry.name.casefold().endswith(".json")
+                        and not entry.is_symlink()
+                        and entry.is_file(follow_symlinks=False)
+                    )
+            except OSError as error:
+                raise ModStarterError(f"{catalog_path}: cannot list catalog directory: {error}") from error
             if not candidates:
                 raise ModStarterError(f"{catalog_path}: directory contains no assets.jsonl or .json catalog")
             target = candidates[0]
@@ -776,13 +806,21 @@ def _copy_mod_tree_regular(src_mod: Path, dst_mod: Path) -> None:
         raise ModStarterError(f"mod directory is missing or not a directory: {src_mod}")
     src_mod = Path(os.path.abspath(src_mod))
     dst_mod.mkdir(parents=True, exist_ok=True)
-    for dirpath, dirnames, filenames in os.walk(src_mod, followlinks=False):
+    def on_walk_error(error: OSError) -> None:
+        raise ModStarterError(f"cannot read mod directory {error.filename or src_mod}: {error}") from error
+
+    for dirpath, dirnames, filenames in os.walk(src_mod, followlinks=False, onerror=on_walk_error):
         cur = Path(dirpath)
         rel_dir = cur.relative_to(src_mod)
-        for dname in sorted(dirnames):
-            if (cur / dname).is_symlink():
-                raise ModStarterError(f"refusing symlink directory in mod: {cur / dname}")
-            (dst_mod / rel_dir / dname).mkdir(parents=True, exist_ok=True)
+        try:
+            os.stat(os.path.join(dirpath, "."))
+            for dname in sorted(dirnames):
+                info = (cur / dname).lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    raise ModStarterError(f"refusing symlink directory in mod: {cur / dname}")
+                (dst_mod / rel_dir / dname).mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise ModStarterError(f"cannot search mod directory {cur}: {error}") from error
         for fname in sorted(filenames):
             src_file = cur / fname
             data = read_regular_bounded(src_file, MAX_FILE_BYTES)

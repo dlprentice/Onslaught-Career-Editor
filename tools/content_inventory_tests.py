@@ -328,6 +328,92 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(wdat_parts, [(inv.DECODED, 16)])
         self.assertFalse([p for p in reading.problems if p.startswith("WRLD")])
 
+    def test_wres_duplicate_empty_malformed_and_bad_script_native_handling(self):
+        import world_resources_decode as wrd
+        import world_resources_encode as wre
+        chunk = catalog_fixtures.chunk
+        body = catalog_fixtures.world_body()
+        ctx = inv.Context(self.game)
+        valid_wrld = chunk(b"WRLD", chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", body))
+        valid_wres = chunk(b"WRES", valid_wrld)
+
+        # Duplicate WRES: problem recorded, WRES/framing, WRES/WDAT, WRES/RLWD stay REFERENCED.
+        dup_wres = inv.read_archive(catalog_fixtures.aya(pc_prefix() + valid_wres + valid_wres),
+                                    ctx, {"path": "data/resources/200_res_PC.aya"})
+        self.assertIn("WRLD: the world layout does not close: duplicate WRES chunks", dup_wres.problems)
+        dup_wres_parts = part_classes({"parts": dup_wres.account.close()["parts"]})
+        self.assertEqual(dup_wres_parts["WRES/framing"], {inv.REFERENCED})
+        self.assertEqual(dup_wres_parts["WRES/WDAT"], {inv.REFERENCED})
+        self.assertEqual(dup_wres_parts["WRES/RLWD"], {inv.REFERENCED})
+
+        # Duplicate WRLD inside one WRES: problem recorded, WRES/framing, WRES/WDAT, WRES/RLWD stay REFERENCED.
+        dup_wrld = inv.read_archive(catalog_fixtures.aya(pc_prefix() + chunk(b"WRES", valid_wrld + valid_wrld)),
+                                    ctx, {"path": "data/resources/200_res_PC.aya"})
+        self.assertIn("WRLD: the world layout does not close: duplicate WRLD chunks", dup_wrld.problems)
+        dup_wrld_parts = part_classes({"parts": dup_wrld.account.close()["parts"]})
+        self.assertEqual(dup_wrld_parts["WRES/framing"], {inv.REFERENCED})
+        self.assertEqual(dup_wrld_parts["WRES/WDAT"], {inv.REFERENCED})
+        self.assertEqual(dup_wrld_parts["WRES/RLWD"], {inv.REFERENCED})
+
+        # Duplicate RLWD inside one WRLD: problem recorded, WDAT and RLWD stay REFERENCED.
+        dup_rlwd_wrld = chunk(b"WRLD", chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", body) + chunk(b"RLWD", body))
+        dup_rlwd = inv.read_archive(catalog_fixtures.aya(pc_prefix() + chunk(b"WRES", dup_rlwd_wrld)),
+                                    ctx, {"path": "data/resources/200_res_PC.aya"})
+        self.assertIn("WRLD: the world layout does not close: WRLD", dup_rlwd.problems)
+        dup_rlwd_parts = part_classes({"parts": dup_rlwd.account.close()["parts"]})
+        self.assertEqual(dup_rlwd_parts["WRES/WDAT"], {inv.REFERENCED})
+        self.assertEqual(dup_rlwd_parts["WRES/RLWD"], {inv.REFERENCED})
+
+        # Empty WRES (0 WRLD): problem recorded, WRES/framing stays REFERENCED (not DECODED).
+        empty_wres = inv.read_archive(catalog_fixtures.aya(pc_prefix() + chunk(b"WRES", b"")),
+                                      ctx, {"path": "data/resources/200_res_PC.aya"})
+        self.assertIn("WRLD: the world layout does not close: WRES contains no WRLD chunk", empty_wres.problems)
+        empty_parts = part_classes({"parts": empty_wres.account.close()["parts"]})
+        self.assertEqual(empty_parts["WRES/framing"], {inv.REFERENCED})
+
+        # Malformed inner chunk inside WRLD or WRES must not escape read_archive or discard sibling TEXT/MESH accounting.
+        sibling_text = catalog_fixtures.text_record("meshtex\\skin.tga")
+        sibling_mesh = catalog_fixtures.named_mesh_record("authored.msh")
+        for label, bad_wres, expected_prefix in (
+            ("malformed WRLD child", chunk(b"WRES", chunk(b"WRLD", b"WDAT\xFF\xFF\xFF\xFF")), "WRLD:"),
+            ("malformed WRES child", chunk(b"WRES", b"WRLD\xFF\xFF\xFF\xFF"), "WRES:"),
+        ):
+            with self.subTest(label=label):
+                reading = inv.read_archive(
+                    catalog_fixtures.aya(pc_prefix() + sibling_text + sibling_mesh + bad_wres),
+                    ctx, {"path": "data/resources/200_res_PC.aya"},
+                )
+                self.assertEqual(reading.stream, "inflated")
+                self.assertTrue(any(p.startswith(expected_prefix) for p in reading.problems), reading.problems)
+                closed = reading.account.close()
+                parts = part_classes({"parts": closed["parts"]})
+                self.assertEqual(parts["TEXT"], {inv.DECODED})
+                self.assertEqual(parts["MESH/reference"], {inv.DECODED})
+                self.assertEqual(parts["WRES/framing"], {inv.REFERENCED})
+                self.assertGreater(closed["totals"][inv.UNKNOWN], 0)
+
+        # Out-of-range OP_CALL native index in RLWD script marks WRES/RLWD REFERENCED with a problem.
+        model = wre.read_world_model(body)
+        model["scripts"] = [{
+            "name": "BadNative",
+            "code": {
+                "instructions": [[wrd.OP_CALL, 255]],
+                "eventPCs": [-1] * wrd.NUM_SCRIPT_EVENTS,
+                "symbols": [],
+                "nextSymbolIndex": 0,
+                "eventFunctions": [],
+                "tail": [0, 0],
+            },
+            "trailer": "00" * 10,
+        }]
+        bad_script_body = wre.write_world_body(model)
+        bad_script_arc = catalog_fixtures.aya(
+            pc_prefix() + chunk(b"WRES", chunk(b"WRLD", chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", bad_script_body)))
+        )
+        bad_script_reading = inv.read_archive(bad_script_arc, ctx, {"path": "data/resources/200_res_PC.aya"})
+        self.assertTrue(any("CALL names native 255" in p for p in bad_script_reading.problems), bad_script_reading.problems)
+        self.assertEqual(part_classes({"parts": bad_script_reading.account.close()["parts"]})["WRES/RLWD"], {inv.REFERENCED})
+
     def test_names_without_a_terminator_are_referenced(self):
         chunk = catalog_fixtures.chunk
         reference = b"n" * inv.MESH_NAME + struct.pack("<ii", 7, 0) + b"\0"
@@ -2324,10 +2410,58 @@ class BoundaryTests(unittest.TestCase):
                 with self.subTest(file=rel):
                     self.assertTrue(files_by_path[rel]["problems"], rel)
             decomp = root / "decomp"
-            (decomp / "src").mkdir(parents=True)
+            src = decomp / "src"
+            sub = src / "MissionScript"
+            sub.mkdir(parents=True)
+            (src / "Hud.cpp").write_text('const char *s = "spark";\n', encoding="latin-1")
+            (sub / "Script.cpp").write_text('const char *t = "nested";\n', encoding="latin-1")
             with patch.object(inv.os, "scandir", side_effect=OSError("unreadable decomp")):
                 with self.assertRaises(inv.cc.CatalogInputError):
                     inv.code_words(decomp)
+            if os.name != "nt" and not (hasattr(os, "geteuid") and os.geteuid() == 0):
+                for target, mode in ((src, 0), (src, 0o400), (sub, 0), (sub, 0o400), (decomp, 0o400)):
+                    with self.subTest(target=target.name, mode=oct(mode)):
+                        os.chmod(target, mode)
+                        try:
+                            with self.assertRaises(inv.cc.CatalogInputError):
+                                inv.code_words(decomp)
+                        finally:
+                            os.chmod(target, 0o700)
+
+            # Out-of-range OP_CALL native index in RLWD script does not crash build_inventory.
+            import world_resources_decode as wrd
+            import world_resources_encode as wre
+            model = wre.read_world_model(catalog_fixtures.world_body())
+            model["scripts"] = [{
+                "name": "BadNative",
+                "code": {
+                    "instructions": [[wrd.OP_CALL, 255]],
+                    "eventPCs": [-1] * wrd.NUM_SCRIPT_EVENTS,
+                    "symbols": [],
+                    "nextSymbolIndex": 0,
+                    "eventFunctions": [],
+                    "tail": [0, 0],
+                },
+                "trailer": "00" * 10,
+            }]
+            bad_script_body = wre.write_world_body(model)
+            bad_script_arc = catalog_fixtures.aya(
+                pc_prefix() + catalog_fixtures.chunk(
+                    b"WRES",
+                    catalog_fixtures.chunk(
+                        b"WRLD",
+                        catalog_fixtures.chunk(b"WDAT", struct.pack("<ii", -1, 200))
+                        + catalog_fixtures.chunk(b"RLWD", bad_script_body),
+                    ),
+                )
+            )
+            game_bad_script = root / "game_bad_script"
+            authored(game_bad_script)
+            (game_bad_script / "data/resources/200_res_PC.aya").write_bytes(bad_script_arc)
+            inv_bad_script = inv.build_inventory(game_bad_script)
+            row200 = {row["path"]: row for row in inv_bad_script["files"]}["data/resources/200_res_PC.aya"]
+            self.assertTrue(any("CALL names native 255" in p for p in row200["problems"]), row200["problems"])
+            self.assertEqual(part_classes(row200)["WRES/RLWD"], {inv.REFERENCED})
 
 
 if __name__ == "__main__":

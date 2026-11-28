@@ -546,29 +546,40 @@ def chunks(data: bytes, start: int = 0, end: int | None = None):
 
 def level_worlds(raw: bytes) -> dict:
     """WRES/WRLD of an inflated level archive: WDAT's two level numbers (and their offset) and the world bodies."""
+    wres_chunks = []
     for tag, at, size in chunks(raw):
-        if tag != "WRES":
-            continue
-        for wtag, wat, wsize in chunks(raw, at, at + size):
-            if wtag != "WRLD":
-                continue
-            out = {"bodies": {}}
-            for ktag, kat, ksize in chunks(raw, wat, wat + wsize):
-                if ktag == "WDAT":
-                    if "wdatOffset" in out:
-                        raise EncodeError("world layout contains duplicate WDAT chunks")
-                    if ksize < 8:
-                        raise EncodeError("WDAT is shorter than its two level numbers")
-                    if ksize != 8:
-                        raise EncodeError(f"world layout WDAT is {ksize} bytes, expected 8")
-                    out["wdatOffset"] = kat
-                    out["baseLevel"], out["realLevel"] = struct.unpack_from("<ii", raw, kat)
-                elif ktag in ("BSWD", "RLWD"):
-                    if ktag in out["bodies"]:
-                        raise EncodeError(f"world layout contains duplicate {ktag} chunks")
-                    out["bodies"][ktag] = raw[kat:kat + ksize]
-            return out
-    raise EncodeError("no WRES/WRLD chunk")
+        if tag == "WRES":
+            wres_chunks.append((at, size))
+    if not wres_chunks:
+        raise EncodeError("no WRES/WRLD chunk")
+    if len(wres_chunks) > 1:
+        raise EncodeError("world layout contains duplicate WRES chunks")
+    at, size = wres_chunks[0]
+    wrld_chunks = []
+    for wtag, wat, wsize in chunks(raw, at, at + size):
+        if wtag == "WRLD":
+            wrld_chunks.append((wat, wsize))
+    if not wrld_chunks:
+        raise EncodeError("no WRES/WRLD chunk")
+    if len(wrld_chunks) > 1:
+        raise EncodeError("world layout contains duplicate WRLD chunks")
+    wat, wsize = wrld_chunks[0]
+    out = {"bodies": {}}
+    for ktag, kat, ksize in chunks(raw, wat, wat + wsize):
+        if ktag == "WDAT":
+            if "wdatOffset" in out:
+                raise EncodeError("world layout contains duplicate WDAT chunks")
+            if ksize < 8:
+                raise EncodeError("WDAT is shorter than its two level numbers")
+            if ksize != 8:
+                raise EncodeError(f"world layout WDAT is {ksize} bytes, expected 8")
+            out["wdatOffset"] = kat
+            out["baseLevel"], out["realLevel"] = struct.unpack_from("<ii", raw, kat)
+        elif ktag in ("BSWD", "RLWD"):
+            if ktag in out["bodies"]:
+                raise EncodeError(f"world layout contains duplicate {ktag} chunks")
+            out["bodies"][ktag] = raw[kat:kat + ksize]
+    return out
 
 
 def inflate(members: list[bytes]) -> list[bytes]:

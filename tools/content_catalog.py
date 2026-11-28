@@ -2029,10 +2029,12 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
             stats["pathMembersIgnored"] += len(p["members"]) - len(kept)
             out["paths"].append(rec)
         # compiled scripts
+        script_calls: list[tuple[str, list[dict]]] = []
         for tag, sid, s in script_ids_here:
             code = s["code"]
             analysis = wrd.analyse_script(code)
             calls = analysis["calls"]
+            script_calls.append((sid, calls))
             rec = base_record(sid, "script-code", s["name"], rel, arc["source"]["containerSha256"],
                               envelope="lvlr-chunk(WRES/WRLD/" + tag + ")/script", offset=s["offset"],
                               length=s["length"], raw_sha=s["sha256"],
@@ -2156,8 +2158,8 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
             rec["_thingNames"] = sorted((n, sorted(v)) for n, v in name_natives.items())
             out["scripts"].append(rec)
         # names a script of this level gives its own thing at run time (IScript::SetName)
-        runtime = [{"name": n["name"], "script": sid, "pc": n["pc"]} for _tag, sid, s in script_ids_here
-                   for n in named_things.runtime_names(wrd.analyse_script(s["code"])["calls"])]
+        runtime = [{"name": n["name"], "script": sid, "pc": n["pc"]} for sid, calls in script_calls
+                   for n in named_things.runtime_names(calls)]
         out["registries"][level] = level_registry(registry, thing_rid, runtime, undecoded)
         stats["namedThingEntries"] += len(registry["entries"])
         for rec, link in cutscene_links:
@@ -2677,15 +2679,28 @@ def code_references(decomp: Path | None) -> dict:
         raise CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
     if not src_matches:
         raise CatalogInputError("the selected source has no src directory")
-    src = Path(src_matches[0].path)
-    if src.is_symlink():
+    try:
+        src_info = src_matches[0].stat(follow_symlinks=False)
+    except OSError as error:
+        raise CatalogInputError(f"the selected source cannot be read: {error}") from error
+    if stat.S_ISLNK(src_info.st_mode):
         raise CatalogInputError("the selected source and its src directory must not be symlinks")
-    if not src.is_dir():
+    if not stat.S_ISDIR(src_info.st_mode):
         raise CatalogInputError("the selected source has no src directory")
+    src = Path(src_matches[0].path)
     head = git_head_of(decomp)
     refs["source"] = (f"selected source src/ (git HEAD {head}; working tree not verified)" if head else
                       "selected source src/ (unknown commit)")
-    for path in sorted(src.glob("*.cpp", case_sensitive=False), key=lambda p: p.name.casefold()):
+    try:
+        os.stat(os.path.join(os.fspath(src), "."))
+        with os.scandir(src) as entries:
+            cpp_paths = sorted(
+                (Path(entry.path) for entry in entries if entry.name.casefold().endswith(".cpp")),
+                key=lambda p: p.name.casefold(),
+            )
+    except OSError as error:
+        raise CatalogInputError(f"the selected source src directory cannot be read: {error}") from error
+    for path in cpp_paths:
         function = None
         for number, line in enumerate(read_install_file(path).decode("latin-1").splitlines(), 1):
             m = FUNCTION_RE.match(line)

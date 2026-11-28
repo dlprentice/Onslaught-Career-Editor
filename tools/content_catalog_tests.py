@@ -2963,6 +2963,58 @@ class FullAuditRegressionTests(unittest.TestCase):
                 self.assertEqual(len(script_sources), 1)
                 self.assertEqual(script_sources[0]["targetName"], "data/MissionScripts/level200/Intro.msl")
 
+    def test_out_of_range_script_call_native_is_undecoded_without_crashing(self) -> None:
+        prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                  + chunk(b"AYAD", bytes(24)))
+        model = worldenc.read_world_model(world_body())
+        model["scripts"] = [{
+            "name": "BadNative",
+            "code": {
+                "instructions": [[worlddec.OP_CALL, 255]],
+                "eventPCs": [-1] * worlddec.NUM_SCRIPT_EVENTS,
+                "symbols": [],
+                "nextSymbolIndex": 0,
+                "eventFunctions": [],
+                "tail": [0, 0],
+            },
+            "trailer": "00" * 10,
+        }]
+        bad_body = worldenc.write_world_body(model)
+        wrld = chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", bad_body)
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            authored_install(game)
+            (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", wrld))))
+            result = catalog.build_catalog(game)
+            by_id = {asset["id"]: asset for asset in result["assets"]}
+            lvl200 = by_id["level:200"]["level"]
+            self.assertFalse(lvl200["namedThings"]["complete"])
+            self.assertIn("RLWD", lvl200["namedThings"]["undecodedWorlds"])
+            self.assertGreaterEqual(result["archiveStats"]["worldBodiesUndecoded"], 1)
+            gate_out = io.StringIO()
+            with contextlib.redirect_stdout(gate_out):
+                rc = gate.main(["--game", str(game), "--level", "200"])
+            self.assertEqual(rc, 1, gate_out.getvalue())
+            self.assertIn("CALL names native 255", gate_out.getvalue())
+
+    def test_unreadable_decomp_src_raises_catalog_input_error(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("POSIX non-root chmod test")
+        with tempfile.TemporaryDirectory() as tmp:
+            decomp = Path(tmp) / "decomp"
+            src = decomp / "src"
+            src.mkdir(parents=True)
+            (src / "Hud.cpp").write_text('mTex = CDXTexture::FindTexture("Particle\\\\spark.tga", 2, 0, 1, 1, 1);\n',
+                                         encoding="latin-1")
+            for target, mode in ((src, 0), (src, 0o400), (decomp, 0o400)):
+                with self.subTest(target=target.name, mode=oct(mode)):
+                    os.chmod(target, mode)
+                    try:
+                        with self.assertRaises(catalog.CatalogInputError):
+                            catalog.code_references(decomp)
+                    finally:
+                        os.chmod(target, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

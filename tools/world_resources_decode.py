@@ -234,6 +234,10 @@ def read_object_code(r: Reader) -> dict:
         opcode, attr = r.unpack("ii")
         if not 0 <= opcode < len(OPCODES):
             raise DecodeError(f"unknown script opcode {opcode}")
+        if opcode == OP_CALL:
+            index = attr & 0xFF
+            if index >= len(SCRIPT_NATIVES):
+                raise DecodeError(f"CALL names native {index}, beyond the table")
         instructions.append((opcode, attr))
     event_pcs = list(r.unpack(f"{NUM_SCRIPT_EVENTS}i"))
     symbols = []

@@ -251,6 +251,19 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(enc.EncodeError, "duplicate RLWD"):
             enc.level_worlds(dup_rlwd_raw)
 
+        valid_wrld = chunk(b"WRLD", good_wdat + fake_following_chunk)
+        valid_wres = chunk(b"WRES", valid_wrld)
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate WRES"):
+            enc.level_worlds(valid_wres + valid_wres)
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate WRLD"):
+            enc.level_worlds(chunk(b"WRES", valid_wrld + valid_wrld))
+        with self.assertRaisesRegex(enc.EncodeError, "no WRES/WRLD"):
+            enc.level_worlds(chunk(b"WRES", b""))
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate WRES"):
+            enc.shadow_archive(multi_member_archive(valid_wres + valid_wres, 65536))
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate WRLD"):
+            enc.shadow_archive(multi_member_archive(chunk(b"WRES", valid_wrld + valid_wrld), 65536))
+
     def test_shadow_archive_changes_only_the_real_world_level(self) -> None:
         source = game_sized_world_archive()
         raw = b"".join(enc.inflate(enc.read_members(source)))
@@ -683,6 +696,27 @@ class StreamOutputTests(unittest.TestCase):
         }
         analysis = worlddec.analyse_script(code)
         self.assertEqual(analysis["postedEvents"], ["ALARM"])
+
+    def test_read_object_code_and_parse_world_body_reject_out_of_range_call_native(self) -> None:
+        for bad_index in (len(worlddec.SCRIPT_NATIVES), 255):
+            with self.subTest(bad_index=bad_index):
+                script_code = {
+                    "instructions": [[worlddec.OP_CALL, bad_index]],
+                    "eventPCs": [-1] * worlddec.NUM_SCRIPT_EVENTS,
+                    "symbols": [],
+                    "nextSymbolIndex": 0,
+                    "eventFunctions": [],
+                    "tail": [0, 0],
+                }
+                w = enc.Writer()
+                enc.write_code(w, script_code)
+                with self.assertRaisesRegex(worlddec.DecodeError, f"CALL names native {bad_index}, beyond the table"):
+                    worlddec.read_object_code(worlddec.Reader(w.bytes()))
+                model = enc.read_world_model(fixtures.world_body())
+                model["scripts"] = [{"name": "BadNative", "code": script_code, "trailer": "00" * 10}]
+                body = enc.write_world_body(model)
+                with self.assertRaisesRegex(worlddec.DecodeError, f"CALL names native {bad_index}, beyond the table"):
+                    worlddec.parse_world_body(body, PHYSICS, base=False)
 
 
 if __name__ == "__main__":

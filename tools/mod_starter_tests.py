@@ -139,6 +139,37 @@ class ModStarterValidationTests(unittest.TestCase):
             with self.assertRaises(mod_starter.ModStarterError):
                 mod_starter.extract_wres_from_level_archive(game, 120)
 
+            # Duplicate WRES, WRLD, RLWD, WDAT, or wrong-sized WDAT must be refused.
+            bad_layouts = (
+                (130, lvlr_chunk + wres_chunk + wres_chunk, "duplicate WRES"),
+                (131, lvlr_chunk + b"WRES" + struct.pack("<I", len(wrld_chunk) * 2) + wrld_chunk + wrld_chunk, "duplicate WRLD"),
+                (132, lvlr_chunk + b"WRES" + struct.pack("<I", len(wrld_body + rlwd_chunk) + 8)
+                 + b"WRLD" + struct.pack("<I", len(wrld_body + rlwd_chunk)) + wrld_body + rlwd_chunk, "duplicate RLWD"),
+                (133, lvlr_chunk + b"WRES" + struct.pack("<I", len(wdat_chunk + wrld_body) + 8)
+                 + b"WRLD" + struct.pack("<I", len(wdat_chunk + wrld_body)) + wdat_chunk + wrld_body, "duplicate WDAT"),
+                (134, lvlr_chunk + b"WRES" + struct.pack("<I", len(b"WDAT" + struct.pack("<I", 4) + b"1234" + rlwd_chunk) + 8)
+                 + b"WRLD" + struct.pack("<I", len(b"WDAT" + struct.pack("<I", 4) + b"1234" + rlwd_chunk))
+                 + b"WDAT" + struct.pack("<I", 4) + b"1234" + rlwd_chunk, "expected 8"),
+            )
+            for lvl_num, raw_stream, pattern in bad_layouts:
+                with self.subTest(level=lvl_num, pattern=pattern):
+                    (game / f"data/resources/{lvl_num:03d}_res_PC.aya").write_bytes(self._pack_aya(raw_stream))
+                    with self.assertRaisesRegex(mod_starter.ModStarterError, pattern):
+                        mod_starter.extract_wres_from_level_archive(game, lvl_num)
+
+            # Unreadable mod subdirectory must fail _copy_mod_tree_regular instead of silently skipping files.
+            if os.name != "nt" and not (hasattr(os, "geteuid") and os.geteuid() == 0):
+                bad_mod = root / "unreadable-mod"
+                secret_sub = bad_mod / "data" / "secret"
+                secret_sub.mkdir(parents=True)
+                (secret_sub / "a.dat").write_bytes(b"DATA")
+                os.chmod(secret_sub, 0)
+                try:
+                    with self.assertRaises(mod_starter.ModStarterError):
+                        mod_starter._copy_mod_tree_regular(bad_mod, root / "copy-dst")
+                finally:
+                    os.chmod(secret_sub, 0o700)
+
             # Game dir must remain untouched.
             self.assertEqual(lang_bytes, (game / "data/language/english.dat").read_bytes())
 

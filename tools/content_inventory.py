@@ -54,6 +54,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -431,20 +432,37 @@ def read_mesh_record(raw: bytes, at: int, end: int, reading: Reading, ctx: Conte
         account.add(rest, end - rest, UNKNOWN, "MESH/tail")
 
 
-def read_world_chunk(raw: bytes, base: int, size: int, ctx: Context, reading: Reading, level: int | None) -> None:
+def read_world_chunk(raw: bytes, base: int, size: int, ctx: Context, reading: Reading, level: int | None,
+                     *, duplicate_wres: bool = False) -> bool:
     """WRES: WRLD holding WDAT and the world bodies, each read by CWorld::LoadWorld's order.
 
-    WDAT's two level numbers (the base world's, then the real world's) count as decoded only when they fit the layout
-    CWorld::Deserialize reads (content_catalog.world_layout_parts): the real world is this archive's level, and a named
-    base world has its body. Any other layout is a problem, since which worlds the archive supplies is then unknown.
+    WDAT's two level numbers (the base world's, then the real world's) count as decoded only when the archive holds
+    exactly one WRES containing one WRLD whose children fit the layout CWorld::Deserialize reads
+    (content_catalog.world_layout_parts): the real world is this archive's level, and a named base world has its body.
+    Any other layout is a problem, since which worlds the archive supplies is then unknown.
     """
     account = reading.account
-    for tag, body, length in chunks_in(raw, base, base + size):
+    rows = chunks_in(raw, base, base + size)
+    wrld_count = sum(1 for tag, _body, _length in rows if tag == "WRLD")
+    if wrld_count == 0:
+        reading.problems.append("WRLD: the world layout does not close: WRES contains no WRLD chunk")
+    elif wrld_count > 1:
+        reading.problems.append("WRLD: the world layout does not close: duplicate WRLD chunks")
+    ambiguous_container = duplicate_wres or wrld_count != 1
+    framing_ok = not ambiguous_container
+    for tag, body, length in rows:
         if tag != "WRLD":
             account.add(body - 8, 8 + length, UNKNOWN, "WRES/" + tag)
             continue
-        account.add(body - 8, 8, DECODED, "WRES/framing")
-        children = chunks_in(raw, body, body + length)
+        try:
+            children = chunks_in(raw, body, body + length)
+        except (ValueError, struct.error) as error:
+            reading.problems.append(f"WRLD: {error}")
+            account.add(body - 8, 8, REFERENCED, "WRES/framing")
+            framing_ok = False
+            continue
+        account.add(body - 8, 8, REFERENCED if ambiguous_container else DECODED, "WRES/framing")
+        child_counts = collections.Counter(child for child, _at, _size in children)
         wdat = [(at, child_size) for child, at, child_size in children if child == "WDAT"]
         base_level, real_level = (
             struct.unpack_from("<ii", raw, wdat[0][0])
@@ -455,8 +473,9 @@ def read_world_chunk(raw: bytes, base: int, size: int, ctx: Context, reading: Re
                                        real_level if level is None else level)
         if layout:
             reading.problems.append("WRLD: the world layout does not close: " + ", ".join(layout))
+        closed_layout = not layout and not ambiguous_container
         for child, at, child_size in children:
-            if child == "WDAT" and child_size == 8 and not layout:
+            if child == "WDAT" and child_size == 8 and closed_layout:
                 account.add(at - 8, 16, DECODED, "WRES/WDAT")
             elif child == "WDAT":
                 account.add(at - 8, 8 + child_size, REFERENCED, "WRES/WDAT")
@@ -467,9 +486,11 @@ def read_world_chunk(raw: bytes, base: int, size: int, ctx: Context, reading: Re
                     reading.problems.append(f"{child}: {error}")
                     account.add(at - 8, 8 + child_size, REFERENCED, "WRES/" + child)
                     continue
-                account.add(at - 8, 8 + child_size, DECODED, "WRES/" + child)
+                body_class = REFERENCED if (ambiguous_container or child_counts[child] > 1) else DECODED
+                account.add(at - 8, 8 + child_size, body_class, "WRES/" + child)
             else:
                 account.add(at - 8, 8 + child_size, UNKNOWN, "WRES/" + child)
+    return framing_ok
 
 
 VIEW_RECORD = 24  # six floats: left, right, top, bottom, width, height (onslaught-godot's rebuild/tools/materialize_retail_assets.py)
@@ -662,6 +683,9 @@ def read_archive(data: bytes, ctx: Context, row: dict) -> Reading:
     reading = Reading(Account(len(raw)), "inflated", "tools/aya_archive_inventory.py:decode_archive_envelope")
     account = reading.account
     reading.facts = {"members": members, "chunks": len(chunks)}
+    wres_count = sum(1 for chunk in chunks if chunk.tag == "WRES")
+    if wres_count > 1:
+        reading.problems.append("WRLD: the world layout does not close: duplicate WRES chunks")
     for chunk in chunks:
         base = chunk.offset + 8
         tag = chunk.tag
@@ -679,8 +703,14 @@ def read_archive(data: bytes, ctx: Context, row: dict) -> Reading:
             except (ValueError, struct.error) as error:
                 reading.problems.append(f"MESH: {error}")
         elif tag == "WRES":
-            account.add(chunk.offset, 8, DECODED, "WRES/framing")
-            read_world_chunk(raw, base, chunk.size, ctx, reading, archive_level(row["path"]))
+            try:
+                wres_ok = read_world_chunk(raw, base, chunk.size, ctx, reading, archive_level(row["path"]),
+                                           duplicate_wres=wres_count > 1)
+            except (ValueError, struct.error) as error:
+                reading.problems.append(f"WRES: {error}")
+                account.add(chunk.offset, 8, REFERENCED, "WRES/framing")
+            else:
+                account.add(chunk.offset, 8, DECODED if wres_ok else REFERENCED, "WRES/framing")
         elif tag in PAYLOAD_DECODERS:
             payload = raw[base:base + chunk.size]
             try:
@@ -1528,20 +1558,41 @@ def code_words(decomp: Path | None) -> frozenset[str]:
         raise cc.CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
     if not src_matches:
         return frozenset()
-    src_dir = Path(src_matches[0].path)
-    if src_dir.is_symlink():
+    try:
+        src_info = src_matches[0].stat(follow_symlinks=False)
+    except OSError as error:
+        raise cc.CatalogInputError(f"the selected source cannot be read: {error}") from error
+    if stat.S_ISLNK(src_info.st_mode):
         raise cc.CatalogInputError("the selected source and its src directory must not be symlinks")
-    if not src_dir.is_dir():
+    if not stat.S_ISDIR(src_info.st_mode):
         return frozenset()
-    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+    src_dir = Path(src_matches[0].path)
+
+    def unlistable(error: OSError) -> None:
+        where = Path(error.filename) if error.filename else src_dir
+        name = where.relative_to(decomp_abs).as_posix() if where.is_relative_to(decomp_abs) else "src"
+        raise cc.CatalogInputError(f"the selected source {name} cannot be read: {error}") from error
+
+    for dirpath, dirnames, filenames in os.walk(src_dir, onerror=unlistable, followlinks=False):
         dir_path = Path(dirpath)
-        dirnames[:] = sorted(name for name in dirnames if not (dir_path / name).is_symlink())
-        for filename in sorted(filenames):
-            path = dir_path / filename
-            if path.suffix.casefold() in (".cpp", ".h") and not path.is_symlink() and path.is_file():
-                text = cc.read_install_file(path).decode("latin-1")
-                for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
-                    words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
+        try:
+            os.stat(os.path.join(dirpath, "."))
+            kept_dirs = []
+            for name in sorted(dirnames):
+                if not stat.S_ISLNK((dir_path / name).lstat().st_mode):
+                    kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for filename in sorted(filenames):
+                path = dir_path / filename
+                if path.suffix.casefold() not in (".cpp", ".h"):
+                    continue
+                if stat.S_ISREG(path.lstat().st_mode):
+                    text = cc.read_install_file(path).decode("latin-1")
+                    for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
+                        words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
+        except OSError as error:
+            name = dir_path.relative_to(decomp_abs).as_posix()
+            raise cc.CatalogInputError(f"the selected source {name} cannot be searched: {error}") from error
     return frozenset(words)
 
 
