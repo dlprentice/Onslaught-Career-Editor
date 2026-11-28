@@ -1078,6 +1078,54 @@ class CatalogSourceInspectionTests(unittest.TestCase):
             catalog._read_selected_source(self.sources, self.sources / "textures" / ".." / "textures" / "ok.dds",
                                           catalog.SourceReadBudget(1 << 20))
 
+    def test_public_entry_points_reject_symlink_parent_traversal_before_abspath(self):
+        outside = self.repo / "outside-dir"
+        outside.mkdir()
+        sym_dir = self.sources / "sym_dir"
+        sym_dir.symlink_to(outside, target_is_directory=True)
+        good_dds = self.source("real/ok.dds", dds(4, 4))
+        traversed_dds = self.sources / "sym_dir" / ".." / "real" / "ok.dds"
+        # Reject via inspect_catalog_sources even when both valid and traversed paths refer to the same file.
+        rows = self.texture_catalog([good_dds, traversed_dds])
+        selection = self.inspect(rows)
+        self.assertEqual({"rejected": 1, "valid": 1}, selection["status_counts"])
+        statuses = {row["status"]: row for row in rows[0]["occurrences"]}
+        self.assertIn("rejected", statuses)
+        self.assertIsNone(statuses["rejected"]["logical_source_path"])
+        self.assertEqual("parent directory traversal is not permitted", statuses["rejected"]["reason"]["category"])
+        # Reject when source_root itself contains parent traversal.
+        bad_root_rows = self.texture_catalog([good_dds])
+        bad_root_sel = catalog.inspect_catalog_sources(
+            bad_root_rows, [], [],
+            source_root=self.sources / "sym_dir" / ".." / "real",
+            repo_root=self.repo,
+            source_manifests=(self.inputs[id(bad_root_rows)][1], [], []),
+        )
+        self.assertEqual({"rejected": 1}, bad_root_sel["status_counts"])
+        # Reject via inspect_pc_texture_archive (relative, absolute, and root with ..).
+        good_aya = self.source("real/ok.aya", envelope(archive_chunk(b"TEXT", texture_payload(platform="PC"))))
+        for arc_root, arc_path in (
+            (self.sources, Path("sym_dir/../real/ok.aya")),
+            (self.sources, self.sources / "sym_dir" / ".." / "real" / "ok.aya"),
+            (self.sources / "sym_dir" / ".." / "real", Path("ok.aya")),
+        ):
+            with self.subTest(arc_root=arc_root, arc_path=arc_path):
+                res = catalog.inspect_pc_texture_archive(arc_root, arc_path)
+                self.assertEqual("rejected", res["status"])
+                self.assertIsNone(res["logical_source_path"])
+                self.assertIsNone(res["archive_identity"])
+        # Reject through CLI main() without collapsing --inspect-pc-text-archive before inspection.
+        args = self._inspection_cli(good_dds, self.sources)
+        idx = args.index("--inspect-source-root")
+        del args[idx:idx + 2]
+        args += ["--archive-source-root", str(self.sources), "--inspect-pc-text-archive", "sym_dir/../real/ok.aya"]
+        with patch("sys.argv", args), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, catalog.main())
+        written = json.loads((self.bundle / "asset_catalog" / "catalog.json").read_text(encoding="utf-8"))
+        self.assertEqual("rejected", written["pc_archive_texture_inspection"]["status"])
+        self.assertEqual("parent directory traversal is not permitted",
+                         written["pc_archive_texture_inspection"]["reason"]["category"])
+
 
 if __name__ == "__main__":
     unittest.main()

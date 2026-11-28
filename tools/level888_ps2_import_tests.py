@@ -587,6 +587,39 @@ class StageTests(ImportCase):
             self.stage(replace=True)
         self.assertEqual(before, self.snapshot(self.ce), "the earlier staging stays, the bad copy and every file made for it are gone")
 
+    def test_a_preexisting_staging_or_backup_folder_is_refused_without_deleting_it(self) -> None:
+        stamp = imp.time.strftime("%Y%m%dT%H%M%SZ", self.clock())
+        pre_staging = self.ce / "mods" / f".stage-{imp.MOD_ID}-{stamp}"
+        pre_staging.mkdir(parents=True)
+        (pre_staging / "precious.txt").write_bytes(b"keep me")
+        before = self.snapshot(self.ce)
+        with self.assertRaisesRegex(imp.ImportFailure, "already exists"):
+            self.stage()
+        self.assertEqual(before, self.snapshot(self.ce), "pre-existing staging folder must remain intact")
+        self.assertEqual(b"keep me", (pre_staging / "precious.txt").read_bytes())
+
+        # Also protect against a concurrent FileExistsError raised by copytree itself.
+        shutil.rmtree(pre_staging)
+        def race_copytree(source, destination, *args, **kwargs):
+            Path(destination).mkdir()
+            (Path(destination) / "raced.txt").write_bytes(b"keep raced")
+            raise FileExistsError(errno.EEXIST, "File exists", str(destination))
+        with mock.patch.object(shutil, "copytree", race_copytree), self.assertRaisesRegex(imp.ImportFailure, "nothing was changed"):
+            self.stage()
+        self.assertEqual(b"keep raced", (pre_staging / "raced.txt").read_bytes())
+        shutil.rmtree(pre_staging)
+
+        # And a pre-existing moved-aside directory must not be overwritten during --replace.
+        self.stage()
+        self.clock = lambda: (2026, 10, 30, 23, 46, 0, 0, 0, 0)
+        next_stamp = imp.time.strftime("%Y%m%dT%H%M%SZ", self.clock())
+        pre_old = self.ce / "mods" / f"{imp.MOD_ID}.old-{next_stamp}"
+        pre_old.mkdir()
+        before_replace = self.snapshot(self.ce)
+        with self.assertRaisesRegex(imp.ImportFailure, "already exists"):
+            self.stage(replace=True)
+        self.assertEqual(before_replace, self.snapshot(self.ce))
+
     def test_a_folder_that_holds_the_players_own_folder_or_lies_inside_it_is_refused_even_with_the_flag(self) -> None:
         self.make_real()
         before = self.snapshot(self.root / "xdg")

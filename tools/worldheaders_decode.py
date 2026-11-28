@@ -526,8 +526,21 @@ def project_level_metadata(
     return report
 
 
+def _read_worldheaders_input(path: Path) -> bytes:
+    """Read a regular single-link worldheaders.dat once with a size bound (no symlinks)."""
+    from aya_archive_inventory import ArchiveObservationError, read_held_archive
+
+    try:
+        data = read_held_archive(path)
+    except ArchiveObservationError as error:
+        raise SystemExit(f"cannot read {path}: {error.category}") from None
+    if len(data) > MAX_METADATA_BYTES:
+        raise SystemExit(f"refused oversized input {path}: {len(data)} bytes exceeds {MAX_METADATA_BYTES}")
+    return data
+
+
 def run_self_test(path: Path) -> int:
-    data = path.read_bytes()
+    data = _read_worldheaders_input(path)
     wh = parse_worldheaders(data)
 
     checks: list[tuple[str, bool, str]] = []
@@ -675,13 +688,10 @@ def main(argv: list[str]) -> int:
     if args.configurations is not None:
         ap.error("--configurations is only used by --metadata-json")
 
-    if not args.path.exists():
-        raise SystemExit(f"not found: {args.path}")
-
     if args.self_test:
         return run_self_test(args.path)
 
-    data = args.path.read_bytes()
+    data = _read_worldheaders_input(args.path)
     wh = parse_worldheaders(data)
     # The round trip runs on every invocation, not only under --self-test.
     assert_round_trip(data, wh)

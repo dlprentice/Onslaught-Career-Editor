@@ -268,7 +268,7 @@ def walk_vertex_buffer(s: Stream) -> None:
     s.header("vertex buffer")
     vb = s.take(VB_RECORD)
     pieces, stride = i32(vb, 0x108), i32(vb, 0x114)
-    if pieces < 0 or stride < 0:
+    if pieces < 0 or (pieces > 0 and stride < 0):
         raise GrammarError(f"negative vertex buffer pieces ({pieces}) or stride ({stride})")
     for piece in range(pieces):
         s.header("piece counts")

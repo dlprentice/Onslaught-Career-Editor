@@ -341,13 +341,11 @@ def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
             entries = sorted(os.listdir(cur))
         except OSError as error:
             raise ModStarterError(f"cannot search {cur}: {error}") from error
-        match = next((e for e in entries if e == part), None)
-        if match is None:
-            low = part.casefold()
-            matches = [e for e in entries if e.casefold() == low]
-            if len(matches) > 1:
-                raise ModStarterError(f"ambiguous case-colliding path for {rel_path!r} under {cur}")
-            match = matches[0] if matches else None
+        low = part.casefold()
+        matches = [e for e in entries if e.casefold() == low]
+        if len(matches) > 1:
+            raise ModStarterError(f"ambiguous case-colliding path for {rel_path!r} under {cur}")
+        match = matches[0] if matches else None
         if match is None:
             raise ModStarterError(f"game file not found for {rel_path!r} under {game_dir}")
         nxt = cur / match
@@ -386,7 +384,7 @@ def make_world_fixture_bytes(level: int, mod_id: str) -> bytes:
     Useful for unit testing and schema-1 `bea --check-mods` verification without retail data.
     For playable in-game level edits, pass `--game-dir` or `--payload-file` with an encoded `.wrd`.
     """
-    if not isinstance(level, int) or not 0 <= level <= 999:
+    if type(level) is not int or not 0 <= level <= 999:
         raise ModStarterError(f"world level must be 0..999, got {level!r}")
     body = f"ONSLAUGHT_CE_STARTER_WORLD_FIXTURE level={level:03d} id={mod_id}\n".encode("ascii")
     return b"WRES" + struct.pack("<I", len(body)) + body
@@ -458,7 +456,7 @@ def extract_wres_from_level_archive(game_dir: Path, level: int) -> bytes:
     Walks real PC `.aya` `[u32_le compressed_len][zlib_blob]` blocks, then sibling top-level chunks
     `WRES -> WRLD -> RLWD` (skipping `LVLR`, `WDAT`, and `BSWD`), matching `world_resources_encode.py`.
     """
-    if not isinstance(level, int) or not 0 <= level <= 999:
+    if type(level) is not int or not 0 <= level <= 999:
         raise ModStarterError(f"world level must be 0..999, got {level!r}")
     rel = f"data/resources/{level:03d}_res_PC.aya"
     _, archive_path = resolve_game_file(game_dir, rel)
@@ -652,10 +650,10 @@ def discover_catalog_targets(
 
         if rec_type == "level":
             level_obj = record.get("level")
-            if isinstance(level_obj, dict) and isinstance(level_obj.get("number"), int):
+            if isinstance(level_obj, dict) and type(level_obj.get("number")) is int:
                 if 0 <= level_obj["number"] <= 999:
                     levels.add(level_obj["number"])
-            elif isinstance(record.get("levelNumber"), int) and 0 <= record["levelNumber"] <= 999:
+            elif type(record.get("levelNumber")) is int and 0 <= record["levelNumber"] <= 999:
                 levels.add(record["levelNumber"])
 
     # Include added-world paths (`data/worlds/worldNNN.wrd`) for every catalogued level.

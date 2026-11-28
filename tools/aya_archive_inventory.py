@@ -540,16 +540,22 @@ def build_asset_resolver(resource_root: Path) -> AssetResolver:
 
     for texture_dir_name in ("dxtntextures", "textures"):
         texture_root = resource_root / texture_dir_name
-        if not texture_root.exists():
+        if texture_root.is_symlink() or not texture_root.is_dir():
             continue
-        for path in sorted(texture_root.glob("*.aya")):
+        for path in sorted(
+            (p for p in texture_root.glob("*.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+            key=lambda p: p.name.casefold(),
+        ):
             refs = _texture_refs_from_loose_name(path.name)
             for ref in refs:
                 texture_index.setdefault(ref, []).append(str(path))
 
     mesh_root = resource_root / "meshes"
-    if mesh_root.exists():
-        for path in sorted(mesh_root.glob("*.aya")):
+    if not mesh_root.is_symlink() and mesh_root.is_dir():
+        for path in sorted(
+            (p for p in mesh_root.glob("*.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+            key=lambda p: p.name.casefold(),
+        ):
             name = path.name.lower()
             if not name.endswith(".aya"):
                 continue
@@ -871,7 +877,10 @@ def _metadata_is_reparse(metadata: os.stat_result) -> bool:
 
 
 def _path_has_reparse(path: Path) -> bool:
-    path = Path(os.path.abspath(path))
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    path = Path(os.path.abspath(raw))
     current = Path(path.anchor)
     for component in path.parts[1:]:
         current /= component
@@ -901,7 +910,10 @@ def _open_held_archive(path: Path):
 def read_held_archive(path: Path) -> bytes:
     """Read one regular single-link archive once and revalidate its identity."""
 
-    path = Path(os.path.abspath(path))
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        raise ArchiveObservationError("reparse_input")
+    path = Path(os.path.abspath(raw_path))
     try:
         if _path_has_reparse(path):
             raise ArchiveObservationError("reparse_input")

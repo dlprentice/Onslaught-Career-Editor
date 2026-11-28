@@ -112,6 +112,20 @@ def export_corpus(language_dir: Path, stf_path: Path, out_dir: Path) -> dict[str
     if not files:
         raise SystemExit(f"no language dat files found under {language_dir}")
 
+    seen_stems: dict[str, Path] = {}
+    for path in files:
+        stem_key = path.stem.casefold()
+        if stem_key in seen_stems:
+            raise SystemExit(
+                f"ambiguous case-colliding language files under {language_dir}: "
+                f"{seen_stems[stem_key].name} and {path.name}"
+            )
+        if stem_key in ("merged_matrix", "summary"):
+            raise SystemExit(
+                f"language file stem collides with reserved export output: {path.name}"
+            )
+        seen_stems[stem_key] = path
+
     merged: dict[int, dict[str, object]] = {}
     language_summary: list[dict[str, object]] = []
 
@@ -232,6 +246,16 @@ def run_self_test() -> int:
         assert len(tsv_lines) == 2
         assert len(tsv_lines[1].split("\t")) == 5
         assert "Hello\\tWorld" in tsv_lines[1]
+
+        # Case-colliding stems on case-sensitive filesystems must be refused rather than silently overwriting.
+        (lang_dir / "english.dat").write_bytes(dat)
+        collide_out = root / "collide-out"
+        try:
+            export_corpus(lang_dir, stf, collide_out)
+            raise AssertionError("case-colliding language files should be refused")
+        except SystemExit as exc:
+            assert "case-colliding" in str(exc)
+        assert not collide_out.exists()
 
     print("export_language_corpus self-test: PASS")
     return 0

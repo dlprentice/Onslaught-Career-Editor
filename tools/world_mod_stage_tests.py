@@ -1435,6 +1435,10 @@ class LoaderRulesFilesControls(FilesBase):
         (self.game / "data").mkdir(parents=True, exist_ok=True)
         (self.game / "data" / "linked.dat").symlink_to(outside)
         self.assertFalse(stage.game_has_file(self.game, "data/linked.dat"))
+        sym_game = self.root / "sym-game"
+        sym_game.symlink_to(self.game, target_is_directory=True)
+        self.assertTrue(stage.game_has_file(self.game, "data/default physics.dat"))
+        self.assertFalse(stage.game_has_file(sym_game, "data/default physics.dat"))
 
     @staticmethod
     def rewrite_path(mod: Path, old: str, new: str) -> None:

@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -383,6 +384,14 @@ def check_level_archive(raw: bytes, level: int) -> str | None:
 def game_has_file(game: Path, rel: str) -> bool:
     """Whether the selected game folder has the file a manifest path names, each component matched without regard to case
     (the loader's PortGameHasFile): a regular file, reached through folders."""
+    game_path = Path(game)
+    try:
+        info = os.lstat(game_path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+
     def walk(folder: Path, parts: list[str]) -> bool:
         wanted = parts[0].lower()
         try:
@@ -398,7 +407,7 @@ def game_has_file(game: Path, rel: str) -> bool:
         return False
 
     parts = [part for part in rel.split("/") if part]
-    return bool(parts) and walk(Path(game), parts)
+    return bool(parts) and walk(game_path, parts)
 
 
 def file_kind(path: str, data: bytes, game_has: Callable[[str], bool]) -> tuple[str, str | None]:

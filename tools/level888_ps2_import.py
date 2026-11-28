@@ -394,14 +394,24 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
             "launch": ("" if real else f"BEA_USER_DIR={shlex.quote(str(user_dir))} ") + "onslaught-ce -level 888"}
     if dry_run:
         return plan
-    user_dir.mkdir(parents=True, exist_ok=True)
-    mods.mkdir(exist_ok=True)
     staging = mods / f".stage-{mod_id}-{stamp}"
     temporary = user_dir / f".ce.ini.new-{stamp}"
+    if os.path.lexists(staging):
+        raise ImportFailure(f"the mod could not be put in {target} (nothing was changed): {staging} already exists")
+    if plan["movedAside"] and os.path.lexists(plan["movedAside"]):
+        raise ImportFailure(f"the mod could not be put in {target} (nothing was changed): {plan['movedAside']} already exists")
+    user_dir.mkdir(parents=True, exist_ok=True)
+    mods.mkdir(exist_ok=True)
     made: list[Path] = []                       # files this call made, taken away again if a later step fails
-    moved = placed = False
+    moved = placed = staging_owned = False
     try:
-        shutil.copytree(moddir, staging, symlinks=True, copy_function=_copy_regular_nofollow)
+        staging_owned = True
+        try:
+            shutil.copytree(moddir, staging, symlinks=True, copy_function=_copy_regular_nofollow)
+        except FileExistsError as exists_error:
+            if exists_error.filename in (staging, str(staging)):
+                staging_owned = False
+            raise
         check_mod_folder(staging, expect_name=mod_id)            # what was copied is what mod.json describes, before it is put in its place
         with open(temporary, "xb") as handle:
             made.append(temporary)
@@ -421,7 +431,8 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
             shutil.rmtree(target, ignore_errors=True)
         if moved and not target.exists():
             os.replace(plan["movedAside"], target)
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging_owned and not placed:
+            shutil.rmtree(staging, ignore_errors=True)
         for path in made:
             path.unlink(missing_ok=True)
         if isinstance(error, OSError):

@@ -26,7 +26,9 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
+import stat
 import struct
 import sys
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ from typing import Iterable
 
 MAGIC_V3 = 0xFFFFFFBB
 ENTRY_SIZE = 0x0C
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 
 def _u32(data: bytes, off: int) -> int:
@@ -244,6 +247,28 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> bytes:
+    """Read a regular file once without following symlinks and within max_bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"{path}: not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise SystemExit(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise SystemExit(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("path", type=_nonempty_path, help="Path to language .dat (e.g. <game>/data/language/english.dat)")
@@ -262,12 +287,12 @@ def main(argv: list[str]) -> int:
     fmt_group.add_argument("--dump-json", action="store_true", help="Dump filtered entries as JSON")
     args = ap.parse_args(argv)
 
-    data = args.path.read_bytes()
+    data = _read_regular_bounded(args.path)
     lang = parse_lang_dat_bytes(data, path=args.path)
     id_to_name: dict[int, str] = {}
     name_to_id: dict[str, int] = {}
     if not args.no_stf and not args.stf.is_symlink() and args.stf.is_file():
-        id_to_name = parse_text_stf(args.stf)
+        id_to_name = parse_text_stf_bytes(_read_regular_bounded(args.stf))
         name_to_id = {v: k for k, v in id_to_name.items()}
 
     ids: set[int] | None = None

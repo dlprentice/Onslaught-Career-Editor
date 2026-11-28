@@ -465,7 +465,7 @@ def build(
     if not xbox_zip.is_file():
         raise FileNotFoundError(xbox_zip)
     pc: dict[str, Path] = {}
-    for path in pc_root.glob("*_res_PC.aya"):
+    for path in pc_root.glob("*_res_PC.aya", case_sensitive=False):
         key = resource_id(path.name, "_res_pc.aya")
         if key in pc:
             raise ValueError("duplicate PC resource id")

@@ -15,6 +15,8 @@ See: onslaught-preservation/formats/save-format.md (Region 3: Options Block + Ta
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import struct
 import sys
 from dataclasses import dataclass
@@ -25,6 +27,7 @@ OPTIONS_START = 0x24BE
 TAIL_SIZE = 0x56
 ENTRY_SIZE = 0x20
 BASE_SIZE = OPTIONS_START + TAIL_SIZE  # 0x2514
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 # Entry ID -> semantic action name (retail Steam BEA.exe, Feb 2026).
 # Source-of-truth: onslaught-preservation/formats/save-format.md & onslaught-decomp Controller.cpp
@@ -293,16 +296,44 @@ def parse_options_tail(data: bytes, tail_start: int) -> dict[str, object]:
     return out
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> bytes:
+    """Read a regular file once without following symlinks and within max_bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"{path}: not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise SystemExit(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise SystemExit(f"{path}: exceeds {max_bytes}-byte limit")
+    return data
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("path", type=Path, help="Path to .bes or defaultoptions.bea")
+    ap.add_argument("path", type=_nonempty_path, help="Path to .bes or defaultoptions.bea")
     ap.add_argument("--only-active", action="store_true", help="Only show active entries (active!=0)")
     ap.add_argument("--tail-only", action="store_true", help="Only show tail snapshot (skip options entries)")
     ap.add_argument("--no-tail", action="store_true", help="Do not print tail snapshot fields")
     ap.add_argument("--no-summary", action="store_true", help="Do not print the named bindings summary")
     args = ap.parse_args(argv)
 
-    data = args.path.read_bytes()
+    data = _read_regular_bounded(args.path)
     entries, n, scheme_index, language_index = parse_options_entries(data)
 
     print(f"path: {args.path}")

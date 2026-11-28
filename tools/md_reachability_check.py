@@ -37,6 +37,7 @@ import datetime as _dt
 import json
 import re
 import subprocess
+import tempfile
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Set
@@ -103,7 +104,7 @@ def submodule_prefixes() -> tuple[str, ...]:
 def tracked_markdown_files() -> List[Path]:
     try:
         result = subprocess.run(
-            ["git", "ls-files", "*.md", "*.MD"],
+            ["git", "ls-files", "--", ":(icase)*.md"],
             cwd=REPO_ROOT,
             check=True,
             capture_output=True,
@@ -125,8 +126,20 @@ def strip_fenced_code(text: str) -> str:
     return re.sub(r"```.*?```", "", text, flags=re.S)
 
 
+def _link_destination(t: str) -> str:
+    t = t.strip()
+    if t.startswith("<"):
+        close = t.find(">")
+        if close > 0:
+            return t[1:close].strip()
+    title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
+    if title_match:
+        return title_match.group(1)
+    return t
+
+
 def is_external_target(t: str) -> bool:
-    t_l = t.lower()
+    t_l = _link_destination(t).lower()
     return (
         t_l.startswith("#")
         or t_l.startswith("http://")
@@ -138,16 +151,7 @@ def is_external_target(t: str) -> bool:
 
 
 def normalize_target(t: str) -> str:
-    t = t.strip()
-    if t.startswith("<"):
-        close = t.find(">")
-        if close > 0:
-            t = t[1:close].strip()
-    else:
-        # Strip optional markdown link title, e.g. path/to/file.md "Title".
-        title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
-        if title_match:
-            t = title_match.group(1)
+    t = _link_destination(t)
     for sep in ("#", "?"):
         if sep in t:
             t = t.split(sep, 1)[0]
@@ -177,10 +181,10 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
 
     out: Set[Path] = set()
     for raw in raw_targets:
-        raw = raw.strip()
-        if is_external_target(raw):
+        dest = _link_destination(raw)
+        if is_external_target(dest):
             continue
-        target = normalize_target(raw)
+        target = normalize_target(dest)
         if not target:
             continue
         resolved = resolve_local_target(md_path, target)
@@ -204,8 +208,38 @@ def rel(p: Path) -> str:
         return p.as_posix()
 
 
+def self_test() -> int:
+    global REPO_ROOT
+    saved_root = REPO_ROOT
+    failures: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            REPO_ROOT = root
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "Mixed.Md").write_text(
+                '[titled-url](target.md "see https://example.com") '
+                "[angled-mailto](<mailto:user@example.com>) "
+                "[angled-anchor](<#sec>)\n",
+                encoding="utf-8",
+            )
+            (root / "target.md").write_text("# Target\n", encoding="utf-8")
+            subprocess.run(["git", "add", "Mixed.Md", "target.md"], cwd=root, check=True)
+            tracked = [p.name for p in tracked_markdown_files()]
+            if tracked != ["Mixed.Md", "target.md"]:
+                failures.append(f"tracked_markdown_files={tracked}, expected ['Mixed.Md', 'target.md']")
+            targets = {p.name for p in outgoing_markdown_targets(root / "Mixed.Md", False)}
+            if targets != {"target.md"}:
+                failures.append(f"outgoing_markdown_targets={targets}, expected {{'target.md'}}")
+    finally:
+        REPO_ROOT = saved_root
+    print("md_reachability_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))
+    return 0 if not failures else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true", help="Run built-in parser/discovery checks and exit.")
     ap.add_argument(
         "--root",
         action="append",
@@ -226,6 +260,8 @@ def main() -> int:
         help="Exit 1 when any file is classified `orphan`.",
     )
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
 
     root_rels = tuple(args.root) if args.root else DEFAULT_ROOTS
     roots: List[Path] = []

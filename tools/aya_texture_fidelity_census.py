@@ -665,7 +665,10 @@ def scan_dds_shelves(
         ("dxtntextures", dxt_root, False),
         ("textures", mustbe_root, True),
     ):
-        paths = sorted(root.glob("*.aya"), key=lambda path: path.name.casefold())
+        paths = sorted(
+            root.glob("*.aya", case_sensitive=False),
+            key=lambda path: path.name.casefold(),
+        )
         for path in paths:
             stored = aya.read_held_archive(path)
             inflated = aya.inflate_aya_bytes(stored)
@@ -1057,7 +1060,7 @@ def process_corpus(
         by_resource[pair.resource_id].append(pair)
 
     pc_paths: dict[str, Path] = {}
-    for path in pc_resource_root.glob("*_res_PC.aya"):
+    for path in pc_resource_root.glob("*_res_PC.aya", case_sensitive=False):
         key = cross.resource_id(path.name, "_res_pc.aya")
         if key in pc_paths:
             raise ValueError("duplicate PC resource id")
@@ -1659,7 +1662,7 @@ def main(argv: list[str] | None = None) -> int:
         pairs=pairs,
         dds_frames=dds_frames,
     )
-    pc_resource_count = len(list(pc_resource_root.glob("*_res_PC.aya")))
+    pc_resource_count = len(list(pc_resource_root.glob("*_res_PC.aya", case_sensitive=False)))
     source_sha256 = sha256_file(source_file)
     xbox_sha256 = sha256_file(xbox_zip)
     if args.proof_profile == KNOWN_PROFILE:

@@ -155,7 +155,7 @@ FIELD_RE = re.compile(
 # a word character, so \b would refuse to match `2026-07-23T19:35:02Z` and the
 # wave-shard date ratchet would silently never fire.
 ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
-ISO_STAMP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+ISO_STAMP_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})")
 
 # A retail virtual address. The image is based at 0x00400000 and is 2,506,752
 # bytes, so anything in this window is a claim about shipped bytes.
@@ -416,25 +416,38 @@ def check_wave_shard(doc: Doc) -> list[Violation]:
         if name not in doc.fields:
             bad.append(Violation(doc.rel, name.title(), f"missing `{name.title()}:`"))
     reviewed = doc.fields.get("reviewed at", "")
-    if reviewed and not ISO_STAMP_RE.search(reviewed):
-        bad.append(
-            Violation(
-                doc.rel,
-                "Reviewed At",
-                "`Reviewed at:` is not an ISO 8601 timestamp",
-            )
-        )
-
-    match = ISO_DATE_RE.search(reviewed)
     reviewed_on: _dt.date | None = None
-    if match:
-        try:
-            reviewed_on = _dt.date(
-                int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if reviewed:
+        stamp = ISO_STAMP_RE.search(reviewed)
+        if not stamp:
+            bad.append(
+                Violation(
+                    doc.rel,
+                    "Reviewed At",
+                    "`Reviewed at:` is not an ISO 8601 timestamp",
+                )
             )
-        except ValueError:
-            reviewed_on = None
-    if reviewed_on is None or reviewed_on < STANDARD_EFFECTIVE:
+        else:
+            try:
+                reviewed_dt = _dt.datetime(
+                    int(stamp.group(1)),
+                    int(stamp.group(2)),
+                    int(stamp.group(3)),
+                    int(stamp.group(4)),
+                    int(stamp.group(5)),
+                    int(stamp.group(6)),
+                )
+                reviewed_on = reviewed_dt.date()
+            except ValueError:
+                bad.append(
+                    Violation(
+                        doc.rel,
+                        "Reviewed At",
+                        f"`Reviewed at:` is not a valid calendar date/time ({stamp.group(0)})",
+                    )
+                )
+                reviewed_on = None
+    if reviewed_on is not None and reviewed_on < STANDARD_EFFECTIVE:
         return bad
 
     if "export root" not in doc.fields:
@@ -532,8 +545,8 @@ def tracked_markdown(root: Path) -> list[str] | None:
     """
     rels: set[str] = set()
     for args in (
-        ["git", "ls-files", "*.md", "*.MD"],
-        ["git", "ls-files", "--others", "--exclude-standard", "*.md", "*.MD"],
+        ["git", "ls-files", "--", ":(icase)*.md"],
+        ["git", "ls-files", "--others", "--exclude-standard", "--", ":(icase)*.md"],
     ):
         try:
             result = subprocess.run(
@@ -948,6 +961,32 @@ def _self_test() -> int:
             [],
         ),
         (
+            "shard with impossible Reviewed at date fails and does not bypass post-standard checks",
+            FULLPASS_ROOT + "W019/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-02-30T12:00:00Z",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with impossible Reviewed at time fails",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T25:00:00Z"),
+            ["Reviewed At"],
+        ),
+        (
+            "function note with impossible Last updated date fails",
+            FUNCTIONS_ROOT + "AsmInstruction.cpp.md",
+            _mutate(_GOOD_FUNCTION, "2026-06-08", "2026-02-30"),
+            ["Last Updated"],
+        ),
+        (
             "function note missing trailer fails",
             FUNCTIONS_ROOT + "AsmInstruction.cpp.md",
             _mutate(_GOOD_FUNCTION, "> Source File: MissionScript/AsmInstruction.cpp | Binary: BEA.exe\n", ""),
@@ -1026,10 +1065,23 @@ def _self_test() -> int:
             failures += 1
         print(f"  [{'ok ' if ok else 'FAIL'}] non-repo abstains: expected exit 2, got {code}")
 
+    # mixed-case tracked and untracked markdown discovery
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        (repo / "Mixed.Md").write_text("# Mixed\n", encoding="utf-8")
+        (repo / "Other.mD").write_text("# Other\n", encoding="utf-8")
+        subprocess.run(["git", "add", "Mixed.Md"], cwd=repo, check=True)
+        discovered = tracked_markdown(repo)
+        ok = discovered == ["Mixed.Md", "Other.mD"]
+        if not ok:
+            failures += 1
+        print(f"  [{'ok ' if ok else 'FAIL'}] mixed-case markdown discovery: got {discovered}")
+
     if failures:
         print(f"\nSELF-TEST FAILED: {failures} case(s)", file=sys.stderr)
         return 1
-    print(f"\nSELF-TEST PASS ({len(cases) + len(class_cases) + 6} cases)")
+    print(f"\nSELF-TEST PASS ({len(cases) + len(class_cases) + 7} cases)")
     return 0
 
 

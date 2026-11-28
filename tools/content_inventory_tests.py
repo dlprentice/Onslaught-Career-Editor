@@ -1532,6 +1532,15 @@ class GateReaderTests(unittest.TestCase):
         twelve = bytearray(media_fixtures.jpeg_file())
         twelve[twelve.index(b"\xff\xc0") + 4] = 12
         self.assertEqual(gate.jpeg_fields(bytes(twelve))["_details"]["precision"], 12)
+        # Parity with media_readers.walk_jpeg: 0xFF 0x00 outside entropy scans and truncated SOF are unreadable.
+        stuffed_marker = media_fixtures.jpeg_file(before=b"\xff\x00\x00\x02")
+        with self.assertRaises(gate.Unreadable):
+            gate.jpeg_fields(stuffed_marker)
+        with self.assertRaises(inv.media.FormatError):
+            inv.media.walk_jpeg(stuffed_marker)
+        truncated_sof = media_fixtures.jpeg_file(before=b"\xff\xc0\x00\x04\x08\x00")
+        with self.assertRaises(gate.Unreadable):
+            gate.jpeg_fields(truncated_sof)
 
     def test_an_icon_resource_is_proved_only_when_it_holds_and_is_an_icon(self):
         holds = media_fixtures.pe_file(icon_bits=32)

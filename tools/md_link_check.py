@@ -214,7 +214,7 @@ def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
 
 
 def is_external_target(t: str) -> bool:
-    t_l = t.lower()
+    t_l = _link_destination(t).lower()
     if t_l.startswith("#"):
         return True
     if t_l.startswith("http://") or t_l.startswith("https://"):
@@ -340,13 +340,14 @@ def check_links(md_files: List[Path], root: Path) -> Tuple[List[Dict[str, Any]],
             if inside_any_range(m.start(), code_ranges):
                 continue
             raw_target = m.group(1).strip()
+            dest = _link_destination(raw_target)
             fragment = fragment_of(raw_target)
-            if raw_target.startswith("#"):
+            if dest.startswith("#"):
                 total_links += 1
                 if fragment and not LINE_ANCHOR_RE.match(fragment) and fragment.lower() not in anchors_of(p):
                     broken.append({"path": rel, "target": "#" + fragment, "resolved": os.fspath(p), "kind": "anchor"})
                 continue
-            if is_external_target(raw_target):
+            if is_external_target(dest):
                 continue
             target = normalize_target(raw_target)
             if not target:
@@ -397,6 +398,9 @@ def self_test() -> int:
             "[space](my%20file.md) [angh](<b.md#target-heading> \"Angled\") `[inline](b.md#not-checked)`\n\n```\n[fenced](b.md#not-checked)\n```\n"
             "[ok5](#Local-Heading) [up](b.md#upper-name) [l1](b.md#L12C3) [l2](b.md#L12-L20) [l3](b.md#L12C3-L20C9) [q](b.md#target-heading?plain=1)\n"
             "[e](b.md#) [e2](#) [qp](b.md?plain=1) [ang](<b.md>) [root](/b.md) [dir](dir.md#x) `x`[after](b.md#bad-after)\n"
+            "[ang-anchor-ok](<#local-heading>) [ang-anchor-bad](<#does-not-exist>) "
+            "[title-url-bad](missing-titled.md \"see https://example.com\") "
+            "[ang-mailto](<mailto:user@example.com>) [ang-web](<https://example.com> \"Title\")\n"
             "an odd ` tick\n[odd](b.md#odd-tick-missing)\nanother ` tick\n",
             encoding="utf-8")
         (root / "b.md").write_text("# B\n\n## Target heading\n\n<A NAME=\"Upper-Name\"></A>\n", encoding="utf-8")
@@ -412,12 +416,13 @@ def self_test() -> int:
         broken, total, skipped = check_links([root / "a.md", root / "b.md", root / "reverse-engineering" / "frozen.md", root / "live.md"], root)
         got = sorted((item["target"], item["kind"]) for item in broken)
         want = sorted([("b.md#missing-heading", "anchor"), ("#nope", "anchor"), ("missing.md", "path"),
+                       ("#does-not-exist", "anchor"), ("missing-titled.md", "path"),
                        ("b.md#bad-after", "anchor"), ("b.md#odd-tick-missing", "anchor"),
                        ("../VALIDATION.md#no-such-entry", "anchor"), ("VALIDATION.md#moved-entry", "anchor")])
         if got != want:
             failures.append(f"check_links found {got}, expected {want}")
-        if total != 32:
-            failures.append(f"check_links counted {total} links, expected 32")
+        if total != 35:
+            failures.append(f"check_links counted {total} links, expected 35")
         if skipped:
             failures.append(f"check_links skipped {skipped} with no submodule declared")
     for excluded in (

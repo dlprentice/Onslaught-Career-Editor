@@ -302,7 +302,9 @@ def inspect_catalog_sources(
     variants use payload bytes, while occurrence IDs include selection, location
     and the complete held-source identity. Unreadable/rejected rows remain visible.
     """
-    root = Path(os.path.abspath(source_root))
+    raw_root = Path(source_root)
+    root_has_traversal = ".." in raw_root.parts
+    root = Path(os.path.abspath(raw_root))
     path_base = root if repo_root is None else Path(os.path.abspath(repo_root))
     entries = [*textures, *loose_meshes, *embedded_meshes]
     selected: dict[tuple[str, str], dict[str, object]] = {}
@@ -314,12 +316,14 @@ def inspect_catalog_sources(
             # Do not reconstruct paths from repo_rel() display fields: those
             # legacy fields resolve links and lose the original selected path.
             declared = Path(declaration["input"])
-            path = declared
-            if not path.is_absolute():
-                path = path_base / path
-            path = Path(os.path.abspath(path))
+            raw_path = declared if declared.is_absolute() else (path_base / declared)
+            has_traversal = root_has_traversal or ".." in declared.parts or ".." in raw_path.parts
+            path = raw_path if has_traversal else Path(os.path.abspath(raw_path))
             key = (str(kind), str(path))
-            request = selected.setdefault(key, {"kind": kind, "path": path})
+            request = selected.setdefault(
+                key,
+                {"kind": kind, "path": path, "raw_path": raw_path, "has_traversal": has_traversal},
+            )
             if kind == "texture":
                 value = declaration.get("source_inspection")
                 request["packed_requested"] = request.get("packed_requested", False) or value is not None
@@ -349,17 +353,20 @@ def inspect_catalog_sources(
     packed_requested = any(r.get("packed_requested", False) for r in selected.values())
     for index, key in enumerate(sorted(selected)):
         request = selected[key]
-        path, kind = request["path"], request["kind"]
-        try:
-            logical = path.relative_to(root).as_posix()
-        except ValueError:
+        path, raw_path, kind = request["path"], request["raw_path"], request["kind"]
+        if request["has_traversal"]:
             logical = None
+        else:
+            try:
+                logical = path.relative_to(root).as_posix()
+            except ValueError:
+                logical = None
         row: dict[str, object] = {"kind": kind, "logical_source_path": logical,
                                  "source_identity": None, "variant": None}
         try:
             if index >= MAX_INSPECTED_SOURCES:
                 raise SourceInspectionError("notAttempted", "selection source-count budget exhausted")
-            source = _read_selected_source(root, path, budget)
+            source = _read_selected_source(raw_root, raw_path, budget)
             row["source_identity"] = {"length": len(source), "sha256": hashlib.sha256(source).hexdigest()}
             if "inspection_error" in request:
                 raise SourceInspectionError(*request["inspection_error"])
@@ -426,12 +433,19 @@ def inspect_pc_texture_archive(source_root: Path, source_path: Path) -> dict[str
     """
     import aya_texture_fidelity_census as packed
 
-    root = Path(os.path.abspath(source_root))
-    path = Path(os.path.abspath(source_path if source_path.is_absolute() else root / source_path))
-    try:
-        logical = path.relative_to(root).as_posix()
-    except ValueError:
+    raw_root = Path(source_root)
+    raw_source = Path(source_path)
+    raw_joined = raw_source if raw_source.is_absolute() else (raw_root / raw_source)
+    has_traversal = ".." in raw_root.parts or ".." in raw_source.parts or ".." in raw_joined.parts
+    root = Path(os.path.abspath(raw_root))
+    path = Path(os.path.abspath(raw_joined))
+    if has_traversal:
         logical = None
+    else:
+        try:
+            logical = path.relative_to(root).as_posix()
+        except ValueError:
+            logical = None
     descriptor_limits = packed.TextureDescriptorLimits()
     budget = SourceReadBudget(min(MAX_SINGLE_SOURCE_BYTES, aai.MAX_COMPRESSED_BYTES))
     result: dict[str, object] = {
@@ -458,11 +472,13 @@ def inspect_pc_texture_archive(source_root: Path, source_path: Path) -> dict[str
                    "kind": "engineering admission bounds"},
     }
     try:
+        if has_traversal:
+            raise SourceInspectionError("rejected", "parent directory traversal is not permitted")
         if (logical is None or not 1 <= len(logical) <= 4096 or logical == "."
                 or "\\" in logical or ":" in logical or any(ord(c) < 32 for c in logical)
                 or any(part in ("", ".", "..") for part in logical.split("/"))):
             raise SourceInspectionError("rejected", "invalid logical path below explicit archive root")
-        source = _read_selected_source(root, path, budget)
+        source = _read_selected_source(raw_root, raw_joined, budget)
         archive_hash = hashlib.sha256(source).hexdigest()
         result["archive_identity"] = {"length": len(source), "sha256": archive_hash}
         raw, chunks, members, _envelope = aai.decode_archive_envelope(source, "pc-chunked-zlib")
@@ -563,15 +579,16 @@ def protect_catalog_source_locations(out_dir: Path, manifests: tuple[list[dict[s
     physical_output = output.resolve(strict=True)
     for manifest in manifests:
         for declaration in manifest:
-            source = Path(declaration["input"])
-            if not source.is_absolute():
-                source = repo_root / source
-            source = Path(os.path.abspath(source))
+            raw_source = Path(declaration["input"])
+            if not raw_source.is_absolute():
+                raw_source = repo_root / raw_source
+            source = Path(os.path.abspath(raw_source))
             locations = [source]
-            try:
-                locations.append(source.resolve(strict=False))
-            except (OSError, RuntimeError):
-                pass  # The inspection reader owns this unavailable/rejected row.
+            for candidate in (raw_source, source):
+                try:
+                    locations.append(candidate.resolve(strict=False))
+                except (OSError, RuntimeError):
+                    pass  # The inspection reader owns this unavailable/rejected row.
             for location in locations:
                 for target in (output, physical_output):
                     try:
@@ -1269,11 +1286,12 @@ def main() -> int:
     archive_roots = args.archive_source_root or []
     if len(archive_selection) > 1 or len(archive_roots) > 1 or bool(archive_selection) != bool(archive_roots):
         raise SystemExit("select exactly one --inspect-pc-text-archive and one --archive-source-root together")
-    archive_root = Path(os.path.abspath(archive_roots[0])) if archive_roots else None
+    raw_archive_root = Path(archive_roots[0]) if archive_roots else None
+    archive_root = Path(os.path.abspath(raw_archive_root)) if raw_archive_root is not None else None
+    raw_archive_source = Path(archive_selection[0]) if archive_selection else None
     archive_source = None
-    if archive_selection:
-        selected = archive_selection[0]
-        archive_source = Path(os.path.abspath(selected if selected.is_absolute() else archive_root / selected))
+    if raw_archive_source is not None and archive_root is not None:
+        archive_source = Path(os.path.abspath(raw_archive_source if raw_archive_source.is_absolute() else archive_root / raw_archive_source))
 
     args.repo_root = Path(os.path.abspath(args.repo_root))
     args.out_dir = Path(os.path.abspath(args.out_dir))
@@ -1306,7 +1324,8 @@ def main() -> int:
 
         protect_catalog_source_locations(args.out_dir,
             (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest,
-             [{"input": str(archive_source)}] if archive_source is not None else []), args.repo_root)
+             [{"input": str(raw_archive_source if raw_archive_source.is_absolute() else raw_archive_root / raw_archive_source)}]
+             if raw_archive_source is not None and raw_archive_root is not None else []), args.repo_root)
 
         if archive_source is not None and args.inspect_source_root is not None:
             for manifest in (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest):
@@ -1345,8 +1364,8 @@ def main() -> int:
             "goodies": goodies,
         }
 
-        if archive_source is not None:
-            catalog["pc_archive_texture_inspection"] = inspect_pc_texture_archive(archive_root, archive_source)
+        if raw_archive_source is not None and raw_archive_root is not None:
+            catalog["pc_archive_texture_inspection"] = inspect_pc_texture_archive(raw_archive_root, raw_archive_source)
 
         outputs = (("summary.json", summary), ("catalog.json", catalog), ("textures.json", textures),
                    ("loose_meshes.json", loose_meshes), ("embedded_meshes.json", embedded_meshes),

@@ -298,6 +298,20 @@ class MetadataCliTests(unittest.TestCase):
                 self.assertEqual(2, proc.returncode)
                 self.assertIn("non-empty path", proc.stderr)
 
+    def test_default_dump_json_and_self_test_refuse_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            real = Path(temporary) / "worldheaders.dat"
+            real.write_bytes(fixture((100, ["Standard"], (0, 0, 0, 0))))
+            link = Path(temporary) / "link.dat"
+            link.symlink_to(real)
+            for extra in ((), ("--dump-json",), ("--self-test",)):
+                with self.subTest(extra=extra):
+                    ok = self.run_tool(str(real), *extra)
+                    self.assertEqual(0, ok.returncode, ok.stderr)
+                    refused = self.run_tool(str(link), *extra)
+                    self.assertNotEqual(0, refused.returncode)
+                    self.assertIn("reparse_input", refused.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

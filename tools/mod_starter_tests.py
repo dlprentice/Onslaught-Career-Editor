@@ -469,6 +469,30 @@ sys.exit(0)
                 mod_starter.main(["--out", str(root / "empty-game"), "--game-dir", ""])
             self.assertEqual(2, caught.exception.code)
 
+            # Case-colliding game entries must be rejected even when the requested path matches one entry's exact case.
+            (real_game / "data/language/ENGLISH.DAT").write_bytes(b"UPPER")
+            for req in ("data/language/english.dat", "data/language/ENGLISH.DAT", "data/language/English.dat"):
+                with self.subTest(req=req), self.assertRaisesRegex(mod_starter.ModStarterError, "ambiguous case-colliding"):
+                    mod_starter.resolve_game_file(real_game, req)
+
+            # Booleans must never be accepted as integer level numbers.
+            for bad_bool in (True, False):
+                with self.subTest(bad_bool=bad_bool):
+                    with self.assertRaises(mod_starter.ModStarterError):
+                        mod_starter.make_world_fixture_bytes(bad_bool, "bool-test")
+                    with self.assertRaises(mod_starter.ModStarterError):
+                        mod_starter.extract_wres_from_level_archive(real_game, bad_bool)
+            bool_catalog = root / "bool-catalog.json"
+            bool_catalog.write_text(
+                json.dumps([
+                    {"type": "level", "level": {"number": True}},
+                    {"type": "level", "levelNumber": False},
+                ]),
+                encoding="utf-8",
+            )
+            discovered = mod_starter.discover_catalog_targets(bool_catalog)
+            self.assertEqual([], discovered["targets"])
+
     def test_discover_bea_runtime_libs_requires_dxvk_present(self):
         from unittest import mock
         clean_env = {k: v for k, v in os.environ.items() if k != "BEA_PORT_DATA"}

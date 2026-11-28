@@ -689,6 +689,30 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
             with mock.patch.object(inventory, "_path_has_reparse", return_value=True):
                 self._assert_category("reparse_input", lambda: self._api("read_held_archive")(source))
 
+            # Parent traversal (e.g. sym_dir/../real/source.aya) must be rejected before abspath collapses it.
+            real_dir = Path(temporary) / "real"
+            real_dir.mkdir()
+            real_src = real_dir / "source.aya"
+            real_src.write_bytes(fixture)
+            outside = Path(temporary) / "outside"
+            outside.mkdir()
+            sym_dir = Path(temporary) / "sym_dir"
+            sym_dir.symlink_to(outside, target_is_directory=True)
+            traversed = Path(temporary) / "sym_dir" / ".." / "real" / "source.aya"
+            self._assert_category("reparse_input", lambda: self._api("read_held_archive")(traversed))
+
+            # build_asset_resolver must match .AYA case-insensitively and skip symlinked entries.
+            res_root = Path(temporary) / "resources"
+            (res_root / "dxtntextures").mkdir(parents=True)
+            (res_root / "meshes").mkdir(parents=True)
+            (res_root / "dxtntextures" / "TEX_A.TGA(0)dxt1.AYA").write_bytes(b"")
+            (res_root / "meshes" / "M_SHIP.MSH.AYA").write_bytes(b"")
+            (res_root / "meshes" / "m_link.msh.aya").symlink_to(real_src)
+            resolver = inventory.build_asset_resolver(res_root)
+            self.assertIn("ship.msh", resolver.mesh_index)
+            self.assertNotIn("link.msh", resolver.mesh_index)
+            self.assertIn("tex_a.tga", resolver.texture_index)
+
             real_fstat = os.fstat
             calls = 0
 

@@ -26,25 +26,26 @@ def box() -> bytes:
     return chunk("BBOX", inner)
 
 
-def part(pieces: int = 0) -> bytes:
+def part(pieces: int = 0, stride: int = 36) -> bytes:
     fields = {0xB8: 2, 0xBC: 1, 0x10C: 1, 0xC8: 1}  # two virtual frames, one frame with orientation and position
     body = chunk("CMSP", record(walker.PART_RECORD, fields))
     body += box()
     body += chunk("VHFM", bytes(2)) + chunk("HORI", bytes(48)) + chunk("HPOS", bytes(16))
-    vb = record(walker.VB_RECORD, {0x108: pieces, 0x114: 36})
+    vb = record(walker.VB_RECORD, {0x108: pieces, 0x114: stride})
     inner = chunk("CMVB", vb)
     for piece in range(pieces):
-        inner += chunk("MMPT", struct.pack("<6i", 108, 8, 4, 3, 2, 1))
+        vcount = 3 if stride >= 0 else 0
+        inner += chunk("MMPT", struct.pack("<6i", 108, 8, 4, vcount, 2, 1))
         inner += chunk("IBUF", struct.pack("<4H", 0, 1, 2, 2))
-        inner += chunk("VBUF", bytes(36 * 3))
+        inner += chunk("VBUF", bytes(max(0, stride) * vcount))
         inner += chunk("TEXR", struct.pack("<6i", 0, -1, -1, -1, -1, -1))
     body += chunk("PMVB", inner)
     return chunk("MESP", body)
 
 
-def mesh(parts: int = 1, pieces: int = 0) -> bytes:
+def mesh(parts: int = 1, pieces: int = 0, stride: int = 36) -> bytes:
     stream = chunk("CMSH", record(walker.MESH_RECORD, {0x15C: parts})) + chunk("CMST")
-    stream += b"".join(part(pieces) for _ in range(parts))
+    stream += b"".join(part(pieces, stride=stride) for _ in range(parts))
     return stream + box()
 
 
@@ -175,6 +176,17 @@ class WalkTests(unittest.TestCase):
         short_grid = b"GRID" + struct.pack("<I", 12) + b"DATA" + struct.pack("<I", 4) + b"\x00" * 4
         with self.assertRaisesRegex(walker.GrammarError, "grid record"):
             walker.walk_grid(walker.Stream(short_grid, slots))
+
+    def test_zero_piece_vertex_buffer_allows_uninitialized_negative_stride(self):
+        # Retail PC meshes leave CMVB +0x114 uninitialized (often negative) when pieces == 0.
+        for unused_stride in (-1, -145678974):
+            with self.subTest(stride=unused_stride):
+                slots = self.walk(mesh(parts=1, pieces=0, stride=unused_stride))
+                self.assertEqual(slots["vertex buffer"]["CMVB"], 1)
+        with self.assertRaisesRegex(walker.GrammarError, "negative vertex buffer"):
+            self.walk(mesh(parts=1, pieces=1, stride=-4))
+        with self.assertRaisesRegex(walker.GrammarError, "negative vertex buffer"):
+            self.walk(mesh(parts=1, pieces=-1, stride=36))
 
 
 if __name__ == "__main__":

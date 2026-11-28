@@ -589,6 +589,8 @@ def jpeg_fields(data: bytes) -> dict:
             break
         marker = data[at]
         at += 1
+        if marker == 0x00:
+            raise Unreadable("invalid JPEG marker 0x00")
         if marker == 0xD9 or marker == 0xDA:
             break
         if marker == 0x01 or 0xD0 <= marker <= 0xD8:
@@ -598,7 +600,9 @@ def jpeg_fields(data: bytes) -> dict:
         seg_len = struct.unpack_from(">H", data, at)[0]
         if seg_len < 2 or at + seg_len > len(data):
             raise Unreadable("truncated JPEG segment")
-        if marker in JPEG_FRAMES and seg_len >= 8:
+        if marker in JPEG_FRAMES:
+            if seg_len < 8:
+                raise Unreadable("truncated JPEG frame header")
             precision, height, width, components = struct.unpack_from(">BHHB", data, at + 2)
             return expect({"precision": precision, "process": JPEG_PROCESS_NAMES.get(marker, "other")},
                           format="jpeg", width=width, height=height, alpha="none", channels=components)
