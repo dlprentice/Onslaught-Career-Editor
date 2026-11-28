@@ -56,8 +56,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 LINK_OPEN_RE = re.compile(r"\[[^\]]*\]\(")
-# Bare relative paths inside backticks, e.g. `docs/MOD-AUTHOR-QUICKSTART.md`.
-BACKTICK_PATH_RE = re.compile(r"`([^`\n]*?\.md)`", re.IGNORECASE)
 SUBMODULE_PATH_RE = re.compile(r"^\s*path\s*=\s*(.+?)\s*$")
 
 DEFAULT_ROOTS = ("CLAUDE.md", "AGENTS.md", "README.MD")
@@ -270,16 +268,13 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
         text = md_path.read_text(encoding="latin-1")
 
     doc = _md_parser._parse_markdown(text)
-    code_ranges, ignored_html_ranges = _md_parser._scan_inline_protected(text, doc.spans)
-    protected_ranges = sorted(code_ranges + ignored_html_ranges)
+    code_ranges, ignored_html_ranges, html_tag_ranges = _md_parser._scan_inline_protected(text, doc.spans)
+    protected_ranges = sorted(code_ranges + ignored_html_ranges + html_tag_ranges)
     protected_starts = [start for start, _end in protected_ranges]
     excluded = doc.fenced_lines | doc.indented_lines | doc.raw_html_lines
     raw_targets: List[str] = []
     for seg_start, seg_end in _iter_non_code_segments(len(text), doc.parsed_lines, excluded):
         raw_targets.extend(_iter_inline_links_range(text, seg_start, seg_end, protected_ranges, protected_starts))
-    if follow_backticks:
-        for piece in _md_parser._mask_lines_and_ranges(text, doc.parsed_lines, excluded, ignored_html_ranges):
-            raw_targets.extend(m.group(1) for m in BACKTICK_PATH_RE.finditer(piece))
 
     index_names = {base.lower() for base in INDEX_BASENAMES}
     out: Set[Path] = set()
@@ -306,6 +301,20 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
             continue
         if resolved.is_file() and resolved.suffix.lower() == ".md":
             out.add(resolved)
+    if follow_backticks:
+        for start, end in code_ranges:
+            candidate = _md_parser._unwrap_code_span(text[start:end])
+            if (
+                not candidate
+                or candidate != candidate.strip()
+                or any(ch in candidate for ch in ("#", "?"))
+                or not candidate.lower().endswith(".md")
+                or is_external_target(candidate)
+            ):
+                continue
+            resolved = resolve_local_target(md_path, candidate)
+            if resolved is not None and resolved.is_file() and resolved.suffix.lower() == ".md":
+                out.add(resolved)
     return out
 
 
@@ -423,6 +432,9 @@ def self_test() -> int:
                 ("details summary inline code", "<details>\n<summary>`[not-a-link](orphan.md)`</summary>\n</details>\n"),
                 ("div nested comment", "<div>\n<!--\n[not-a-link](orphan.md)\n-->\n</div>\n"),
                 ("div nested pre", "<div>\n<pre>\n[not-a-link](orphan.md)\n</pre>\n</div>\n"),
+                ("html attr fake link", '<a title="[fake](orphan.md)">ok</a>\n'),
+                ("type2 trailing link suppressed", "<!-- note --> [not-a-link](orphan.md)\n"),
+                ("type1 trailing link suppressed", "<pre>code</pre> [not-a-link](orphan.md)\n"),
             ]
             for label, content in nested_ignore_cases:
                 case_md = root / f"nested_{label.replace(' ', '_')}.md"
@@ -430,6 +442,16 @@ def self_test() -> int:
                 got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
                 if got != set():
                     failures.append(f"nested_ignore {label}: outgoing={got}, expected set()")
+            # Inline HTML attributes with backticks or comment openers must not hide real links.
+            for label, content in (
+                ("html attr tick", '<a title="`">ok</a> [real](target.md) `\n'),
+                ("html attr comment open", '<span title="<!--"> [real](target.md) -->\n'),
+            ):
+                case_md = root / f"inline_html_{label.replace(' ', '_')}.md"
+                case_md.write_text(content, encoding="utf-8")
+                got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
+                if got != {"target.md"}:
+                    failures.append(f"inline_html {label}: outgoing={got}, expected {{'target.md'}}")
             # Under follow_backticks=True, HTML comments, raw HTML blocks, and indented code must not leak reachability,
             # while genuine inline backtick paths in prose and HTML containers still resolve.
             bt_ignore_cases = [
@@ -440,6 +462,12 @@ def self_test() -> int:
                 ("script backtick", "<script>\n`orphan.md`\n</script>\n"),
                 ("div nested comment backtick", "<div>\n<!-- `orphan.md` -->\n</div>\n"),
                 ("indented code backtick", "    `orphan.md`\n"),
+                ("prose between code spans", "See `x` orphan.md`y`\n"),
+                ("escaped backtick", "See \\`orphan.md` here\n"),
+                ("double tick snippet", "See ``a `orphan.md` b`` here\n"),
+                ("html attr backtick", '<a title="`orphan.md`">ok</a>\n'),
+                ("unbalanced space backtick", "See ` orphan.md` here\n"),
+                ("anchor in backtick", "See `orphan.md#other.md` here\n"),
             ]
             for label, content in bt_ignore_cases:
                 case_md = root / f"bt_ignore_{label.replace(' ', '_')}.md"
@@ -448,10 +476,16 @@ def self_test() -> int:
                 if got != set():
                     failures.append(f"bt_ignore {label}: outgoing={got}, expected set()")
             bt_live = root / "bt_live.md"
-            bt_live.write_text("See `target.md` and\n\n<div>\n`titled.md`\n</div>\n", encoding="utf-8")
+            bt_live.write_text(
+                "See `target.md` and `` titled.md `` and <a title=\"`\">ok</a> `code-label.md` `\n\n"
+                "<div>\n``\nsub/README.MD\n``\n</div>\n",
+                encoding="utf-8",
+            )
             got_bt_live = {rel(p) for p in outgoing_markdown_targets(bt_live, True)}
-            if got_bt_live != {"target.md", "titled.md"}:
-                failures.append(f"bt_live: outgoing={got_bt_live}, expected {{'target.md', 'titled.md'}}")
+            if got_bt_live != {"target.md", "titled.md", "code-label.md", "sub/README.MD"}:
+                failures.append(
+                    f"bt_live: outgoing={got_bt_live}, expected {{'target.md', 'titled.md', 'code-label.md', 'sub/README.MD'}}"
+                )
     finally:
         REPO_ROOT = saved_root
     print("md_reachability_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))

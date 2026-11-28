@@ -1223,6 +1223,126 @@ def _self_test() -> int:
             ["Specimen"],
         ),
         (
+            "addresses trailing a single-line HTML comment still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<!-- TODO: verify --> The function at `0x004DD6B0` writes 30.0.",
+            ).replace("`0x004DD6B0`", "the dispatch", 1),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing a multi-line HTML comment still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<!--\nnote\n--> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing a single-line pre block still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<pre>code</pre> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing script block still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<script>x</script> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing style block still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<style>.a{}</style> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing textarea block still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<textarea>x</textarea> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing processing instruction still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<?xml version=\"1.0\"?> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing DOCTYPE declaration still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<!DOCTYPE html> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing CDATA section still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<![CDATA[raw]]> 0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses trailing a second masked comment or pre on the same line do not trigger Specimen",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<!-- a --> <!-- 0x004DD6B0 -->\n\n<pre>a</pre> <pre>0x004DD6B0</pre>\n\n<![CDATA[0x004DD6B0]]>",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            [],
+        ),
+        (
+            "addresses after HTML tag attribute containing comment opener still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                '<span title="<!--"> 0x004DD6B0 [broken](missing.md) -->',
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses after backslash-escaped comment opener still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                r"\<!-- 0x004DD6B0 -->",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
             "function note with impossible Last updated date fails",
             FUNCTIONS_ROOT + "AsmInstruction.cpp.md",
             _mutate(_GOOD_FUNCTION, "2026-06-08", "2026-02-30"),
