@@ -42,10 +42,36 @@ def _tsv_cell(value: object) -> str:
     )
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _assert_regular_dir(path: Path) -> Path:
+    """Validate path has no '..' traversal or symlink/reparse components and is a directory."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise UnsafeGeneratedOutputError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            raise FileNotFoundError(abs_path) from None
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise UnsafeGeneratedOutputError(f"reparse path component is not allowed: {current}")
+    if not abs_path.is_dir():
+        raise FileNotFoundError(abs_path)
+    return abs_path
+
+
 def _iter_video_files(video_root: Path) -> list[Path]:
     """Return sorted regular non-symlink *.vid files under video_root without following symlinked directories."""
-    if video_root.is_symlink() or not video_root.is_dir():
-        raise FileNotFoundError(video_root)
+    video_root = _assert_regular_dir(video_root)
     found: list[Path] = []
     for root_dir, dirnames, filenames in os.walk(video_root, followlinks=False):
         root_path = Path(root_dir)
@@ -62,9 +88,31 @@ def _iter_video_files(video_root: Path) -> list[Path]:
 
 
 def _read_video_facts(path: Path) -> tuple[int, str, str]:
-    """Read size, 4-byte magic, and SHA-256 in a single O_NOFOLLOW regular-file pass."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
+    """Read size, 4-byte magic, and SHA-256 in a single component-verified O_NOFOLLOW regular-file pass."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise UnsafeGeneratedOutputError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ValueError(f"video input is not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd = os.open(parts[0], dir_flags)
+        try:
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+        except BaseException:
+            os.close(current_fd)
+            raise
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(abs_path, flags)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -101,7 +149,7 @@ def build_manifest(
     video_root: Path,
     files: list[Path] | None = None,
 ) -> dict[str, object]:
-    video_root = Path(os.path.abspath(video_root))
+    video_root = _assert_regular_dir(video_root)
     files = _iter_video_files(video_root) if files is None else files
     records: list[dict[str, object]] = []
     family_counts: Counter[str] = Counter()
@@ -176,10 +224,8 @@ def write_tsv(output: SecuredOutputRoot, path: Path, manifest: dict[str, object]
 
 
 def write_manifest_outputs(video_root: Path, out_dir: Path) -> tuple[Path, Path, Path]:
-    video_root = Path(os.path.abspath(video_root))
-    if video_root.is_symlink() or not video_root.is_dir():
-        raise FileNotFoundError(video_root)
-    out_dir = Path(os.path.abspath(out_dir))
+    video_root = _assert_regular_dir(video_root)
+    out_dir = _absolutize_preserving_traversal(out_dir)
     video_files = _iter_video_files(video_root)
     json_path = out_dir / "manifest.json"
     tsv_path = out_dir / "manifest.tsv"
@@ -261,6 +307,27 @@ def run_self_test() -> int:
             except UnsafeGeneratedOutputError:
                 assert external.read_text(encoding="utf-8") == "outside-canary"
 
+        # Ancestor symlinks and symlink/.. traversal must be refused before abspath in both build_manifest and write_manifest_outputs.
+        real_parent = Path(tmp) / "real_parent"
+        real_video = real_parent / "video"
+        real_video.mkdir(parents=True)
+        (real_video / "01.vid").write_bytes(b"BIKi" + b"\x05" * 8)
+        sym_parent = Path(tmp) / "sym_parent"
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+        for bad_root in (sym_parent / "video", sym_parent / ".." / "real_parent" / "video"):
+            bad_out = Path(tmp) / "bad-video-out"
+            try:
+                write_manifest_outputs(bad_root, bad_out)
+                raise AssertionError(f"unsafe video root should be refused: {bad_root}")
+            except UnsafeGeneratedOutputError:
+                pass
+            assert not bad_out.exists()
+            try:
+                build_manifest(bad_root)
+                raise AssertionError(f"unsafe video root should be refused by build_manifest: {bad_root}")
+            except UnsafeGeneratedOutputError:
+                pass
+
     print("export_video_manifest self-test: PASS")
     return 0
 
@@ -270,8 +337,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    if args.video_root.is_symlink() or not args.video_root.is_dir():
-        print(f"ERROR: video root does not exist or is not a regular directory: {args.video_root}")
+    try:
+        _assert_regular_dir(args.video_root)
+    except (FileNotFoundError, UnsafeGeneratedOutputError) as exc:
+        print(f"ERROR: video root does not exist or is not a regular directory: {exc}")
         return 1
 
     json_path, tsv_path, summary_path = write_manifest_outputs(

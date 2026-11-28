@@ -83,11 +83,28 @@ class WalkError(ValueError):
     """The independent walk met a folder it cannot list, so the folder's files are not known."""
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
     """Every regular file below the folder and its size, and every other entry: a link (to a directory too, which
     os.walk lists among the directories and does not enter) or a special file, which no account can hold. A folder
     that cannot be listed, or lists its names but cannot be searched, raises WalkError instead of dropping its files."""
-    if game.is_symlink() or not game.is_dir():
+    if _has_traversal_or_reparse(game) or not game.is_dir():
         raise WalkError("the selected folder is a link or is not a directory")
 
     def unlistable(error: OSError) -> None:
@@ -543,30 +560,65 @@ def texture_record_fields(asset: dict, record: bytes, report: "Report") -> dict:
                   channels=FORMAT_CHANNELS.get(name), frames=frames)
 
 
+PNG_SIGNATURE = bytes((137, 80, 78, 71, 13, 10, 26, 10))
 PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}  # samples per pixel by colour type (the PNG specification)
+PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+TGA_FOOTER = b"TRUEVISION-XFILE.\0"
 
 
 def png_fields(data: bytes) -> dict:
-    if data[:8] != bytes((137, 80, 78, 71, 13, 10, 26, 10)) or data[12:16] != b"IHDR":
+    if data[:8] != PNG_SIGNATURE:
         raise Unreadable("not a PNG")
-    width, height, depth, colour = struct.unpack_from(">IIBB", data, 16)
-    interlace = data[28]
-    at, transparency = 8, False
-    while at + 8 <= len(data):
+    at, header, ended, transparency = 8, None, False, False
+    while at < len(data) and not ended:
+        if at + 12 > len(data):
+            raise Unreadable("truncated PNG chunk")
         length, kind = struct.unpack_from(">I4s", data, at)
-        if kind == b"IEND":
-            break
-        transparency |= kind == b"tRNS"
-        at += 12 + length
+        end = at + 12 + length
+        if end > len(data):
+            raise Unreadable("PNG chunk runs past EOF")
+        if zlib.crc32(data[at + 4:at + 8 + length]) != struct.unpack_from(">I", data, end - 4)[0]:
+            raise Unreadable("PNG chunk checksum mismatch")
+        if kind == b"IHDR":
+            if header is not None or length != 13:
+                raise Unreadable("invalid PNG image header")
+            header = struct.unpack_from(">IIBBBBB", data, at + 8)
+        elif header is None:
+            raise Unreadable("first PNG chunk is not IHDR")
+        elif kind == b"IEND":
+            if length != 0:
+                raise Unreadable("invalid PNG end chunk")
+            ended = True
+        elif kind == b"tRNS":
+            transparency = True
+        at = end
+    if header is None or not ended:
+        raise Unreadable("PNG has no end chunk")
+    width, height, depth, colour, compression, filtering, interlace = header
+    if (colour not in PNG_SAMPLES or depth not in PNG_DEPTHS[colour]
+            or compression or filtering or interlace > 1 or not width or not height):
+        raise Unreadable("unsupported PNG image header")
     alpha = "present" if colour in (4, 6) or transparency else "none"
     return expect({"bitDepth": depth, "colourType": colour, "interlace": interlace, "transparencyChunk": transparency},
-                  format="png", width=width, height=height, alpha=alpha, channels=PNG_SAMPLES.get(colour))
+                  format="png", width=width, height=height, alpha=alpha, channels=PNG_SAMPLES[colour])
 
 
 def tga_fields(data: bytes) -> dict:
-    if len(data) < 18:
-        raise Unreadable("shorter than a TGA header")
-    width, height, bits, descriptor = struct.unpack_from("<HHBB", data, 12)
+    if len(data) < 18 + 26:
+        raise Unreadable("shorter than a TGA header and footer")
+    (id_length, palette, image_type, _first, _count, _entry, _x, _y, width, height, bits, descriptor) = (
+        struct.unpack_from("<BBBHHBHHHHBB", data, 0)
+    )
+    if data[-18:] != TGA_FOOTER:
+        raise Unreadable("no TGA version 2 footer")
+    if palette or image_type != 2 or bits not in (16, 24, 32) or not width or not height:
+        raise Unreadable("not an uncompressed true-colour TGA image")
+    extension, developer = struct.unpack_from("<II", data, len(data) - 26)
+    if extension or developer:
+        raise Unreadable("TGA extension or developer area present")
+    pixels = width * height * bits // 8
+    if 18 + id_length + pixels + 26 != len(data):
+        raise Unreadable("TGA header size disagrees with the file")
     alpha_bits = descriptor & 0x0F
     return expect({"bitsPerPixel": bits, "alphaBits": alpha_bits, "firstRowAtTop": bool(descriptor & 0x20)},
                   format="tga", width=width, height=height, alpha="present" if alpha_bits else "none",

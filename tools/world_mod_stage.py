@@ -381,16 +381,46 @@ def check_level_archive(raw: bytes, level: int) -> str | None:
     return None
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _is_regular_directory_chain(path: Path) -> bool:
+    """True only if path has no '..' traversal and every component from anchor through leaf is a real directory."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        return False
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    try:
+        root_info = os.lstat(current)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(root_info.st_mode):
+        return False
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
 def game_has_file(game: Path, rel: str) -> bool:
     """Whether the selected game folder has the file a manifest path names, each component matched without regard to case
     (the loader's PortGameHasFile): a regular file, reached through folders."""
     game_path = Path(game)
-    try:
-        info = os.lstat(game_path)
-    except OSError:
+    if not _is_regular_directory_chain(game_path):
         return False
-    if not stat.S_ISDIR(info.st_mode):
-        return False
+    game_abs = Path(os.path.abspath(game_path))
 
     def walk(folder: Path, parts: list[str]) -> bool:
         wanted = parts[0].lower()
@@ -406,8 +436,12 @@ def game_has_file(game: Path, rel: str) -> bool:
                 return True
         return False
 
+    if "\\" in rel:
+        return False
     parts = [part for part in rel.split("/") if part]
-    return bool(parts) and walk(game_path, parts)
+    if not parts or any(part in (".", "..") for part in parts):
+        return False
+    return walk(game_abs, parts)
 
 
 def file_kind(path: str, data: bytes, game_has: Callable[[str], bool]) -> tuple[str, str | None]:
@@ -501,6 +535,8 @@ def stage_mod(parent: Path, game: Path, mod_id: str, worlds: dict[int, bytes] | 
     against the selected game folder; a world given both ways is refused. Refuses, with nothing written: a destination inside
     the selected game folder (or any game tree), a folder that already holds anything, and everything the manifest builder
     refuses. The files are published in sorted order and mod.json last."""
+    raw_parent = Path(parent)
+    raw_game = Path(game)
     payload = {world_path(level): body for level, body in (worlds or {}).items()}
     if files is None:
         manifest = build_manifest(mod_id, name, version, payload, author=author, description=description,
@@ -514,13 +550,13 @@ def stage_mod(parent: Path, game: Path, mod_id: str, worlds: dict[int, bytes] | 
                 raise ModStageError(f"{path}: given both as a world and as a file")
         payload.update(files)
         manifest = build_files_manifest(mod_id, name, version, payload,
-                                        game_has=lambda rel: game_has_file(Path(os.path.abspath(game)), rel),
+                                        game_has=lambda rel: game_has_file(raw_game, rel),
                                         author=author, description=description, ce_min=ce_min, ce_max=ce_max)
     files = payload
-    root = Path(os.path.abspath(parent)) / mod_id
-    game = Path(os.path.abspath(game))
+    root = _absolutize_preserving_traversal(raw_parent) / mod_id
+    protected_game = _absolutize_preserving_traversal(raw_game)
     try:
-        with SecuredOutputRoot(root, protected_sources=[game]) as secured:
+        with SecuredOutputRoot(root, protected_sources=[protected_game]) as secured:
             existing = sorted(os.listdir(root))
             if existing:
                 raise ModStageError(f"{root} already holds {existing[0]!r}: stage into a new folder (nothing was written)")

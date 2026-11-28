@@ -291,25 +291,82 @@ def build_manifest(
     return raw_json
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
-    """Read a regular, non-symlink file within `max_bytes`."""
-    try:
-        info = path.lstat()
-    except OSError as error:
-        raise ModStarterError(f"cannot stat {path}: {error}") from error
-    if not stat.S_ISREG(info.st_mode):
+    """Read a regular, non-symlink file within `max_bytes`, refusing ancestor symlinks and '..' traversal."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ModStarterError(f"refusing parent directory traversal in path: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
         raise ModStarterError(f"{path}: must be a regular file (not a symlink or directory)")
-    if info.st_size <= 0 or info.st_size > max_bytes:
-        raise ModStarterError(f"{path}: size {info.st_size} outside 1..{max_bytes} bytes")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise ModStarterError(f"cannot open {path}: {error}") from error
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise ModStarterError(f"cannot open {path}: {error}") from error
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise ModStarterError(f"refusing symlink in path: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise ModStarterError(f"cannot open {path}: {error}") from error
     try:
         finfo = os.fstat(fd)
-        if not stat.S_ISREG(finfo.st_mode) or finfo.st_size != info.st_size:
-            raise ModStarterError(f"{path}: file changed while reading")
+        if not stat.S_ISREG(finfo.st_mode):
+            raise ModStarterError(f"{path}: must be a regular file (not a symlink or directory)")
+        if finfo.st_size <= 0 or finfo.st_size > max_bytes:
+            raise ModStarterError(f"{path}: size {finfo.st_size} outside 1..{max_bytes} bytes")
         chunks: list[bytes] = []
         remaining = finfo.st_size
         while remaining > 0:
@@ -329,11 +386,14 @@ def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
 def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
     """Resolve `rel_path` (`data/...`) inside `game_dir` case-insensitively without following symlinks."""
     check_mod_path(rel_path)
-    if game_dir.is_symlink():
-        raise ModStarterError(f"refusing symlink in game directory: {game_dir}")
-    if not game_dir.is_dir():
+    raw_game = Path(game_dir)
+    if _has_traversal_or_reparse(raw_game):
+        if raw_game.exists() or raw_game.is_symlink() or ".." in raw_game.parts:
+            raise ModStarterError(f"refusing symlink or traversal in game directory: {game_dir}")
         raise ModStarterError(f"game directory not found: {game_dir}")
-    cur = game_dir
+    if not raw_game.is_dir():
+        raise ModStarterError(f"game directory not found: {game_dir}")
+    cur = Path(os.path.abspath(raw_game))
     actual_parts: list[str] = []
     parts = rel_path.split("/")
     for index, part in enumerate(parts):
@@ -504,8 +564,8 @@ def scaffold_mod(
         ce_min=ce_min,
         ce_max=ce_max,
     )
-    mod_root = Path(os.path.abspath(out_parent)) / mod_id
-    protected = [Path(os.path.abspath(p)) for p in (protected_sources or [])]
+    mod_root = _absolutize_preserving_traversal(out_parent) / mod_id
+    protected = [_absolutize_preserving_traversal(p) for p in (protected_sources or [])]
     try:
         with SecuredOutputRoot(mod_root, protected_sources=protected) as secured:
             existing = sorted(os.listdir(mod_root))
@@ -569,7 +629,7 @@ def _iter_catalog_records(catalog_path: Path):
         if jsonl.is_file():
             target = jsonl
         else:
-            candidates = sorted(p for p in target.glob("*.json") if not p.is_symlink() and p.is_file())
+            candidates = sorted(p for p in target.glob("*.json", case_sensitive=False) if not p.is_symlink() and p.is_file())
             if not candidates:
                 raise ModStarterError(f"{catalog_path}: directory contains no assets.jsonl or .json catalog")
             target = candidates[0]

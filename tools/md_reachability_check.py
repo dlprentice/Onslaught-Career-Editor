@@ -40,19 +40,20 @@ import subprocess
 import tempfile
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+LINK_OPEN_RE = re.compile(r"\[[^\]]*\]\(")
 # Bare relative paths inside backticks, e.g. `docs/MOD-AUTHOR-QUICKSTART.md`.
 BACKTICK_PATH_RE = re.compile(r"`([^`\n]*?\.md)`", re.IGNORECASE)
 SUBMODULE_PATH_RE = re.compile(r"^\s*path\s*=\s*(.+?)\s*$")
 
 DEFAULT_ROOTS = ("CLAUDE.md", "AGENTS.md", "README.MD")
 
-INDEX_BASENAMES = ("_index.md", "README.md", "readme.md", "index.md")
+INDEX_BASENAMES = ("_index.md", "README.md", "README.MD", "readme.md", "index.md")
 
 EXCLUDE_PREFIXES = (
     ".git/",
@@ -126,13 +127,157 @@ def strip_fenced_code(text: str) -> str:
     return re.sub(r"```.*?```", "", text, flags=re.S)
 
 
+def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
+    """Ranges whose apparent ``[label](target)`` syntax is literal code."""
+    ranges: List[Tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        start = i
+        while i < n and text[i] == "`":
+            i += 1
+        ticks = i - start
+        line_end = text.find("\n", i)
+        if line_end < 0:
+            line_end = n
+        j = i
+        found_end = -1
+        while j < line_end:
+            if text[j] == "`":
+                close_start = j
+                while j < line_end and text[j] == "`":
+                    j += 1
+                if j - close_start == ticks:
+                    found_end = j
+                    break
+            else:
+                j += 1
+        if found_end >= 0:
+            ranges.append((start, found_end))
+            i = found_end
+    return ranges
+
+
+def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in ranges)
+
+
+def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
+    """Scan a Markdown inline-link target starting just after ``](``, preserving parenthesized titles."""
+    n = len(text)
+    i = start
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n or text[i] == "\n":
+        return None
+    if text[i] == ")":
+        return text[start:i], i + 1
+
+    if text[i] == "<":
+        i += 1
+        while i < n and text[i] not in ">\n":
+            if text[i] == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+            else:
+                i += 1
+        if i >= n or text[i] != ">":
+            return None
+        i += 1
+    else:
+        paren_depth = 0
+        while i < n and text[i] not in " \t\r\n":
+            ch = text[i]
+            if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    return text[start:i], i + 1
+                paren_depth -= 1
+            i += 1
+        if paren_depth != 0:
+            line_end = text.find("\n", start)
+            close = text.find(")", start, n if line_end < 0 else line_end)
+            return (text[start:close], close + 1) if close >= 0 else None
+
+    ws_start = i
+    while i < n and text[i] in " \t\r\n":
+        if text[i] == "\n" and i + 1 < n and text[i + 1] == "\n":
+            return None
+        i += 1
+    if i < n and text[i] == ")":
+        return text[start:i], i + 1
+
+    if i > ws_start and i < n and text[i] in ('"', "'", "("):
+        open_ch = text[i]
+        close_ch = ")" if open_ch == "(" else open_ch
+        j = i + 1
+        ok = False
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "\n" and j + 1 < n and text[j + 1] == "\n":
+                break
+            if open_ch == "(" and ch == "(":
+                break
+            if ch == close_ch:
+                j += 1
+                ok = True
+                break
+            j += 1
+        if ok:
+            while j < n and text[j] in " \t\r\n":
+                if text[j] == "\n" and j + 1 < n and text[j + 1] == "\n":
+                    break
+                j += 1
+            if j < n and text[j] == ")":
+                return text[start:j], j + 1
+
+    line_end = text.find("\n", start)
+    close = text.find(")", start, n if line_end < 0 else line_end)
+    if close >= 0:
+        return text[start:close], close + 1
+    return None
+
+
+def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str]:
+    targets: List[str] = []
+    pos = 0
+    while True:
+        match = LINK_OPEN_RE.search(text, pos)
+        if not match:
+            break
+        if inside_any_range(match.start(), code_ranges):
+            pos = match.end()
+            continue
+        scanned = _scan_link_target(text, match.end())
+        if scanned is None:
+            pos = match.end()
+            continue
+        raw_target, end_pos = scanned
+        targets.append(raw_target)
+        pos = end_pos
+    return targets
+
+
 def _link_destination(t: str) -> str:
     t = t.strip()
     if t.startswith("<"):
         close = t.find(">")
         if close > 0:
             return t[1:close].strip()
-    title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
+    title_match = re.match(
+        r'^(\S+)\s+(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\((?:\\.|[^()\\])*\))\s*$',
+        t,
+        flags=re.S,
+    )
     if title_match:
         return title_match.group(1)
     return t
@@ -175,10 +320,12 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
         text = md_path.read_text(encoding="latin-1")
 
     body = strip_fenced_code(text)
-    raw_targets: List[str] = [m.group(1) for m in LINK_RE.finditer(body)]
+    code_ranges = inline_code_ranges(body)
+    raw_targets: List[str] = iter_inline_links(body, code_ranges)
     if follow_backticks:
         raw_targets.extend(m.group(1) for m in BACKTICK_PATH_RE.finditer(body))
 
+    index_names = {base.lower() for base in INDEX_BASENAMES}
     out: Set[Path] = set()
     for raw in raw_targets:
         dest = _link_destination(raw)
@@ -191,10 +338,15 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
         if resolved is None:
             continue
         if resolved.is_dir():
-            for base in INDEX_BASENAMES:
-                cand = (resolved / base).resolve()
-                if cand.is_file() and cand.is_relative_to(REPO_ROOT):
-                    out.add(cand)
+            try:
+                children = sorted(resolved.iterdir(), key=lambda p: p.name.casefold())
+            except OSError:
+                children = []
+            for child in children:
+                if child.name.lower() in index_names:
+                    cand = child.resolve()
+                    if cand.is_file() and cand.is_relative_to(REPO_ROOT):
+                        out.add(cand)
             continue
         if resolved.is_file() and resolved.suffix.lower() == ".md":
             out.add(resolved)
@@ -219,18 +371,31 @@ def self_test() -> int:
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             (root / "Mixed.Md").write_text(
                 '[titled-url](target.md "see https://example.com") '
+                '[titled-parens](titled.md "see (notes)") '
+                "`[not-a-link](orphan.md)` "
+                "[sub](sub/) "
                 "[angled-mailto](<mailto:user@example.com>) "
                 "[angled-anchor](<#sec>)\n",
                 encoding="utf-8",
             )
             (root / "target.md").write_text("# Target\n", encoding="utf-8")
-            subprocess.run(["git", "add", "Mixed.Md", "target.md"], cwd=root, check=True)
-            tracked = [p.name for p in tracked_markdown_files()]
-            if tracked != ["Mixed.Md", "target.md"]:
-                failures.append(f"tracked_markdown_files={tracked}, expected ['Mixed.Md', 'target.md']")
-            targets = {p.name for p in outgoing_markdown_targets(root / "Mixed.Md", False)}
-            if targets != {"target.md"}:
-                failures.append(f"outgoing_markdown_targets={targets}, expected {{'target.md'}}")
+            (root / "titled.md").write_text("# Titled\n", encoding="utf-8")
+            (root / "orphan.md").write_text("# Orphan\n", encoding="utf-8")
+            (root / "sub").mkdir()
+            (root / "sub" / "README.MD").write_text("# Sub\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "Mixed.Md", "target.md", "titled.md", "orphan.md", "sub/README.MD"],
+                cwd=root,
+                check=True,
+            )
+            tracked = [rel(p) for p in tracked_markdown_files()]
+            expected_tracked = ["Mixed.Md", "orphan.md", "sub/README.MD", "target.md", "titled.md"]
+            if tracked != expected_tracked:
+                failures.append(f"tracked_markdown_files={tracked}, expected {expected_tracked}")
+            targets = {rel(p) for p in outgoing_markdown_targets(root / "Mixed.Md", False)}
+            expected_targets = {"target.md", "titled.md", "sub/README.MD"}
+            if targets != expected_targets:
+                failures.append(f"outgoing_markdown_targets={targets}, expected {expected_targets}")
     finally:
         REPO_ROOT = saved_root
     print("md_reachability_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))

@@ -155,7 +155,7 @@ FIELD_RE = re.compile(
 # a word character, so \b would refuse to match `2026-07-23T19:35:02Z` and the
 # wave-shard date ratchet would silently never fire.
 ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
-ISO_STAMP_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})")
+ISO_STAMP_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?!\d)")
 
 # A retail virtual address. The image is based at 0x00400000 and is 2,506,752
 # bytes, so anything in this window is a claim about shipped bytes.
@@ -415,9 +415,17 @@ def check_wave_shard(doc: Doc) -> list[Violation]:
     for name in ("phase", "function count", "reviewed at"):
         if name not in doc.fields:
             bad.append(Violation(doc.rel, name.title(), f"missing `{name.title()}:`"))
-    reviewed = doc.fields.get("reviewed at", "")
+        elif name != "reviewed at" and is_placeholder(doc.fields[name]):
+            bad.append(
+                Violation(
+                    doc.rel,
+                    name.title(),
+                    f"`{name.title()}:` is a placeholder ({doc.fields[name]!r})",
+                )
+            )
     reviewed_on: _dt.date | None = None
-    if reviewed:
+    if "reviewed at" in doc.fields:
+        reviewed = doc.fields["reviewed at"]
         stamp = ISO_STAMP_RE.search(reviewed)
         if not stamp:
             bad.append(
@@ -452,10 +460,27 @@ def check_wave_shard(doc: Doc) -> list[Violation]:
 
     if "export root" not in doc.fields:
         bad.append(Violation(doc.rel, "Export Root", "missing `Export root:`"))
-    if "/adversarial/" in doc.rel and "primary" not in doc.fields:
+    elif is_placeholder(doc.fields["export root"]):
         bad.append(
-            Violation(doc.rel, "Primary", "adversarial shard does not name its `Primary:`")
+            Violation(
+                doc.rel,
+                "Export Root",
+                f"`Export root:` is a placeholder ({doc.fields['export root']!r})",
+            )
         )
+    if "/adversarial/" in doc.rel:
+        if "primary" not in doc.fields:
+            bad.append(
+                Violation(doc.rel, "Primary", "adversarial shard does not name its `Primary:`")
+            )
+        elif is_placeholder(doc.fields["primary"]):
+            bad.append(
+                Violation(
+                    doc.rel,
+                    "Primary",
+                    f"adversarial shard `Primary:` is a placeholder ({doc.fields['primary']!r})",
+                )
+            )
     return bad
 
 
@@ -979,6 +1004,32 @@ def _self_test() -> int:
             FULLPASS_ROOT + "W001/adversarial/B01.md",
             _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T25:00:00Z"),
             ["Reviewed At"],
+        ),
+        (
+            "shard with empty Reviewed at fails even when Export root and Primary are present",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "- Reviewed at: 2026-07-23T19:35:02Z", "- Reviewed at:"),
+            ["Reviewed At"],
+        ),
+        (
+            "shard with 4-digit seconds Reviewed at fails and does not qualify for pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:0299Z",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with fractional-seconds ISO stamp passes",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02.125Z"),
+            [],
         ),
         (
             "function note with impossible Last updated date fails",

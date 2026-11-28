@@ -1126,6 +1126,86 @@ class CatalogSourceInspectionTests(unittest.TestCase):
         self.assertEqual("parent directory traversal is not permitted",
                          written["pc_archive_texture_inspection"]["reason"]["category"])
 
+        # Reject parent traversal in repo_root for both direct inspect_catalog_sources() and CLI main().
+        real_repo = self.repo / "real_repo"
+        (real_repo / "data").mkdir(parents=True)
+        (real_repo / "data" / "cloud.dds").write_bytes(b"DDS " + b"\x00" * 124)
+        repo_sym = self.repo / "repo_sym"
+        repo_sym.symlink_to(outside, target_is_directory=True)
+        traversed_repo_root = repo_sym / ".." / "real_repo"
+        rel_manifest = [{"input": "data/cloud.dds", "output": str(self.bundle / "cloud.png")}]
+        rel_textures = catalog.build_texture_catalog(rel_manifest, {"text_texture_refs": [], "gdie_texture_refs": []},
+                                                     real_repo, self.bundle)
+        rel_inspection = catalog.inspect_catalog_sources(
+            rel_textures, [], [],
+            source_root=real_repo, repo_root=traversed_repo_root,
+            source_manifests=(rel_manifest, [], []),
+        )
+        self.assertEqual({"rejected": 1}, rel_inspection["status_counts"])
+        self.assertEqual(0, rel_inspection["source_bytes_read"])
+        self.assertIsNone(rel_textures[0]["occurrences"][0]["logical_source_path"])
+        self.assertEqual("parent directory traversal is not permitted",
+                         rel_textures[0]["occurrences"][0]["reason"]["category"])
+
+        # CLI main() must not collapse --repo-root before inspect_catalog_sources() or protect_catalog_source_locations().
+        cli_bundle = self.repo / "cli_traversed_repo_bundle"
+        cli_bundle.mkdir()
+        manifests_dir = self.repo / "cli_traversed_manifests"
+        manifests_dir.mkdir()
+        packed = manifests_dir / "packed.json"
+        tex_m = manifests_dir / "tex.json"
+        loose_m = manifests_dir / "loose.json"
+        emb_m = manifests_dir / "emb.json"
+        vid_m = manifests_dir / "vid.json"
+        lang_m = manifests_dir / "lang.json"
+        packed.write_text(json.dumps({"text_texture_refs": [], "gdie_texture_refs": [], "reference_mesh_refs": [],
+                                      "gdie_mesh_refs": [], "gdie_families": []}))
+        tex_m.write_text(json.dumps([{"input": "data/cloud.dds", "output": str(cli_bundle / "cloud.png")}]))
+        loose_m.write_text("[]")
+        emb_m.write_text("[]")
+        vid_m.write_text(json.dumps({"files": []}))
+        lang_m.write_text(json.dumps({"rows": []}))
+        cli_args = [
+            "export_asset_catalog.py",
+            "--repo-root", str(traversed_repo_root),
+            "--bundle-root", str(cli_bundle),
+            "--out-dir", str(cli_bundle / "asset_catalog"),
+            "--packed-manifest", str(packed),
+            "--texture-manifest", str(tex_m),
+            "--loose-mesh-manifest", str(loose_m),
+            "--embedded-mesh-manifest", str(emb_m),
+            "--video-manifest", str(vid_m),
+            "--language-matrix", str(lang_m),
+            "--inspect-source-root", str(real_repo),
+        ]
+        with patch("sys.argv", cli_args), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, catalog.main())
+        cli_written = json.loads((cli_bundle / "asset_catalog" / "catalog.json").read_text(encoding="utf-8"))
+        self.assertEqual({"rejected": 1}, cli_written["source_inspection"]["status_counts"])
+        self.assertEqual(0, cli_written["source_inspection"]["source_bytes_read"])
+
+        # protect_catalog_source_locations() must see raw --repo-root traversal pointing into --out-dir via a symlink.
+        overlap_bundle = self.repo / "overlap_bundle"
+        overlap_out = overlap_bundle / "asset_catalog"
+        (overlap_out / "sub").mkdir(parents=True)
+        sym_into_out = self.repo / "sym_into_out"
+        sym_into_out.symlink_to(overlap_out / "sub", target_is_directory=True)
+        overlap_args = [
+            "export_asset_catalog.py",
+            "--repo-root", str(sym_into_out / ".."),
+            "--bundle-root", str(overlap_bundle),
+            "--out-dir", str(overlap_out),
+            "--packed-manifest", str(packed),
+            "--texture-manifest", str(tex_m),
+            "--loose-mesh-manifest", str(loose_m),
+            "--embedded-mesh-manifest", str(emb_m),
+            "--video-manifest", str(vid_m),
+            "--language-matrix", str(lang_m),
+        ]
+        with patch("sys.argv", overlap_args), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(UnsafeGeneratedOutputError, "overlap protected source"):
+            catalog.main()
+
 
 if __name__ == "__main__":
     unittest.main()

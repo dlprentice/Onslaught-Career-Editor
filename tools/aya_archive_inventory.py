@@ -1677,7 +1677,7 @@ def iter_archive_paths(inputs: Iterable[Path], glob_pattern: str) -> list[Path]:
             out.append(item)
             continue
         if item.is_dir():
-            out.extend(sorted(p for p in item.glob(glob_pattern) if p.is_file()))
+            out.extend(sorted(p for p in item.glob(glob_pattern, case_sensitive=False) if p.is_file()))
             continue
         raise FileNotFoundError(str(item))
     return sorted(dict.fromkeys(out))
@@ -2046,6 +2046,13 @@ def build_asset_manifest(
     }
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     dump_tags = {tag.upper() for tag in args.dump_tag}
@@ -2077,7 +2084,7 @@ def main(argv: list[str]) -> int:
     if args.limit > 0:
         paths = paths[: args.limit]
 
-    paths = [Path(os.path.abspath(path)) for path in paths]
+    paths = [_absolutize_preserving_traversal(path) for path in paths]
     protected_sources = tuple(paths)
     with contextlib.ExitStack() as output_stack:
         dump_output = None
@@ -2085,22 +2092,22 @@ def main(argv: list[str]) -> int:
         asset_manifest_output = None
         observation_output = None
         if args.dump_dir is not None:
-            args.dump_dir = Path(os.path.abspath(args.dump_dir))
+            args.dump_dir = _absolutize_preserving_traversal(args.dump_dir)
             dump_output = output_stack.enter_context(
                 SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
             )
         if args.json_out is not None:
-            args.json_out = Path(os.path.abspath(args.json_out))
+            args.json_out = _absolutize_preserving_traversal(args.json_out)
             json_output = output_stack.enter_context(
                 SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
             )
         if args.asset_manifest_out is not None:
-            args.asset_manifest_out = Path(os.path.abspath(args.asset_manifest_out))
+            args.asset_manifest_out = _absolutize_preserving_traversal(args.asset_manifest_out)
             asset_manifest_output = output_stack.enter_context(
                 SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
             )
         if args.observation_records_out is not None:
-            args.observation_records_out = Path(os.path.abspath(args.observation_records_out))
+            args.observation_records_out = _absolutize_preserving_traversal(args.observation_records_out)
             observation_output = output_stack.enter_context(
                 SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
             )

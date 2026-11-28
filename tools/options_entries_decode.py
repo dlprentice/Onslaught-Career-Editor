@@ -302,13 +302,71 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
-def _read_regular_bounded(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> bytes:
-    """Read a regular file once without following symlinks and within max_bytes."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int | None = None) -> bytes:
+    """Read a regular file once without following ancestor/leaf symlinks or '..' traversal, within max_bytes."""
+    if max_bytes is None:
+        max_bytes = MAX_INPUT_BYTES
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise SystemExit(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise SystemExit(f"{path}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise SystemExit(f"{path}: symlink or reparse component is not allowed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise SystemExit(f"{path}: cannot open ({error.strerror or error})") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):

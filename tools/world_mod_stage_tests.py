@@ -1440,6 +1440,25 @@ class LoaderRulesFilesControls(FilesBase):
         self.assertTrue(stage.game_has_file(self.game, "data/default physics.dat"))
         self.assertFalse(stage.game_has_file(sym_game, "data/default physics.dat"))
 
+        # Ancestor symlinks and '..' traversal in game path must fail closed in both game_has_file() and stage_mod().
+        real_parent = self.root / "real_parent"
+        nested_game = real_parent / "game"
+        (nested_game / "data").mkdir(parents=True)
+        (nested_game / "data" / "test.dat").write_bytes(b"original")
+        sym_parent = self.root / "sym_parent"
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+        self.assertTrue(stage.game_has_file(nested_game, "data/test.dat"))
+        self.assertFalse(stage.game_has_file(sym_parent / "game", "data/test.dat"))
+        self.assertFalse(stage.game_has_file(sym_parent / ".." / "real_parent" / "game", "data/test.dat"))
+        for bad_game in (sym_parent / "game", sym_parent / ".." / "real_parent" / "game"):
+            bad_out = self.root / f"bad-out-{bad_game.parent.name}-{len(bad_game.parts)}"
+            with self.assertRaises(stage.ModStageError):
+                stage.stage_mod(bad_out, bad_game, "test-mod", name="Test Mod", files={"data/test.dat": b"modded"})
+            self.assertFalse(bad_out.exists())
+            with self.assertRaises(stage.ModStageError):
+                stage.stage_mod(bad_out, bad_game, "world-mod", {200: self.edited_body}, name="World Mod")
+            self.assertFalse(bad_out.exists())
+
     @staticmethod
     def rewrite_path(mod: Path, old: str, new: str) -> None:
         manifest = json.loads((mod / "mod.json").read_text())

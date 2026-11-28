@@ -517,6 +517,29 @@ sys.exit(0)
             rc2 = mod_starter.main(["--list-targets"])
         self.assertEqual(2, rc2)
 
+    def test_rejects_ancestor_symlink_and_parent_traversal_in_game_and_protected_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_parent = root / "real_parent"
+            game = real_parent / "game"
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "test.dat").write_bytes(b"original")
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            for bad_game in (sym_parent / "game", sym_parent / ".." / "real_parent" / "game"):
+                with self.assertRaises(mod_starter.ModStarterError):
+                    mod_starter.resolve_game_file(bad_game, "data/test.dat")
+                out_dir = root / f"out-{len(bad_game.parts)}"
+                with self.assertRaises(mod_starter.ModStarterError):
+                    mod_starter.scaffold_mod(
+                        out_dir,
+                        "test-mod",
+                        {"data/test.dat": b"modded"},
+                        name="Test",
+                        protected_sources=[bad_game],
+                    )
+                self.assertFalse(out_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

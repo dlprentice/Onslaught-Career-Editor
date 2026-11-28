@@ -187,9 +187,57 @@ def classify(inflated: bytes) -> tuple[str, int]:
     return "OTHER:" + head.decode("ascii", "replace"), 0
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def _read_bounded_aya(path: Path) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw_path))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ValueError(f"not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd = os.open(parts[0], dir_flags)
+        try:
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+        except BaseException:
+            os.close(current_fd)
+            raise
+    else:
+        if _has_traversal_or_reparse(abs_path):
+            raise ValueError(f"symlink or reparse component is not allowed: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(abs_path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"not a regular file: {path}")
@@ -229,10 +277,12 @@ def main() -> int:
     ap.add_argument("--json", type=_nonempty_path)
     args = ap.parse_args()
 
+    if _has_traversal_or_reparse(args.resources):
+        raise SystemExit(f"resources directory does not exist or is not a regular directory: {args.resources}")
     resources = Path(os.path.abspath(args.resources))
     if resources.is_symlink() or not resources.is_dir():
         raise SystemExit(f"resources directory does not exist or is not a regular directory: {resources}")
-    json_out = Path(os.path.abspath(args.json)) if args.json is not None else None
+    json_out = _absolutize_preserving_traversal(args.json) if args.json is not None else None
 
     started = time.perf_counter()
     tags: dict[str, dict] = {}

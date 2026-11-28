@@ -393,12 +393,44 @@ def compare(ps2_stream: bytes, texture_names: Sequence[str], pc_stream: bytes) -
 
 
 # ---- command line -----------------------------------------------------------------------------------------------------------
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
 def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise Ps2MeshError(f"{path}: cannot open ({error.strerror or error})") from None
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise Ps2MeshError(f"{path}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise Ps2MeshError(f"{path} is not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise Ps2MeshError(f"{path}: cannot open ({error.strerror or error})") from None
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(abs_path, flags)
+        except OSError as error:
+            raise Ps2MeshError(f"{path}: cannot open ({error.strerror or error})") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -424,8 +456,8 @@ def _member(path: Path) -> bytes:
 
 
 def cmd_convert(args) -> int:
-    member_path = Path(os.path.abspath(args.member))
-    out_path = Path(os.path.abspath(args.out))
+    member_path = _absolutize_preserving_traversal(args.member)
+    out_path = _absolutize_preserving_traversal(args.out)
     stream = convert_member_mesh(_member(member_path), args.name)
     if out_path.exists() or out_path.is_symlink():
         raise Ps2MeshError(f"{args.out} exists already")

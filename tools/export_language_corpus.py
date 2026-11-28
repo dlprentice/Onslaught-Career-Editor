@@ -28,10 +28,60 @@ def _nonempty_path(value: str) -> Path:
     return Path(value)
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _has_traversal_or_reparse_component(path: Path, *, allow_missing_tail: bool = False) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return not allow_missing_tail
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def _read_regular_bytes(path: Path) -> bytes:
-    """Read a regular file once without following symlinks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
+    """Read a regular file once without following symlinks or '..' traversal."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ValueError(f"not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+        current_fd = os.open(parts[0], dir_flags)
+        try:
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+        except BaseException:
+            os.close(current_fd)
+            raise
+    else:
+        if _has_traversal_or_reparse_component(abs_path):
+            raise ValueError(f"symlink or reparse component in path: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(abs_path, flags)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -91,11 +141,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def export_corpus(language_dir: Path, stf_path: Path, out_dir: Path) -> dict[str, object]:
-    language_dir = Path(os.path.abspath(language_dir))
+    raw_language_dir = Path(language_dir)
+    if _has_traversal_or_reparse_component(raw_language_dir):
+        raise SystemExit(f"language directory does not exist or is not a regular directory: {raw_language_dir}")
+    language_dir = Path(os.path.abspath(raw_language_dir))
     if language_dir.is_symlink() or not language_dir.is_dir():
         raise SystemExit(f"language directory does not exist or is not a regular directory: {language_dir}")
-    stf_path = Path(os.path.abspath(stf_path))
-    out_dir = Path(os.path.abspath(out_dir))
+    raw_stf_path = Path(stf_path)
+    if _has_traversal_or_reparse_component(raw_stf_path, allow_missing_tail=True):
+        raise SystemExit(f"refusing symlink or parent traversal in STF input: {raw_stf_path}")
+    stf_path = Path(os.path.abspath(raw_stf_path))
+    out_dir = _absolutize_preserving_traversal(out_dir)
 
     id_to_name: dict[int, str] = {}
     stf_exists = False
@@ -256,6 +312,24 @@ def run_self_test() -> int:
         except SystemExit as exc:
             assert "case-colliding" in str(exc)
         assert not collide_out.exists()
+        (lang_dir / "english.dat").unlink()
+
+        # Ancestor symlinks and symlink/.. traversal in language_dir or stf_path must be refused before abspath.
+        sym_parent = root / "sym_parent"
+        sym_parent.symlink_to(root, target_is_directory=True)
+        for bad_lang, bad_stf in (
+            (sym_parent / "language", stf),
+            (sym_parent / ".." / root.name / "language", stf),
+            (lang_dir, sym_parent / "text.stf"),
+            (lang_dir, sym_parent / ".." / root.name / "text.stf"),
+        ):
+            bad_out = root / "bad-traversal-out"
+            try:
+                export_corpus(bad_lang, bad_stf, bad_out)
+                raise AssertionError(f"unsafe traversal/symlink should be refused: {bad_lang}, {bad_stf}")
+            except SystemExit:
+                pass
+            assert not bad_out.exists()
 
     print("export_language_corpus self-test: PASS")
     return 0

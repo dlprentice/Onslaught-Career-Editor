@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import collections
 import os
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -413,6 +414,23 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
         counts["sample banks"] += 1
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--game", required=True, type=wre.nonempty_path, help="an installed game folder (read only)")
@@ -420,9 +438,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--level", type=int, help="only the archive of this level")
     args = parser.parse_args(argv)
     try:
+        if _has_traversal_or_reparse(args.game):
+            raise wre.EncodeError("selected game folder must not contain symlinks or '..' traversal")
         raw_game = Path(os.path.abspath(args.game))
-        if raw_game.is_symlink():
-            raise wre.EncodeError("selected game folder must not be a symlink")
         game = wre.selected_game_root(raw_game)
         archives = level_archives_checked(game)
         lookup, behaviours = physics_of(game)

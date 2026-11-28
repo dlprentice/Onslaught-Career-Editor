@@ -36,6 +36,7 @@ from urllib.parse import unquote
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+LINK_OPEN_RE = re.compile(r"\[[^\]]+\]\(")
 ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 HTML_ANCHOR_RE = re.compile(r"""<[^>]*?\b(?:id|name)\s*=\s*["']([^"']+)["']""", re.I)
 LINE_ANCHOR_RE = re.compile(r"^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$")
@@ -206,11 +207,151 @@ def strip_fenced_code(text: str) -> str:
 
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
     """Ranges whose apparent ``[label](target)`` syntax is literal code."""
-    return [(match.start(), match.end()) for match in re.finditer(r"`[^`\n]*`", text)]
+    ranges: List[Tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        start = i
+        while i < n and text[i] == "`":
+            i += 1
+        ticks = i - start
+        line_end = text.find("\n", i)
+        if line_end < 0:
+            line_end = n
+        j = i
+        found_end = -1
+        while j < line_end:
+            if text[j] == "`":
+                close_start = j
+                while j < line_end and text[j] == "`":
+                    j += 1
+                if j - close_start == ticks:
+                    found_end = j
+                    break
+            else:
+                j += 1
+        if found_end >= 0:
+            ranges.append((start, found_end))
+            i = found_end
+    return ranges
 
 
 def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(start <= position < end for start, end in ranges)
+
+
+def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
+    """Scan a Markdown inline-link target starting just after ``](``.
+
+    Handles angle-bracketed destinations (``<path>``), balanced parentheses in
+    destinations (``file_(1).md``), and quoted/parenthesized titles that contain
+    parentheses (``b.md "see (notes)"``), with a same-line fallback so malformed
+    unquoted spaces are still reported as broken paths.
+    """
+    n = len(text)
+    i = start
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n or text[i] == "\n":
+        return None
+    if text[i] == ")":
+        return text[start:i], i + 1
+
+    if text[i] == "<":
+        i += 1
+        while i < n and text[i] not in ">\n":
+            if text[i] == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+            else:
+                i += 1
+        if i >= n or text[i] != ">":
+            return None
+        i += 1
+    else:
+        paren_depth = 0
+        while i < n and text[i] not in " \t\r\n":
+            ch = text[i]
+            if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    return text[start:i], i + 1
+                paren_depth -= 1
+            i += 1
+        if paren_depth != 0:
+            line_end = text.find("\n", start)
+            close = text.find(")", start, n if line_end < 0 else line_end)
+            return (text[start:close], close + 1) if close >= 0 else None
+
+    ws_start = i
+    while i < n and text[i] in " \t\r\n":
+        if text[i] == "\n" and i + 1 < n and text[i + 1] == "\n":
+            return None
+        i += 1
+    if i < n and text[i] == ")":
+        return text[start:i], i + 1
+
+    if i > ws_start and i < n and text[i] in ('"', "'", "("):
+        open_ch = text[i]
+        close_ch = ")" if open_ch == "(" else open_ch
+        j = i + 1
+        ok = False
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "\n" and j + 1 < n and text[j + 1] == "\n":
+                break
+            if open_ch == "(" and ch == "(":
+                break
+            if ch == close_ch:
+                j += 1
+                ok = True
+                break
+            j += 1
+        if ok:
+            while j < n and text[j] in " \t\r\n":
+                if text[j] == "\n" and j + 1 < n and text[j + 1] == "\n":
+                    break
+                j += 1
+            if j < n and text[j] == ")":
+                return text[start:j], j + 1
+
+    line_end = text.find("\n", start)
+    close = text.find(")", start, n if line_end < 0 else line_end)
+    if close >= 0:
+        return text[start:close], close + 1
+    return None
+
+
+def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[Tuple[int, str]]:
+    """Return ``(start_offset, raw_target)`` pairs for Markdown inline links outside inline code spans."""
+    links: List[Tuple[int, str]] = []
+    pos = 0
+    while True:
+        match = LINK_OPEN_RE.search(text, pos)
+        if not match:
+            break
+        # Keep links whose *label* uses backticks, such as [`texture.cpp`](path),
+        # but ignore link-like text wholly inside a code span, such as `vtable[0](1)`.
+        if inside_any_range(match.start(), code_ranges):
+            pos = match.end()
+            continue
+        scanned = _scan_link_target(text, match.end())
+        if scanned is None:
+            pos = match.end()
+            continue
+        raw_target, end_pos = scanned
+        links.append((match.start(), raw_target))
+        pos = end_pos
+    return links
 
 
 def is_external_target(t: str) -> bool:
@@ -233,7 +374,11 @@ def _link_destination(t: str) -> str:
         close = t.find(">")
         if close > 0:
             return t[1:close].strip()
-    title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
+    title_match = re.match(
+        r'^(\S+)\s+(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\((?:\\.|[^()\\])*\))\s*$',
+        t,
+        flags=re.S,
+    )
     if title_match:
         return title_match.group(1)
     return t
@@ -333,13 +478,8 @@ def check_links(md_files: List[Path], root: Path) -> Tuple[List[Dict[str, Any]],
         rel = p.relative_to(root).as_posix()
         scan = strip_fenced_code(read_text(p))
         code_ranges = inline_code_ranges(scan)
-        for m in LINK_RE.finditer(scan):
-            # Keep links whose *label* uses backticks, such as
-            # [`texture.cpp`](path), but ignore link-like text wholly inside a
-            # code span, such as `vtable[0](1)`.
-            if inside_any_range(m.start(), code_ranges):
-                continue
-            raw_target = m.group(1).strip()
+        for _start, raw in iter_inline_links(scan, code_ranges):
+            raw_target = raw.strip()
             dest = _link_destination(raw_target)
             fragment = fragment_of(raw_target)
             if dest.startswith("#"):
@@ -400,6 +540,8 @@ def self_test() -> int:
             "[e](b.md#) [e2](#) [qp](b.md?plain=1) [ang](<b.md>) [root](/b.md) [dir](dir.md#x) `x`[after](b.md#bad-after)\n"
             "[ang-anchor-ok](<#local-heading>) [ang-anchor-bad](<#does-not-exist>) "
             "[title-url-bad](missing-titled.md \"see https://example.com\") "
+            "[title-parens-ok](b.md \"see (notes)\") [title-parens-single](b.md 'see (notes)') "
+            "[title-parens-bad](missing-parens.md \"see (notes)\") "
             "[ang-mailto](<mailto:user@example.com>) [ang-web](<https://example.com> \"Title\")\n"
             "an odd ` tick\n[odd](b.md#odd-tick-missing)\nanother ` tick\n",
             encoding="utf-8")
@@ -417,12 +559,13 @@ def self_test() -> int:
         got = sorted((item["target"], item["kind"]) for item in broken)
         want = sorted([("b.md#missing-heading", "anchor"), ("#nope", "anchor"), ("missing.md", "path"),
                        ("#does-not-exist", "anchor"), ("missing-titled.md", "path"),
+                       ("missing-parens.md", "path"),
                        ("b.md#bad-after", "anchor"), ("b.md#odd-tick-missing", "anchor"),
                        ("../VALIDATION.md#no-such-entry", "anchor"), ("VALIDATION.md#moved-entry", "anchor")])
         if got != want:
             failures.append(f"check_links found {got}, expected {want}")
-        if total != 35:
-            failures.append(f"check_links counted {total} links, expected 35")
+        if total != 38:
+            failures.append(f"check_links counted {total} links, expected 38")
         if skipped:
             failures.append(f"check_links skipped {skipped} with no submodule declared")
     for excluded in (

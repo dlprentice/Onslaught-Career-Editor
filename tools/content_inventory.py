@@ -2233,6 +2233,13 @@ def summary_lines(coverage: dict) -> list[str]:
     return lines
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=wre.nonempty_path, default=os.environ.get("BEA_GAME") or None)
@@ -2250,9 +2257,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be at least 1")
     if not args.no_media_decoder and args.media_decoder is not None and not str(args.media_decoder).strip():
         parser.error("--media-decoder must be a non-empty path (or pass --no-media-decoder)")
-    game = Path(os.path.abspath(args.game))
-    out = Path(os.path.abspath(args.out))
-    decomp = Path(os.path.abspath(args.decomp)) if args.decomp else None
+    game = _absolutize_preserving_traversal(args.game)
+    out = _absolutize_preserving_traversal(args.out)
+    decomp = _absolutize_preserving_traversal(args.decomp) if args.decomp else None
     if not cc.output_is_ignored_local_data(out):
         parser.error("--out must be a git-ignored directory below this checkout's local-data/")
     try:

@@ -242,6 +242,17 @@ class DescriptorPublicationTests(unittest.TestCase):
             video.write_manifest_outputs(self.source, self.destination_root)
         self.assertEqual(b"original manifest-shaped source", original.read_bytes())
 
+    def test_case_variant_game_tree_is_rejected_on_case_sensitive_filesystems(self):
+        for exe_name, data_name in (("bea.exe", "DATA"), ("Bea.Exe", "Data"), ("BEA.EXE", "data")):
+            with self.subTest(exe=exe_name, data=data_name):
+                game = self.root / f"game-{exe_name}-{data_name}"
+                (game / data_name).mkdir(parents=True)
+                (game / exe_name).write_bytes(b"authored stand-in")
+                target = game / "exports"
+                with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "game tree"):
+                    output.SecuredOutputRoot(target, protected_sources=())
+                self.assertFalse(target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

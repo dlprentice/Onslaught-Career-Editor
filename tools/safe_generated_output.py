@@ -412,6 +412,25 @@ def _physical_path_without_creating(path: Path) -> Path:
     return Path(os.path.abspath(physical))
 
 
+def _is_game_tree_root(directory: Path) -> bool:
+    """Case-insensitive check for a Battle Engine Aquila game tree root (BEA.exe + data/)."""
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return False
+    has_exe = False
+    has_data = False
+    for entry in entries:
+        lowered = entry.name.lower()
+        if lowered == "bea.exe" and entry.is_file():
+            has_exe = True
+        elif lowered == "data" and entry.is_dir():
+            has_data = True
+        if has_exe and has_data:
+            return True
+    return False
+
+
 def validate_disjoint_output_root(
     output_root: Path,
     protected_sources: Sequence[Path],
@@ -424,7 +443,7 @@ def validate_disjoint_output_root(
 
     current = output_physical
     while current.parent != current:
-        if (current / "BEA.exe").is_file() and (current / "data").is_dir():
+        if _is_game_tree_root(current):
             raise UnsafeGeneratedOutputError(
                 f"generated output inside a Battle Engine Aquila game tree is not allowed: {output_root}"
             )
@@ -1120,6 +1139,16 @@ def run_self_test() -> int:
             raise AssertionError("output inside an unrelated game tree should be rejected")
         except UnsafeGeneratedOutputError:
             assert not in_game_output.exists()
+
+        mixed_case_game = base / "mixed-case-game"
+        (mixed_case_game / "DATA").mkdir(parents=True)
+        (mixed_case_game / "bea.exe").write_bytes(b"test marker")
+        mixed_case_output = mixed_case_game / "exports"
+        try:
+            SecuredOutputRoot(mixed_case_output)
+            raise AssertionError("output inside a case-variant game tree should be rejected")
+        except UnsafeGeneratedOutputError:
+            assert not mixed_case_output.exists()
 
         if hasattr(os, "symlink"):
             outside_directory = base / "outside"

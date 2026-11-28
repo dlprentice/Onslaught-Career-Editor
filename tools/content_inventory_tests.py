@@ -1500,6 +1500,26 @@ class GateReaderTests(unittest.TestCase):
         alpha = gate.tga_fields(bytes(data))
         self.assertEqual((alpha["alpha"], alpha["channels"], alpha["_details"]),
                          ("present", 4, {"bitsPerPixel": 32, "alphaBits": 8, "firstRowAtTop": True}))
+        # Parity with media_readers.walk_tga: reject short, missing footer, invalid header, areas, or size mismatch.
+        bad_tgas = [
+            bytes(18),
+            media_fixtures.tga_file(2, 2, 24, footer=b"X" * 18),
+            media_fixtures.tga_file(2, 2, 24, image_type=10),
+            media_fixtures.tga_file(0, 2, 24),
+            media_fixtures.tga_file(2, 2, 8),
+            media_fixtures.tga_file(2, 2, 24, areas=(1, 0)),
+            media_fixtures.tga_file(2, 2, 24, pixels=5),
+        ]
+        # Non-zero palette byte (offset 1) must also be rejected.
+        paletted = bytearray(media_fixtures.tga_file(2, 2, 24))
+        paletted[1] = 1
+        bad_tgas.append(bytes(paletted))
+        for bad in bad_tgas:
+            with self.subTest(bad_len=len(bad)):
+                with self.assertRaises(gate.Unreadable):
+                    gate.tga_fields(bad)
+                with self.assertRaises(inv.media.FormatError):
+                    inv.media.walk_tga(bad)
 
     def test_a_form_the_gate_has_no_reader_for_fails(self):
         report = gate.Report()
@@ -1521,6 +1541,34 @@ class GateReaderTests(unittest.TestCase):
         self.assertEqual(keyed["_details"], {"bitDepth": 16, "colourType": 0, "interlace": 1, "transparencyChunk": True})
         self.assertEqual((keyed["alpha"], keyed["channels"]), ("present", 1))
         self.assertEqual(gate.png_fields(png(8, 6, 0, b""))["alpha"], "present")
+        # Parity with media_readers.walk_png: reject bad IHDR length/dims/colour, bad CRC, truncated chunks, missing IEND.
+        truncated_ihdr = inv.media.PNG_SIGNATURE + struct.pack(">I4s", 999, b"IHDR") + struct.pack(">IIBBBBB", 5, 3, 8, 2, 0, 0, 0)
+        bad_header_png = (
+            inv.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 0, 0, 8, 99, 0, 0, 0))
+            + media_fixtures.png_chunk(b"IEND", b"")
+        )
+        truncated_trns = (
+            inv.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 2, 0, 0, 0))
+            + struct.pack(">I4s", 100, b"tRNS")
+        )
+        missing_iend = inv.media.PNG_SIGNATURE + media_fixtures.png_chunk(
+            b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 2, 0, 0, 0)
+        )
+        bad_crc = bytearray(png(8, 2, 0, b""))
+        bad_crc[8 + 8 + 13] ^= 0xFF
+        bad_ihdr_len = (
+            inv.media.PNG_SIGNATURE
+            + media_fixtures.png_chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 2, 0, 0, 0) + b"\x00")
+            + media_fixtures.png_chunk(b"IEND", b"")
+        )
+        for bad in (truncated_ihdr, bad_header_png, truncated_trns, missing_iend, bytes(bad_crc), bad_ihdr_len):
+            with self.subTest(bad_len=len(bad)):
+                with self.assertRaises(gate.Unreadable):
+                    gate.png_fields(bad)
+                with self.assertRaises(inv.media.FormatError):
+                    inv.media.walk_png(bad)
 
     def test_a_jpeg_s_details_come_from_its_frame_header(self):
         baseline = gate.jpeg_fields(media_fixtures.jpeg_file())
@@ -1717,6 +1765,11 @@ class BoundaryTests(unittest.TestCase):
             link_game.symlink_to(real_game, target_is_directory=True)
             with self.assertRaises(gate.WalkError):
                 gate.walk_folder(link_game)
+            nested_game = real_game / "nested"
+            nested_game.mkdir()
+            for bad_game in (link_game / "nested", link_game / ".." / "real" / "nested"):
+                with self.assertRaises(gate.WalkError):
+                    gate.walk_folder(bad_game)
         self.assertFalse(inv.decoder_agrees({"clean": True, "streams": {"0": {"bytes": 0}}}, {"channels": 1, "samples": None}, "ogg-voice"))
         self.assertFalse(inv.decoder_agrees({"clean": True, "streams": {"0": {"bytes": 0}}}, {"channels": 1, "samples": -1}, "ogg-voice"))
         empty_reading = inv.read_byte_sprite(b"", None, {"path": "data/Dial.raw"})

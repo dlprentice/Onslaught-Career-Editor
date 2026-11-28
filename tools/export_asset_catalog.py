@@ -45,6 +45,13 @@ MAX_PACKED_TEXTURE_MIPS = 4096
 MAX_ARCHIVE_TEXTURE_RECORDS = 4096
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
 def _identity_hash(domain: str, value: object) -> str:
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(domain.encode("ascii") + b"\0" + encoded).hexdigest()
@@ -305,7 +312,9 @@ def inspect_catalog_sources(
     raw_root = Path(source_root)
     root_has_traversal = ".." in raw_root.parts
     root = Path(os.path.abspath(raw_root))
-    path_base = root if repo_root is None else Path(os.path.abspath(repo_root))
+    raw_path_base = raw_root if repo_root is None else Path(repo_root)
+    path_base_has_traversal = ".." in raw_path_base.parts
+    path_base = root if repo_root is None else Path(os.path.abspath(raw_path_base))
     entries = [*textures, *loose_meshes, *embedded_meshes]
     selected: dict[tuple[str, str], dict[str, object]] = {}
     grouped: dict[tuple[str, str, str | None], list[tuple[str, str]]] = {}
@@ -316,8 +325,17 @@ def inspect_catalog_sources(
             # Do not reconstruct paths from repo_rel() display fields: those
             # legacy fields resolve links and lose the original selected path.
             declared = Path(declaration["input"])
-            raw_path = declared if declared.is_absolute() else (path_base / declared)
-            has_traversal = root_has_traversal or ".." in declared.parts or ".." in raw_path.parts
+            if declared.is_absolute():
+                raw_path = declared
+                has_traversal = root_has_traversal or ".." in declared.parts
+            else:
+                raw_path = raw_path_base / declared
+                has_traversal = (
+                    root_has_traversal
+                    or path_base_has_traversal
+                    or ".." in declared.parts
+                    or ".." in raw_path.parts
+                )
             path = raw_path if has_traversal else Path(os.path.abspath(raw_path))
             key = (str(kind), str(path))
             request = selected.setdefault(
@@ -1293,22 +1311,23 @@ def main() -> int:
     if raw_archive_source is not None and archive_root is not None:
         archive_source = Path(os.path.abspath(raw_archive_source if raw_archive_source.is_absolute() else archive_root / raw_archive_source))
 
-    args.repo_root = Path(os.path.abspath(args.repo_root))
-    args.out_dir = Path(os.path.abspath(args.out_dir))
+    raw_repo_root = Path(args.repo_root)
+    repo_root = Path(os.path.abspath(raw_repo_root))
+    args.out_dir = _absolutize_preserving_traversal(args.out_dir)
     bundle_root = (
-        Path(os.path.abspath(args.bundle_root))
+        _absolutize_preserving_traversal(args.bundle_root)
         if args.bundle_root is not None
         else (args.out_dir.parent if args.out_dir.name == "asset_catalog" else args.out_dir)
     )
     validate_catalog_output_layout(bundle_root, args.out_dir)
 
     input_paths = (
-        Path(os.path.abspath(args.packed_manifest)),
-        Path(os.path.abspath(args.texture_manifest)),
-        Path(os.path.abspath(args.loose_mesh_manifest)),
-        Path(os.path.abspath(args.embedded_mesh_manifest)),
-        Path(os.path.abspath(args.video_manifest)),
-        Path(os.path.abspath(args.language_matrix)),
+        _absolutize_preserving_traversal(args.packed_manifest),
+        _absolutize_preserving_traversal(args.texture_manifest),
+        _absolutize_preserving_traversal(args.loose_mesh_manifest),
+        _absolutize_preserving_traversal(args.embedded_mesh_manifest),
+        _absolutize_preserving_traversal(args.video_manifest),
+        _absolutize_preserving_traversal(args.language_matrix),
     )
     missing_inputs = [path for path in input_paths if not path.is_file()]
     if missing_inputs:
@@ -1325,20 +1344,20 @@ def main() -> int:
         protect_catalog_source_locations(args.out_dir,
             (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest,
              [{"input": str(raw_archive_source if raw_archive_source.is_absolute() else raw_archive_root / raw_archive_source)}]
-             if raw_archive_source is not None and raw_archive_root is not None else []), args.repo_root)
+             if raw_archive_source is not None and raw_archive_root is not None else []), raw_repo_root)
 
         if archive_source is not None and args.inspect_source_root is not None:
             for manifest in (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest):
                 for declaration in manifest:
                     declared = Path(declaration["input"])
                     if not declared.is_absolute():
-                        declared = args.repo_root / declared
+                        declared = raw_repo_root / declared
                     if Path(os.path.abspath(declared)) == archive_source:
                         raise SystemExit("the selected archive cannot also be a manifest source inspection")
 
-        textures = build_texture_catalog(texture_manifest, packed_manifest, args.repo_root, bundle_root)
-        loose_meshes = build_loose_mesh_catalog(loose_mesh_manifest, packed_manifest, args.repo_root, bundle_root)
-        embedded_meshes = build_embedded_mesh_catalog(embedded_mesh_manifest, args.repo_root, bundle_root)
+        textures = build_texture_catalog(texture_manifest, packed_manifest, repo_root, bundle_root)
+        loose_meshes = build_loose_mesh_catalog(loose_mesh_manifest, packed_manifest, repo_root, bundle_root)
+        embedded_meshes = build_embedded_mesh_catalog(embedded_mesh_manifest, repo_root, bundle_root)
         videos = build_video_catalog(video_manifest)
         language_rows = build_language_catalog(language_matrix)
         goodies = build_goodie_catalog(packed_manifest, videos, language_rows)
@@ -1346,7 +1365,7 @@ def main() -> int:
         if args.inspect_source_root is not None:
             source_inspection = inspect_catalog_sources(
                 textures, loose_meshes, embedded_meshes,
-                source_root=args.inspect_source_root, repo_root=args.repo_root,
+                source_root=args.inspect_source_root, repo_root=raw_repo_root,
                 source_manifests=(texture_manifest, loose_mesh_manifest, embedded_mesh_manifest))
         summary = build_summary(textures, loose_meshes, embedded_meshes, videos, language_rows, goodies)
 

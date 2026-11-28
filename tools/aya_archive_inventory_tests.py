@@ -1231,6 +1231,40 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
         self.assertEqual(1, len(dumped_payloads))
         self.assertEqual(1, len(dumped_metadata))
 
+    def test_cli_rejects_parent_traversal_and_matches_uppercase_aya_glob(self) -> None:
+        fixture = _archive(_chunk(b"AYAD", b"payload"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            other_dir = root / "other"
+            other_dir.mkdir()
+            upper_archive = real_dir / "TEST.AYA"
+            upper_archive.write_bytes(fixture)
+            sym_dir = root / "sym_dir"
+            sym_dir.symlink_to(other_dir, target_is_directory=True)
+
+            # iter_archive_paths matches uppercase *.AYA with default *.aya on case-sensitive Linux.
+            found = inventory.iter_archive_paths([real_dir], "*.aya")
+            self.assertEqual([upper_archive], found)
+
+            # CLI main() must not collapse sym_dir/../real/TEST.AYA before read_held_archive().
+            traversed = sym_dir / ".." / "real" / "TEST.AYA"
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                rc = inventory.main([str(traversed)])
+            self.assertEqual(1, rc)
+            self.assertIn("reparse_input", captured.getvalue())
+            self.assertNotIn("envelope_kind", captured.getvalue())
+
+            # With an output path, SecuredOutputRoot must also fail closed and write nothing.
+            from safe_generated_output import UnsafeGeneratedOutputError
+
+            out_json = root / "out" / "manifest.json"
+            with self.assertRaises(UnsafeGeneratedOutputError):
+                inventory.main([str(traversed), "--json-out", str(out_json)])
+            self.assertFalse(out_json.exists())
+
 
 class AyaCrossPlatformComparatorTests(unittest.TestCase):
     maxDiff = None

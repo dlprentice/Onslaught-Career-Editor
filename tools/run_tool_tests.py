@@ -76,6 +76,8 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/worldheaders_decode_tests.py",),
     ("tools/battle_engine_config_decode_tests.py",),
     ("tools/goodie_resource_walk_tests.py",),
+    ("tools/language_dat_decode_tests.py",),
+    ("tools/options_entries_decode_tests.py",),
     ("tools/xap_bank_walk_tests.py",),
     ("tools/ps2_disc_tests.py",),
 )
