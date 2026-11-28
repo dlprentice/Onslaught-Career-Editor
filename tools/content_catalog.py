@@ -1856,8 +1856,9 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
         except (ValueError, struct.error):
             stats["worldBodiesUndecoded"] += 1
             continue
-        wdat_chunks = [wrld[c.offset + 8:c.offset + 16] for c in chunks if c.tag == "WDAT" and c.size == 8]
-        wdat = wdat_chunks[0] if len(wdat_chunks) == 1 else None
+        wdat_chunks = [c for c in chunks if c.tag == "WDAT"]
+        wdat = (wrld[wdat_chunks[0].offset + 8:wdat_chunks[0].offset + 16]
+                if len(wdat_chunks) == 1 and wdat_chunks[0].size == 8 else None)
         # CWorld::Deserialize reads the base and the real world's level numbers from WDAT
         base_level, real_level = struct.unpack("<ii", wdat) if wdat else (None, level)
         folder_of = {"RLWD": real_level, "BSWD": base_level}
@@ -2666,8 +2667,11 @@ def code_references(decomp: Path | None) -> dict:
     if _has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
         raise CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
     decomp = Path(os.path.abspath(raw_decomp))
-    with os.scandir(decomp) as entries:
-        src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    try:
+        with os.scandir(decomp) as entries:
+            src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    except OSError as error:
+        raise CatalogInputError(f"the selected source cannot be read: {error}") from error
     if len(src_matches) > 1:
         names = ", ".join(sorted(entry.name for entry in src_matches))
         raise CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")

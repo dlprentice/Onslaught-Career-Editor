@@ -2879,6 +2879,9 @@ class FullAuditRegressionTests(unittest.TestCase):
             (linked_decomp / "src").symlink_to(decomp / "src", target_is_directory=True)
             with self.assertRaises(ValueError):
                 catalog.code_references(linked_decomp)
+            with patch.object(catalog.os, "scandir", side_effect=OSError("unreadable decomp")):
+                with self.assertRaises(catalog.CatalogInputError):
+                    catalog.code_references(decomp)
         self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "local-data" / ".." / "tools" / "out"))
         self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "tools" / ".." / "local-data" / "out"))
 
@@ -2921,6 +2924,44 @@ class FullAuditRegressionTests(unittest.TestCase):
             (game / "data/music/track.ogg").write_bytes(ogg_file())
             with self.assertRaisesRegex(catalog.CatalogInputError, "duplicate asset ids"):
                 catalog.build_catalog(game)
+
+    def test_mixed_valid_and_malformed_wdat_chunks_are_ambiguous(self) -> None:
+        prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                  + chunk(b"AYAD", bytes(24)))
+        real_body = named.body([
+            {"oid": 8, "init": named.init("Gun", script="Intro"), "definition": "Turret", "diesOn": -1},
+        ])
+        cases = [
+            ("8B(-1,999)+12B",
+             chunk(b"WDAT", struct.pack("<ii", -1, 999)) + chunk(b"WDAT", struct.pack("<iii", -1, 999, 0))
+             + chunk(b"RLWD", real_body)),
+            ("8B(-1,999)+8B(-1,999)",
+             chunk(b"WDAT", struct.pack("<ii", -1, 999)) + chunk(b"WDAT", struct.pack("<ii", -1, 999))
+             + chunk(b"RLWD", real_body)),
+            ("8B(-1,200)+12B",
+             chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"WDAT", struct.pack("<iii", -1, 200, 0))
+             + chunk(b"RLWD", real_body)),
+            ("8B(99,200)+12B",
+             chunk(b"WDAT", struct.pack("<ii", 99, 200)) + chunk(b"WDAT", struct.pack("<iii", 99, 200, 0))
+             + chunk(b"RLWD", real_body)),
+        ]
+        for label, wrld in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                game = Path(tmp) / "game"
+                authored_install(game)
+                (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", wrld))))
+                result = catalog.build_catalog(game)
+                by_id = {asset["id"]: asset for asset in result["assets"]}
+                lvl200 = by_id["level:200"]["level"]
+                self.assertFalse(lvl200["namedThings"]["complete"])
+                self.assertEqual(lvl200["namedThings"]["undecodedWorlds"], ["WDAT"])
+                placements = [a for a in result["assets"]
+                              if a["type"] == "placement" and a["placement"]["level"] == 200]
+                self.assertEqual(len(placements), 1)
+                self.assertEqual(placements[0]["placement"]["worldLevel"], 200)
+                script_sources = [r for r in placements[0]["relationships"] if r["type"] == "script-source"]
+                self.assertEqual(len(script_sources), 1)
+                self.assertEqual(script_sources[0]["targetName"], "data/MissionScripts/level200/Intro.msl")
 
 
 if __name__ == "__main__":

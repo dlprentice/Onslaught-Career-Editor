@@ -472,6 +472,127 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, 1, out.getvalue())
         self.assertIn("ambiguous resources folder", out.getvalue())
 
+    def test_case_colliding_non_numeric_resource_archives_fail_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp)
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            (game / "data" / "default physics.dat").write_bytes(GATE_PHYSICS)
+            tables.write_tables(game)
+            (resources / "201_res_PC.aya").write_bytes(level_archive(None, body([unit("Turret", "Gun")])))
+            (resources / "base_res_PC.aya").write_bytes(level_archive(None, body([unit("Turret", "Gun")])))
+            if (resources / "BASE_RES_PC.AYA").exists():
+                self.skipTest("filesystem does not allow case-colliding filenames")
+            (resources / "BASE_RES_PC.AYA").write_bytes(level_archive(None, body([unit("Turret", "Gun")])))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = gate.main(["--game", str(game)])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("FAIL", out.getvalue())
+        self.assertIn("ambiguous resource archive name", out.getvalue())
+        self.assertIn("content catalogue gate: failed", out.getvalue())
+
+    def test_malformed_physics_and_helper_io_errors_fail_cleanly(self) -> None:
+        import collections
+
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp)
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            (resources / "201_res_PC.aya").write_bytes(level_archive(None, body([unit("Turret", "Gun")])))
+            tables.write_tables(game)
+            (game / "data" / "default physics.dat").write_bytes(b"BAD!")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = gate.main(["--game", str(game)])
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("FAIL", out.getvalue())
+            self.assertIn("content catalogue gate: failed", out.getvalue())
+
+            # ValueError from meshcensus._physics_mesh_definitions must also be caught cleanly.
+            (game / "data" / "default physics.dat").write_bytes(GATE_PHYSICS)
+            out = io.StringIO()
+            with patch.object(gate.meshcensus, "_physics_mesh_definitions", side_effect=ValueError("bad mesh def")):
+                with contextlib.redirect_stdout(out):
+                    code = gate.main(["--game", str(game)])
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("FAIL bad mesh def", out.getvalue())
+            self.assertIn("content catalogue gate: failed", out.getvalue())
+
+            # Direct helper coverage: check_tables and check_physics_and_particles handle CatalogInputError, PhysicsError,
+            # and OSError from read_install_file() and Path.iterdir() without crashing.
+            (game / "data" / "ParticleSets").mkdir(parents=True)
+            (game / "data" / "ParticleSets" / "fx.par").write_bytes(b"PAR")
+            (game / "data" / "worldheaders.dat").write_bytes(b"WH")
+            (game / "data" / "sounds" / "sounds_english_pc.xap").write_bytes(b"XAP")
+
+            counts: collections.Counter = collections.Counter()
+            failures: list[str] = []
+            (game / "data" / "default physics.dat").write_bytes(b"BAD!")
+            gate.check_tables(game, {}, counts, failures)
+            self.assertTrue(any("default physics.dat does not decode" in f for f in failures), failures)
+
+            (game / "data" / "default physics.dat").write_bytes(GATE_PHYSICS)
+            real_read = gate.cc.read_install_file
+            for fail_name, expected in (
+                ("default physics.dat", "default physics.dat does not decode"),
+                ("battle engine configurations.dat", "battle engine configurations do not decode"),
+                ("worldheaders.dat", "worldheaders.dat does not decode"),
+                ("sounds.sfx", "sounds.sfx does not decode"),
+                ("sounds_english_pc.xap", "sample bank does not decode"),
+                ("fx.par", "particle set walk failed"),
+            ):
+                for exc in (gate.cc.CatalogInputError("refused"), OSError("io error")):
+                    def selective_read(path: Path, target=fail_name, err=exc) -> bytes:
+                        if path.name.casefold() == target.casefold():
+                            raise err
+                        return real_read(path)
+
+                    failures = []
+                    counts = collections.Counter()
+                    with patch.object(gate.cc, "read_install_file", side_effect=selective_read):
+                        if fail_name in ("fx.par", "default physics.dat"):
+                            gate.check_physics_and_particles(game, counts, failures)
+                        if fail_name != "fx.par":
+                            gate.check_tables(game, {}, counts, failures)
+                    self.assertTrue(any(expected in f for f in failures), (fail_name, exc, failures))
+
+            real_iterdir = Path.iterdir
+
+            def particles_iterdir(self_path: Path):
+                if self_path.name.casefold() == "particlesets":
+                    raise OSError("unreadable particle dir")
+                return real_iterdir(self_path)
+
+            failures = []
+            counts = collections.Counter()
+            with patch.object(Path, "iterdir", autospec=True, side_effect=particles_iterdir):
+                gate.check_physics_and_particles(game, counts, failures)
+            self.assertTrue(any("could not list particle sets" in f for f in failures), failures)
+
+            sounds_calls = {"n": 0}
+
+            def sounds_iterdir(self_path: Path):
+                if self_path.name.casefold() == "sounds":
+                    sounds_calls["n"] += 1
+                    if sounds_calls["n"] > 1:
+                        raise OSError("unreadable sounds dir")
+                return real_iterdir(self_path)
+
+            failures = []
+            counts = collections.Counter()
+            with patch.object(Path, "iterdir", autospec=True, side_effect=sounds_iterdir):
+                gate.check_tables(game, {}, counts, failures)
+            self.assertTrue(any("could not list sample banks" in f for f in failures), failures)
+
+            out = io.StringIO()
+            with patch.object(gate, "resource_archives", side_effect=OSError("unreadable resources dir")):
+                with contextlib.redirect_stdout(out):
+                    code = gate.main(["--game", str(game)])
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("FAIL data/resources: unreadable resources dir", out.getvalue())
+            self.assertIn("content catalogue gate: failed", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

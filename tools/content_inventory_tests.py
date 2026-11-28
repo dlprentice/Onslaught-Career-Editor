@@ -293,6 +293,41 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(part_classes({"parts": other.account.close()["parts"]})["WRES/WDAT"], {inv.REFERENCED})
         self.assertIn("WRLD: the world layout does not close: WDAT", other.problems)
 
+    def test_wdat_requires_single_valid_chunk_and_closed_world_layout(self):
+        chunk = catalog_fixtures.chunk
+        body = catalog_fixtures.world_body()
+        ctx = inv.Context(self.game)
+        cases = [
+            ("8B+12B duplicate WDAT", 200,
+             chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"WDAT", struct.pack("<iii", -1, 200, 0)) + chunk(b"RLWD", body),
+             [(inv.REFERENCED, 36)], "WRLD: the world layout does not close: WDAT"),
+            ("8B+8B duplicate WDAT", 200,
+             chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", body),
+             [(inv.REFERENCED, 32)], "WRLD: the world layout does not close: WDAT"),
+            ("missing required BSWD", 101,
+             chunk(b"WDAT", struct.pack("<ii", 100, 101)) + chunk(b"RLWD", body),
+             [(inv.REFERENCED, 16)], "WRLD: the world layout does not close: BSWD"),
+            ("misordered RLWD before WDAT", 100,
+             chunk(b"RLWD", body) + chunk(b"WDAT", struct.pack("<ii", -1, 100)),
+             [(inv.REFERENCED, 16)], "WRLD: the world layout does not close: WRLD"),
+            ("unexpected BSWD", 101,
+             chunk(b"WDAT", struct.pack("<ii", -1, 101)) + chunk(b"BSWD", body) + chunk(b"RLWD", body),
+             [(inv.REFERENCED, 16)], "WRLD: the world layout does not close: WRLD"),
+        ]
+        for label, level, wrld, expected_wdat, expected_problem in cases:
+            with self.subTest(label=label):
+                archive = catalog_fixtures.aya(pc_prefix() + chunk(b"WRES", chunk(b"WRLD", wrld)))
+                reading = inv.read_archive(archive, ctx, {"path": f"data/resources/{level:03d}_res_PC.aya"})
+                wdat_parts = [(p["class"], p["bytes"]) for p in reading.account.close()["parts"] if p["part"] == "WRES/WDAT"]
+                self.assertEqual(wdat_parts, expected_wdat)
+                self.assertIn(expected_problem, reading.problems)
+        valid_with_base = chunk(b"WDAT", struct.pack("<ii", 100, 101)) + chunk(b"BSWD", body) + chunk(b"RLWD", body)
+        reading = inv.read_archive(catalog_fixtures.aya(pc_prefix() + chunk(b"WRES", chunk(b"WRLD", valid_with_base))),
+                                   ctx, {"path": "data/resources/101_res_PC.aya"})
+        wdat_parts = [(p["class"], p["bytes"]) for p in reading.account.close()["parts"] if p["part"] == "WRES/WDAT"]
+        self.assertEqual(wdat_parts, [(inv.DECODED, 16)])
+        self.assertFalse([p for p in reading.problems if p.startswith("WRLD")])
+
     def test_names_without_a_terminator_are_referenced(self):
         chunk = catalog_fixtures.chunk
         reference = b"n" * inv.MESH_NAME + struct.pack("<ii", 7, 0) + b"\0"
@@ -2288,6 +2323,11 @@ class BoundaryTests(unittest.TestCase):
             ):
                 with self.subTest(file=rel):
                     self.assertTrue(files_by_path[rel]["problems"], rel)
+            decomp = root / "decomp"
+            (decomp / "src").mkdir(parents=True)
+            with patch.object(inv.os, "scandir", side_effect=OSError("unreadable decomp")):
+                with self.assertRaises(inv.cc.CatalogInputError):
+                    inv.code_words(decomp)
 
 
 if __name__ == "__main__":

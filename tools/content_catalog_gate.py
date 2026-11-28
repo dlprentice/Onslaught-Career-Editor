@@ -235,7 +235,7 @@ def check_payloads(path: Path, counts: collections.Counter, failures: list[str])
         if tag == "IMPS":
             try:
                 parsed = imposter_records.parse_imposter_set(raw[at:at + size])
-            except imposter_records.ImposterFormatError as error:
+            except (imposter_records.ImposterFormatError, struct.error) as error:
                 failures.append(f"{path.name} IMPS at {at}: does not decode: {error}")
                 continue
             counts["IMPS sets decoded"] += 1
@@ -291,7 +291,7 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
     if phys_path is not None:
         try:
             parsed = pvd.parse_physics(cc.read_install_file(phys_path))
-        except pvd.PhysicsError as error:
+        except (pvd.PhysicsError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
             failures.append(f"default physics.dat does not decode: {error}")
         else:
             counts["physics statements decoded"] += len(parsed["statements"])
@@ -305,11 +305,16 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
                 failures.append(f"default physics.dat has {parsed['trailingBytes']} trailing byte(s)")
     par_dir = find_dir(game, "data/particlesets")
     if par_dir is not None:
-        for par in sorted(p for p in par_dir.iterdir()
-                          if not p.is_symlink() and p.is_file() and p.name.casefold().endswith(".par")):
+        try:
+            par_files = sorted(p for p in par_dir.iterdir()
+                               if not p.is_symlink() and p.is_file() and p.name.casefold().endswith(".par"))
+        except OSError as error:
+            failures.append(f"data/ParticleSets: could not list particle sets: {error}")
+            return
+        for par in par_files:
             try:
                 walked = particle_set_walk.walk_descriptors(cc.read_install_file(par))
-            except particle_set_walk.ParticleSetError as error:
+            except (particle_set_walk.ParticleSetError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
                 failures.append(f"{par.name}: particle set walk failed: {error}")
                 continue
             summary = walked["walk"]
@@ -351,7 +356,11 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     if phys_path is None:
         failures.append("no data/default physics.dat")
         return
-    physics = cc.physics_names(cc.read_install_file(phys_path))
+    try:
+        physics = cc.physics_names(cc.read_install_file(phys_path))
+    except (pvd.PhysicsError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
+        failures.append(f"default physics.dat does not decode: {error}")
+        return
     path = find_file(game, "data/battle engine configurations.dat")
     records = []
     if path is None:
@@ -359,7 +368,7 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     else:
         try:
             records = gtd.parse_battle_engine_configurations(cc.read_install_file(path))["records"]
-        except gtd.DecodeError as error:
+        except (gtd.DecodeError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
             failures.append(f"the battle engine configurations do not decode: {error}")
     counts["configurations"] += len(records)
     for c in records:
@@ -377,7 +386,7 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
         try:
             pages = {r.world_id: r.configs for r in
                      worldheaders_decode.parse_worldheaders(cc.read_install_file(headers_path)).records}
-        except (worldheaders_decode.WorldHeadersError, ValueError, struct.error) as error:
+        except (worldheaders_decode.WorldHeadersError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
             failures.append(f"worldheaders.dat does not decode: {error}")
     for level, worlds in sorted(worlds_by_level.items()):
         header = worlds.get("RLWD", {}).get("header", {}).get("battleEngineConfigurations")
@@ -394,7 +403,7 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
         return
     try:
         table = gtd.parse_sfx(cc.read_install_file(path))
-    except gtd.DecodeError as error:
+    except (gtd.DecodeError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
         failures.append(f"sounds.sfx does not decode: {error}")
         return
     counts["sound effects"] += table["count"]
@@ -402,12 +411,16 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     counts["sound effects chained to an earlier one"] += table["chained"]
     if table["trailingBytes"]:
         counts["sounds.sfx bytes after the last effect"] += table["trailingBytes"]
-    banks = sorted(p for p in path.parent.iterdir()
-                   if p.name.casefold().endswith("_pc.xap") and not p.is_symlink() and p.is_file())
+    try:
+        banks = sorted(p for p in path.parent.iterdir()
+                       if p.name.casefold().endswith("_pc.xap") and not p.is_symlink() and p.is_file())
+    except OSError as error:
+        failures.append(f"data/sounds: could not list sample banks: {error}")
+        return
     for bank in banks:
         try:
             _magic, samples = xap_bank_walk.read_bank(cc.read_install_file(bank))
-        except (xap_bank_walk.BankError, ValueError, struct.error) as error:
+        except (xap_bank_walk.BankError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
             failures.append(f"{bank.name}: sample bank does not decode: {error}")
             continue
         names = {gtd.stricmp_key(name) for name, _size, _data in samples}
@@ -446,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         game = wre.selected_game_root(raw_game)
         archives = level_archives_checked(game)
         lookup, behaviours = physics_of(game)
-    except (wre.EncodeError, cc.CatalogInputError, OSError) as error:
+    except (wre.EncodeError, cc.CatalogInputError, pvd.PhysicsError, ValueError, struct.error, OSError) as error:
         print(f"FAIL {error}")
         print("content catalogue gate: failed (1 failures)")
         return 1
@@ -467,19 +480,24 @@ def main(argv: list[str] | None = None) -> int:
         worlds_by_level[level] = worlds
         try:
             rows.append(check_named_things(level, worlds, behaviours, counts, failures))
-        except ValueError as error:
+        except (ValueError, struct.error) as error:
             failures.append(f"{level:03d}: the registry does not build: {error}")
     if not rows:
         failures.append("no level archive was checked: choose a game folder whose data/resources holds level archives")
     if args.level is None:
         check_tables(game, worlds_by_level, counts, failures)
         check_physics_and_particles(game, counts, failures)
-    for path in resource_archives(game):
+    try:
+        payload_archives = resource_archives(game)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"data/resources: {error}")
+        payload_archives = []
+    for path in payload_archives:
         if args.level is not None and not path.name.startswith(f"{args.level:03d}_"):
             continue
         try:
             check_payloads(path, counts, failures)
-        except (wre.EncodeError, ValueError, OSError) as error:
+        except (wre.EncodeError, struct.error, ValueError, OSError) as error:
             failures.append(f"{path.name}: the archive does not read: {error}")
     if args.table:
         print("level\tbase entries\treal entries\tnames\tnames on several\tnot joined\tliterals")

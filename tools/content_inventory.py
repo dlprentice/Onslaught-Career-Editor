@@ -445,14 +445,18 @@ def read_world_chunk(raw: bytes, base: int, size: int, ctx: Context, reading: Re
             continue
         account.add(body - 8, 8, DECODED, "WRES/framing")
         children = chunks_in(raw, body, body + length)
-        wdat = [at for child, at, child_size in children if child == "WDAT" and child_size == 8]
-        base_level, real_level = struct.unpack_from("<ii", raw, wdat[0]) if len(wdat) == 1 else (None, None)
+        wdat = [(at, child_size) for child, at, child_size in children if child == "WDAT"]
+        base_level, real_level = (
+            struct.unpack_from("<ii", raw, wdat[0][0])
+            if len(wdat) == 1 and wdat[0][1] == 8
+            else (None, None)
+        )
         layout = cc.world_layout_parts([child for child, _at, _size in children], base_level, real_level,
                                        real_level if level is None else level)
         if layout:
             reading.problems.append("WRLD: the world layout does not close: " + ", ".join(layout))
         for child, at, child_size in children:
-            if child == "WDAT" and child_size == 8 and "WDAT" not in layout:
+            if child == "WDAT" and child_size == 8 and not layout:
                 account.add(at - 8, 16, DECODED, "WRES/WDAT")
             elif child == "WDAT":
                 account.add(at - 8, 8 + child_size, REFERENCED, "WRES/WDAT")
@@ -1514,8 +1518,11 @@ def code_words(decomp: Path | None) -> frozenset[str]:
         raise cc.CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
     decomp_abs = Path(os.path.abspath(raw_decomp))
     words: set[str] = set()
-    with os.scandir(decomp_abs) as entries:
-        src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    try:
+        with os.scandir(decomp_abs) as entries:
+            src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    except OSError as error:
+        raise cc.CatalogInputError(f"the selected source cannot be read: {error}") from error
     if len(src_matches) > 1:
         names = ", ".join(sorted(entry.name for entry in src_matches))
         raise cc.CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
