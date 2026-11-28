@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import struct
 import tempfile
 import unittest
@@ -557,31 +558,31 @@ class GateTests(unittest.TestCase):
                             gate.check_tables(game, {}, counts, failures)
                     self.assertTrue(any(expected in f for f in failures), (fail_name, exc, failures))
 
-            real_iterdir = Path.iterdir
+            real_scandir = os.scandir
 
-            def particles_iterdir(self_path: Path):
-                if self_path.name.casefold() == "particlesets":
+            def particles_scandir(target):
+                if Path(target).name.casefold() == "particlesets":
                     raise OSError("unreadable particle dir")
-                return real_iterdir(self_path)
+                return real_scandir(target)
 
             failures = []
             counts = collections.Counter()
-            with patch.object(Path, "iterdir", autospec=True, side_effect=particles_iterdir):
+            with patch.object(gate.os, "scandir", side_effect=particles_scandir):
                 gate.check_physics_and_particles(game, counts, failures)
             self.assertTrue(any("could not list particle sets" in f for f in failures), failures)
 
             sounds_calls = {"n": 0}
 
-            def sounds_iterdir(self_path: Path):
-                if self_path.name.casefold() == "sounds":
+            def sounds_scandir(target):
+                if Path(target).name.casefold() == "sounds":
                     sounds_calls["n"] += 1
                     if sounds_calls["n"] > 1:
                         raise OSError("unreadable sounds dir")
-                return real_iterdir(self_path)
+                return real_scandir(target)
 
             failures = []
             counts = collections.Counter()
-            with patch.object(Path, "iterdir", autospec=True, side_effect=sounds_iterdir):
+            with patch.object(gate.os, "scandir", side_effect=sounds_scandir):
                 gate.check_tables(game, {}, counts, failures)
             self.assertTrue(any("could not list sample banks" in f for f in failures), failures)
 
@@ -592,6 +593,124 @@ class GateTests(unittest.TestCase):
             self.assertEqual(code, 1, out.getvalue())
             self.assertIn("FAIL data/resources: unreadable resources dir", out.getvalue())
             self.assertIn("content catalogue gate: failed", out.getvalue())
+
+    def test_unsearchable_dirs_and_symlink_or_case_colliding_optional_inputs_fail_closed(self) -> None:
+        def make_passing_install(root: Path) -> Path:
+            game = root / "game"
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            (game / "data" / "default physics.dat").write_bytes(GATE_PHYSICS)
+            tables.write_tables(game)
+            (resources / "201_res_PC.aya").write_bytes(level_archive(None, body([unit("Turret", "Gun")])))
+            return game
+
+        # Baseline must pass before mutating optional gate inputs.
+        with tempfile.TemporaryDirectory() as tmp:
+            game = make_passing_install(Path(tmp))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = gate.main(["--game", str(game)])
+            self.assertEqual(code, 0, out.getvalue())
+
+        # Unsearchable (chmod 0o400) data/ParticleSets (both with corrupt .par and empty) must exit 1.
+        if os.name != "nt" and not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            for with_file in (True, False):
+                with self.subTest(unsearchable_particles_with_file=with_file), tempfile.TemporaryDirectory() as tmp:
+                    game = make_passing_install(Path(tmp))
+                    par_dir = game / "data" / "ParticleSets"
+                    par_dir.mkdir(parents=True)
+                    if with_file:
+                        (par_dir / "MainSet.par").write_bytes(b"CORRUPT_PAR")
+                    os.chmod(par_dir, 0o400)
+                    try:
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            code = gate.main(["--game", str(game)])
+                    finally:
+                        os.chmod(par_dir, 0o700)
+                    self.assertEqual(code, 1, out.getvalue())
+                    self.assertIn("FAIL data/ParticleSets:", out.getvalue())
+
+        # Symlinked optional inputs (ParticleSets dir, .par file, worldheaders.dat, sounds/*_pc.xap,
+        # non-numeric resources/*_res_pc.aya) must fail closed instead of silently skipping.
+        symlink_cases = (
+            "symlink_particlesets_dir",
+            "symlink_par_file",
+            "symlink_worldheaders",
+            "symlink_xap_bank",
+            "symlink_non_numeric_resource_aya",
+        )
+        for case in symlink_cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = make_passing_install(root)
+                outside = root / "outside"
+                outside.mkdir()
+                bad_file = outside / "bad.bin"
+                bad_file.write_bytes(b"BAD")
+                if case == "symlink_particlesets_dir":
+                    (outside / "MainSet.par").write_bytes(b"CORRUPT")
+                    (game / "data" / "ParticleSets").symlink_to(outside, target_is_directory=True)
+                elif case == "symlink_par_file":
+                    (game / "data" / "ParticleSets").mkdir()
+                    (game / "data" / "ParticleSets" / "MainSet.par").symlink_to(bad_file)
+                elif case == "symlink_worldheaders":
+                    (game / "data" / "worldheaders.dat").symlink_to(bad_file)
+                elif case == "symlink_xap_bank":
+                    (game / "data" / "sounds" / "bad_pc.xap").symlink_to(bad_file)
+                elif case == "symlink_non_numeric_resource_aya":
+                    (game / "data" / "resources" / "base_res_pc.aya").symlink_to(bad_file)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = gate.main(["--game", str(game)])
+                self.assertEqual(code, 1, (case, out.getvalue()))
+                self.assertIn("FAIL", out.getvalue())
+
+        # Case-colliding optional inputs (real+real and real+symlink) must fail closed on case-sensitive filesystems.
+        collision_cases = (
+            "particlesets_dir_collision",
+            "par_file_collision",
+            "worldheaders_collision",
+            "worldheaders_symlink_collision",
+            "xap_bank_collision",
+        )
+        for case in collision_cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = make_passing_install(root)
+                if case == "particlesets_dir_collision":
+                    (game / "data" / "ParticleSets").mkdir()
+                    if (game / "data" / "particlesets").exists():
+                        self.skipTest("case-insensitive filesystem")
+                    (game / "data" / "particlesets").mkdir()
+                elif case == "par_file_collision":
+                    (game / "data" / "ParticleSets").mkdir()
+                    (game / "data" / "ParticleSets" / "MainSet.par").write_bytes(b"")
+                    if (game / "data" / "ParticleSets" / "mainset.par").exists():
+                        self.skipTest("case-insensitive filesystem")
+                    (game / "data" / "ParticleSets" / "mainset.par").write_bytes(b"")
+                elif case == "worldheaders_collision":
+                    (game / "data" / "worldheaders.dat").write_bytes(b"BAD1")
+                    if (game / "data" / "WORLDHEADERS.DAT").exists():
+                        self.skipTest("case-insensitive filesystem")
+                    (game / "data" / "WORLDHEADERS.DAT").write_bytes(b"BAD2")
+                elif case == "worldheaders_symlink_collision":
+                    outside = root / "outside.dat"
+                    outside.write_bytes(b"OUT")
+                    (game / "data" / "worldheaders.dat").write_bytes(b"BAD1")
+                    if (game / "data" / "WORLDHEADERS.DAT").exists():
+                        self.skipTest("case-insensitive filesystem")
+                    (game / "data" / "WORLDHEADERS.DAT").symlink_to(outside)
+                elif case == "xap_bank_collision":
+                    (game / "data" / "sounds" / "sounds_english_pc.xap").write_bytes(b"BAD1")
+                    if (game / "data" / "sounds" / "SOUNDS_ENGLISH_PC.XAP").exists():
+                        self.skipTest("case-insensitive filesystem")
+                    (game / "data" / "sounds" / "SOUNDS_ENGLISH_PC.XAP").write_bytes(b"BAD2")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = gate.main(["--game", str(game)])
+                self.assertEqual(code, 1, (case, out.getvalue()))
+                self.assertIn("FAIL", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ import collections
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -372,6 +373,7 @@ def walk_install(game: Path) -> list[dict]:
     for dirpath, dirnames, filenames in os.walk(game, onerror=unlistable, followlinks=False):
         dirnames.sort()
         try:
+            os.stat(os.path.join(dirpath, "."))
             linked = sorted(name for name in dirnames if (Path(dirpath) / name).is_symlink())
             dirnames[:] = [name for name in dirnames if name not in linked]
             for filename in sorted(filenames + linked):
@@ -1862,15 +1864,25 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
         # CWorld::Deserialize reads the base and the real world's level numbers from WDAT
         base_level, real_level = struct.unpack("<ii", wdat) if wdat else (None, level)
         folder_of = {"RLWD": real_level, "BSWD": base_level}
+        world_chunks_by_tag: dict[str, list] = {tag: [] for tag in WORLD_KINDS}
         for wc in chunks:
-            if wc.tag not in WORLD_KINDS:
+            if wc.tag in world_chunks_by_tag:
+                world_chunks_by_tag[wc.tag].append(wc)
+        for tag in WORLD_KINDS:
+            kind_chunks = world_chunks_by_tag[tag]
+            if not kind_chunks:
                 continue
+            if len(kind_chunks) > 1:
+                stats["worldBodiesUndecoded"] += len(kind_chunks)
+                worlds[tag] = {"error": f"duplicate {tag} chunks ({len(kind_chunks)})"}
+                continue
+            wc = kind_chunks[0]
             body = wrld[wc.offset + 8:wc.offset + 8 + wc.size]
             try:
-                worlds[wc.tag] = wrd.parse_world_body(body, lookup, base=wc.tag == "BSWD")
+                worlds[tag] = wrd.parse_world_body(body, lookup, base=tag == "BSWD")
             except (wrd.DecodeError, struct.error) as error:
                 stats["worldBodiesUndecoded"] += 1
-                worlds[wc.tag] = {"error": str(error)}
+                worlds[tag] = {"error": str(error)}
                 continue
             stats["worldBodiesDecoded"] += 1
         layout_parts = world_layout_parts([c.tag for c in chunks], base_level, real_level if wdat else None, level)
@@ -2042,11 +2054,19 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
                               parser="tools/world_resources_decode.py:read_object_code + analyse_script")
             rec["provenance"]["loader"] = wrd.L_LOADSCRIPTS + "; " + wrd.L_OBJECTCODE + "; " + wrd.L_SYMTAB
             roles = {role: wrd.literal_args(calls, role) for role in sorted({r for r in wrd.ARG_ROLES.values()})}
-            # a literal's value, but not a position (Teleport takes a thing's name or a position in its argument)
-            values = lambda role: sorted({a["value"] for a in roles[role] if a["value"] is not None
-                                          and not isinstance(a["value"], list)}, key=str)
+            # string literals only for string-typed roles (Teleport also takes a position; non-strings are ignored)
+            string_values = lambda role: sorted({a["value"] for a in roles[role] if isinstance(a["value"], str)})
+            int_values = lambda role: sorted({a["value"] for a in roles[role] if type(a["value"]) is int})
+
+            def safe_arg_value(val):
+                if isinstance(val, float):
+                    return val if math.isfinite(val) else None
+                if isinstance(val, list):
+                    return [v if not isinstance(v, float) or math.isfinite(v) else None for v in val]
+                return val
+
             objectives = [{"native": c["native"], "pc": c["pc"],
-                           "args": [None if a is None else a["value"] for a in c["args"]]}
+                           "args": [None if a is None else safe_arg_value(a["value"]) for a in c["args"]]}
                           for c in calls if c["native"] in wrd.OBJECTIVE_NATIVES]
             rec["scriptCode"] = {
                 "level": level, "world": tag, "worldLevel": folder_of.get(tag), "ordinal": s["ordinal"],
@@ -2055,17 +2075,18 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
                 "handledEvents": analysis["handledEvents"], "fixedEventHandlers": analysis["fixedEventHandlers"],
                 "nativeCalls": dict(sorted(collections.Counter(c["native"] for c in calls).items())),
                 "objectives": objectives,
-                # the VM holds a signed int; CText::GetString takes the DWORD id
+                # the VM holds a signed int; CText::GetString takes the DWORD id (exclude bool, a Python int subclass)
                 "textIds": sorted({a["value"] & 0xFFFFFFFF for r in ("text", "text-speaker") for a in roles[r]
-                                   if isinstance(a["value"], int)}),
+                                   if type(a["value"]) is int}),
                 "helpTextIds": sorted({a["value"] & 0xFFFFFFFF for a in roles["help-text"]
-                                       if isinstance(a["value"], int)}),
-                "units": values("unit"), "containedUnits": values("unit-contained"),
-                "waypointPaths": values("waypoint-path"), "thingNames": values("thing-name"),
-                "scripts": [v for v in values("script") if v], "postedEvents": values("event"),
-                "samples": values("sample"), "effects": values("effect"), "spawners": values("spawner"),
-                "weapons": values("weapon"), "goodies": [v for v in values("goodie") if isinstance(v, int)],
-                "animations": values("animation"), "segments": values("segment"), "emitters": values("emitter"),
+                                       if type(a["value"]) is int}),
+                "units": string_values("unit"), "containedUnits": string_values("unit-contained"),
+                "waypointPaths": string_values("waypoint-path"), "thingNames": string_values("thing-name"),
+                "scripts": [v for v in string_values("script") if v], "postedEvents": string_values("event"),
+                "samples": string_values("sample"), "effects": string_values("effect"),
+                "spawners": string_values("spawner"), "weapons": string_values("weapon"),
+                "goodies": int_values("goodie"), "animations": string_values("animation"),
+                "segments": string_values("segment"), "emitters": string_values("emitter"),
                 "nonLiteralArguments": {r: sum(1 for a in roles[r] if a["value"] is None) for r in roles
                                         if any(a["value"] is None for a in roles[r])},
                 "argumentRule": "a CALL's arguments are its n preceding OP_PUSH instructions (" + wrd.L_SPAWNMESHES
@@ -2087,7 +2108,7 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
             seen = set()
             for role in ("text-speaker", "text"):
                 for a in roles[role]:
-                    if not isinstance(a["value"], int) or (role, a["value"] & 0xFFFFFFFF) in seen:
+                    if type(a["value"]) is not int or (role, a["value"] & 0xFFFFFFFF) in seen:
                         continue
                     text_id = a["value"] & 0xFFFFFFFF
                     seen.add((role, text_id))
@@ -2123,18 +2144,18 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
                     rec["relationships"].append(relation(
                         "uses-text", None, "unresolved", ev,
                         textId=text_id, textSymbol=symbol_of.get(text_id), role="help"))
-            for name in values("unit"):
+            for name in string_values("unit"):
                 stats["scriptUnitsResolved" if ("unit", name) in def_by_kind_name else "scriptUnitsUnresolved"] += 1
                 rec["relationships"].append(def_relation(
                     "spawns-unit", "unit", name, "SpawnThing's first argument goes to UPhysicsManager::GetUnitData and "
                     "SpawnThingByName (strcmp)", wrd.L_NATIVES + " SpawnThing"))
-            for name in values("unit-contained"):
+            for name in string_values("unit-contained"):
                 stats["scriptContainedUnitsResolved" if ("unit", name) in def_by_kind_name
                       else "scriptContainedUnitsUnresolved"] += 1
                 rec["relationships"].append(def_relation(
                     "references-unit", "unit", name, "NumContained compares its argument with each contained unit's "
                     "mUnitData->mName (strcmp)", L_SCRIPT_CONTAINED))
-            for name in values("waypoint-path"):
+            for name in string_values("waypoint-path"):
                 hit = next((pid for _t, pid, p in path_ids_here if fold(p["name"]) == fold(name)), None)
                 stats["scriptPathsResolved" if hit else "scriptPathsUnresolved"] += 1
                 rec["relationships"].append(relation(
@@ -2142,7 +2163,7 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
                         "loader-code", wrd.L_NATIVES + " FollowWaypoint -> " + wrd.L_FINDNEAREST,
                         "the first path whose name matches (_stricmp) in CWaypointManager::mPaths (the base world's "
                         "paths load first)")], targetName=name))
-            for name in values("script"):
+            for name in string_values("script"):
                 if not name:
                     # IScript::SpawnThing and CComplexThing::SetScript treat an empty string as no script.
                     continue
@@ -2592,6 +2613,8 @@ def link_script_references(scripts: list[dict], mainset: dict[str, dict], def_by
     for sc in scripts:
         code = sc["scriptCode"]
         for name in code.get("effects", []):
+            if not isinstance(name, str):
+                continue
             target = mainset.get(psw.fold(name))
             stats["scriptEffects" + ("Resolved" if target else "Unresolved")] += 1
             sc["relationships"].append(relation(
@@ -2600,6 +2623,8 @@ def link_script_references(scripts: list[dict], mainset: dict[str, dict], def_by
                           "SpawnParticle's first argument looks up a particle descriptor in MainSet.par (stricmp)")],
                 targetName=name))
         for name in code.get("spawners", []):
+            if not isinstance(name, str):
+                continue
             target = def_by_kind_fold.get(("spawner", psw.fold(name)))
             stats["scriptSpawners" + ("Resolved" if target else "Unresolved")] += 1
             sc["relationships"].append(relation(
@@ -2608,6 +2633,8 @@ def link_script_references(scripts: list[dict], mainset: dict[str, dict], def_by
                           "matches the unit's spawner data name with stricmp")],
                 targetName=name))
         for name in code.get("weapons", []):
+            if not isinstance(name, str):
+                continue
             target = def_by_kind_fold.get(("weapon", psw.fold(name)))
             stats["scriptWeapons" + ("Resolved" if target else "Unresolved")] += 1
             sc["relationships"].append(relation(
@@ -2616,6 +2643,8 @@ def link_script_references(scripts: list[dict], mainset: dict[str, dict], def_by
                           "matches the unit's weapon name with stricmp")],
                 targetName=name))
         for raw_num in code.get("goodies", []):
+            if type(raw_num) is not int:
+                continue
             zero_based = raw_num - 1
             target = goodie_by_num.get(zero_based)
             stats["scriptGoodies" + ("Resolved" if target else "Unresolved")] += 1

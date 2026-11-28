@@ -3015,6 +3015,309 @@ class FullAuditRegressionTests(unittest.TestCase):
                     finally:
                         os.chmod(target, 0o700)
 
+    def test_empty_unsearchable_directory_fails_walk_install(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("POSIX non-root chmod test")
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            empty_dir = game / "data" / "ParticleSets"
+            empty_dir.mkdir(parents=True)
+            os.chmod(empty_dir, 0o400)
+            try:
+                with self.assertRaises(catalog.CatalogInputError):
+                    catalog.walk_install(game)
+            finally:
+                os.chmod(empty_dir, 0o700)
+
+    def test_script_non_string_and_bool_literal_arguments_do_not_crash_or_leak(self) -> None:
+        import content_inventory as inv
+        native_idx = {name: i for i, (name, _types) in enumerate(worlddec.SCRIPT_NATIVES)}
+        prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                  + chunk(b"AYAD", bytes(24)))
+        symbols = [
+            {"name": "i42", "dataType": 1, "value": 42, "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "btrue", "dataType": 4, "value": 1, "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "f35", "dataType": 2, "value": 3.5, "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "pos", "dataType": 6, "value": [1.0, 2.0, 3.0], "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "path", "dataType": 3, "value": "Path A", "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "fx", "dataType": 3, "value": "Spark", "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "spw", "dataType": 3, "value": "SpawnerA", "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "wpn", "dataType": 3, "value": "Laser", "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "good", "dataType": 1, "value": 2, "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "txt", "dataType": 1, "value": 5, "symbolType": 0, "index": 0, "flag": 0},
+            {"name": "hlp", "dataType": 1, "value": 7, "symbolType": 0, "index": 0, "flag": 0},
+        ]
+        instrs: list[list[int]] = []
+
+        def emit_call(native: str, sym_indices: list[int]) -> None:
+            for si in sym_indices:
+                instrs.append([worlddec.OP_PUSH, si])
+            instrs.append([worlddec.OP_CALL, native_idx[native] | (len(sym_indices) << 8)])
+
+        # Non-string literals (int=42, bool=True, float=3.5) to string-typed natives must not crash or leak.
+        for bad_sym in (0, 1, 2):
+            emit_call("FollowWaypoint", [bad_sym, 0])
+            emit_call("FollowWaypointWait", [bad_sym])
+            emit_call("SpawnParticle", [bad_sym, 3])
+            emit_call("EnableSpawner", [bad_sym])
+            emit_call("DisableSpawner", [bad_sym])
+            emit_call("EnableWeapon", [bad_sym])
+            emit_call("DisableWeapon", [bad_sym])
+            emit_call("SpawnThing", [bad_sym, bad_sym, 0, bad_sym])
+            emit_call("NumContained", [bad_sym])
+            emit_call("PostEvent", [bad_sym])
+            emit_call("PlaySample", [bad_sym])
+            emit_call("GetThingRef", [bad_sym])
+        # Bool literal (True) to int-typed natives must not coerce to 1 or emit JSON bool.
+        emit_call("PrintText", [1])
+        emit_call("AddHelpMessage", [1])
+        emit_call("PlayCharMessage", [1, 1, 2])
+        emit_call("SetGoodieState", [1, 0])
+        emit_call("GetGoodieState", [1])
+        # Valid typed calls alongside the malformed ones must still link normally.
+        emit_call("FollowWaypoint", [4, 0])
+        emit_call("SpawnParticle", [5, 3])
+        emit_call("EnableSpawner", [6])
+        emit_call("EnableWeapon", [7])
+        emit_call("SetGoodieState", [8, 0])
+        emit_call("PrintText", [9])
+        emit_call("AddHelpMessage", [10])
+
+        model = worldenc.read_world_model(world_body())
+        model["scripts"] = [{
+            "name": "MixedTypes",
+            "code": {
+                "instructions": instrs,
+                "eventPCs": [-1] * worlddec.NUM_SCRIPT_EVENTS,
+                "symbols": symbols,
+                "nextSymbolIndex": len(symbols),
+                "eventFunctions": [],
+                "tail": [0, 0],
+            },
+            "trailer": "00" * 10,
+        }]
+        wrld = chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", worldenc.write_world_body(model))
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            authored_install(game)
+            (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", wrld))))
+            result = catalog.build_catalog(game)
+            sc = next(a for a in result["assets"] if a["type"] == "script-code" and a["name"] == "MixedTypes")
+            code = sc["scriptCode"]
+            for key in ("units", "containedUnits", "waypointPaths", "thingNames", "scripts", "postedEvents",
+                        "samples", "effects", "spawners", "weapons", "animations", "segments", "emitters"):
+                self.assertTrue(all(isinstance(v, str) for v in code[key]), (key, code[key]))
+            self.assertEqual(code["waypointPaths"], ["Path A"])
+            self.assertEqual(code["effects"], ["Spark"])
+            self.assertEqual(code["spawners"], ["SpawnerA"])
+            self.assertEqual(code["weapons"], ["Laser"])
+            self.assertEqual(code["goodies"], [2])
+            self.assertTrue(all(type(v) is int for v in code["goodies"]), code["goodies"])
+            self.assertEqual(code["textIds"], [5])
+            self.assertTrue(all(type(v) is int for v in code["textIds"]), code["textIds"])
+            self.assertEqual(code["helpTextIds"], [7])
+            self.assertTrue(all(type(v) is int for v in code["helpTextIds"]), code["helpTextIds"])
+            goodie_rels = [r for r in sc["relationships"] if r["type"] == "references-goodie"]
+            self.assertEqual(len(goodie_rels), 1)
+            self.assertIs(type(goodie_rels[0]["scriptGoodieNumber"]), int)
+            self.assertEqual(goodie_rels[0]["scriptGoodieNumber"], 2)
+            text_rels = [r for r in sc["relationships"] if r["type"] == "uses-text"]
+            self.assertEqual({(r["role"], r["textId"]) for r in text_rels}, {("text", 5), ("help", 7)})
+            # content_inventory.build_inventory must also succeed cleanly.
+            inventory = inv.build_inventory(game, decoder=None)
+            self.assertTrue(inventory["files"])
+
+        # Direct defensive check on link_script_references with non-string / bool entries.
+        synthetic = {"scriptCode": {"effects": [42, True], "spawners": [42], "weapons": [3.5], "goodies": [True, False]},
+                     "relationships": []}
+        stats = collections.Counter()
+        catalog.link_script_references([synthetic], {}, {}, [], stats)
+        self.assertEqual(synthetic["relationships"], [])
+
+    def test_duplicate_world_bodies_inside_wrld_are_undecoded_not_overwritten(self) -> None:
+        prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                  + chunk(b"AYAD", bytes(24)))
+        valid_real = world_body()
+        valid_base = named.body([named.unit("Tank", "BaseGun")])
+        cases = [
+            ("corrupt_then_valid_rlwd",
+             chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", b"BAD!") + chunk(b"RLWD", valid_real),
+             "RLWD", 0, 2),
+            ("two_valid_rlwd",
+             chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", valid_real) + chunk(b"RLWD", valid_real),
+             "RLWD", 0, 2),
+            ("two_valid_bswd_plus_rlwd",
+             chunk(b"WDAT", struct.pack("<ii", 100, 200)) + chunk(b"BSWD", valid_base)
+             + chunk(b"BSWD", valid_base) + chunk(b"RLWD", valid_real),
+             "BSWD", 1, 2),
+        ]
+        for label, wrld, dup_tag, expected_decoded, min_undecoded in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                game = Path(tmp) / "game"
+                authored_install(game)
+                (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", wrld))))
+                result = catalog.build_catalog(game)
+                by_id = {a["id"]: a for a in result["assets"]}
+                lvl200 = by_id["level:200"]["level"]
+                self.assertEqual(lvl200["worlds"][dup_tag]["status"], "undecoded")
+                self.assertIn("duplicate", lvl200["worlds"][dup_tag]["reason"])
+                self.assertFalse(lvl200["namedThings"]["complete"])
+                self.assertIn(dup_tag, lvl200["namedThings"]["undecodedWorlds"])
+                self.assertIn("WRLD", lvl200["namedThings"]["undecodedWorlds"])
+                self.assertEqual(result["archiveStats"].get("worldBodiesDecoded", 0), expected_decoded)
+                self.assertGreaterEqual(result["archiveStats"].get("worldBodiesUndecoded", 0), min_undecoded)
+                if dup_tag == "RLWD":
+                    self.assertEqual([a for a in result["assets"]
+                                      if a["type"] in ("placement", "marker", "waypoint-path", "script-code")
+                                      and (a.get("placement") or a.get("marker") or a.get("waypointPath")
+                                           or a.get("scriptCode"))["level"] == 200], [])
+                    self.assertNotIn("configurationListsAgree", lvl200)
+                else:
+                    self.assertEqual([a for a in result["assets"]
+                                      if a["type"] in ("placement", "marker")
+                                      and (a.get("placement") or a.get("marker"))["world"] == "BSWD"], [])
+                    rl_named = [a["placement"]["namedThing"] for a in result["assets"]
+                                if a["type"] == "placement" and a["placement"]["world"] == "RLWD"
+                                and "namedThing" in a["placement"]]
+                    self.assertTrue(rl_named)
+                    self.assertTrue(all(n["foundByName"] == "unknown" and "BSWD" in n["registryIncomplete"]
+                                        for n in rl_named))
+
+    def test_non_finite_world_and_eres_floats_do_not_crash_write_outputs(self) -> None:
+        import content_inventory as inv
+        native_idx = {name: i for i, (name, _types) in enumerate(worlddec.SCRIPT_NATIVES)}
+        prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                  + chunk(b"AYAD", bytes(24)))
+        nan_bits = {"f32bits": "0000c07f"}  # quiet NaN
+        inf_bits = {"f32bits": "0000807f"}  # +Inf
+        ninf_bits = {"f32bits": "000080ff"}  # -Inf
+
+        def make_script_nan() -> bytes:
+            m = worldenc.read_world_model(world_body())
+            m["scripts"] = [{
+                "name": "NanObj",
+                "code": {
+                    "instructions": [
+                        [worlddec.OP_PUSH, 0],
+                        [worlddec.OP_PUSH, 1],
+                        [worlddec.OP_CALL, native_idx["PrimaryObjectiveComplete"] | (2 << 8)],
+                    ],
+                    "eventPCs": [-1] * worlddec.NUM_SCRIPT_EVENTS,
+                    "symbols": [
+                        {"name": "a", "dataType": 2, "value": nan_bits, "symbolType": 0, "index": 0, "flag": 0},
+                        {"name": "b", "dataType": 1, "value": 1, "symbolType": 0, "index": 0, "flag": 0},
+                    ],
+                    "nextSymbolIndex": 2,
+                    "eventFunctions": [],
+                    "tail": [0, 0],
+                },
+                "trailer": "00" * 10,
+            }]
+            return worldenc.write_world_body(m)
+
+        def make_timings_nan() -> bytes:
+            m = worldenc.read_world_model(world_body())
+            m["timings"]["preRun"] = nan_bits
+            return worldenc.write_world_body(m)
+
+        def make_start_time_inf() -> bytes:
+            m = worldenc.read_world_model(world_body())
+            m["levelStartTime"] = inf_bits
+            return worldenc.write_world_body(m)
+
+        def make_sphere_nan() -> bytes:
+            m = named.world_model([named.marker(36, "Trig")])
+            m["things"][0]["init"]["sphereTrigger"]["radius"] = nan_bits
+            return worldenc.write_world_body(m)
+
+        def make_spawner_inf() -> bytes:
+            m = named.world_model([named.marker(19, "Sp")])
+            m["things"][0]["init"]["spawner"]["delay"] = inf_bits
+            return worldenc.write_world_body(m)
+
+        def make_script_vec_ninf() -> bytes:
+            m = worldenc.read_world_model(world_body())
+            m["scripts"] = [{
+                "name": "VecInf",
+                "code": {
+                    "instructions": [
+                        [worlddec.OP_PUSH, 0],
+                        [worlddec.OP_CALL, native_idx["Teleport"] | (1 << 8)],
+                    ],
+                    "eventPCs": [-1] * worlddec.NUM_SCRIPT_EVENTS,
+                    "symbols": [
+                        {"name": "p", "dataType": 6, "value": [1.0, ninf_bits, 2.0],
+                         "symbolType": 0, "index": 0, "flag": 0},
+                    ],
+                    "nextSymbolIndex": 1,
+                    "eventFunctions": [],
+                    "tail": [0, 0],
+                },
+                "trailer": "00" * 10,
+            }]
+            return worldenc.write_world_body(m)
+
+        def make_eres_nan(offset_in_hf: int) -> bytes:
+            raw = bytearray(eres_payload())
+            hf_pos = raw.index(b"HFLD") + 16
+            struct.pack_into("<f", raw, hf_pos + offset_in_hf, float("nan"))
+            return bytes(raw)
+
+        world_cases = (
+            ("script_nan", make_script_nan()),
+            ("script_vec_ninf", make_script_vec_ninf()),
+            ("timings_nan", make_timings_nan()),
+            ("start_time_inf", make_start_time_inf()),
+            ("sphere_nan", make_sphere_nan()),
+            ("spawner_inf", make_spawner_inf()),
+        )
+        for label, bad_body in world_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                game = Path(tmp) / "game"
+                out_cat = Path(tmp) / "out-cat"
+                out_inv = Path(tmp) / "out-inv"
+                authored_install(game)
+                wrld = chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", bad_body)
+                (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", wrld))))
+                cat = catalog.build_catalog(game)
+                cov = catalog.build_coverage(cat)
+                written = catalog.write_outputs(out_cat, game, cat, cov)
+                self.assertEqual(len(written), 4)
+                lvl200 = next(a["level"] for a in cat["assets"] if a["id"] == "level:200")
+                self.assertEqual(lvl200["worlds"]["RLWD"]["status"], "undecoded")
+                inventory = inv.build_inventory(game, decoder=None)
+                inv_written = inv.write_outputs(out_inv, game, inventory)
+                self.assertEqual(len(inv_written), 6)
+                gate_out = io.StringIO()
+                with contextlib.redirect_stdout(gate_out):
+                    rc = gate.main(["--game", str(game), "--level", "200"])
+                self.assertEqual(rc, 1, gate_out.getvalue())
+
+        for label, hf_off in (("eres_heightScale_nan", 0x102C), ("eres_sunPosition_nan", 0x1078 + 0x2C)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                game = Path(tmp) / "game"
+                out_cat = Path(tmp) / "out-cat"
+                out_inv = Path(tmp) / "out-inv"
+                authored_install(game)
+                wrld = chunk(b"WDAT", struct.pack("<ii", -1, 200)) + chunk(b"RLWD", world_body())
+                (game / "data/resources/200_res_PC.aya").write_bytes(
+                    aya(prefix + chunk(b"ERES", make_eres_nan(hf_off)) + chunk(b"WRES", chunk(b"WRLD", wrld)))
+                )
+                cat = catalog.build_catalog(game)
+                cov = catalog.build_coverage(cat)
+                written = catalog.write_outputs(out_cat, game, cat, cov)
+                self.assertEqual(len(written), 4)
+                eres_rec = next(a for a in cat["assets"]
+                                if a["type"] == "level-payload" and a["payload"]["tag"] == "ERES")
+                self.assertEqual(eres_rec["payload"]["decoded"]["status"], "undecoded")
+                inventory = inv.build_inventory(game, decoder=None)
+                inv_written = inv.write_outputs(out_inv, game, inventory)
+                self.assertEqual(len(inv_written), 6)
+                gate_out = io.StringIO()
+                with contextlib.redirect_stdout(gate_out):
+                    rc = gate.main(["--game", str(game), "--level", "200"])
+                self.assertEqual(rc, 1, gate_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

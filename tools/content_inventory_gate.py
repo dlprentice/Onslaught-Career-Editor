@@ -116,6 +116,7 @@ def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
     found, irregular = {}, []
     for folder, dirs, names in os.walk(game, onerror=unlistable, followlinks=False):
         try:
+            os.stat(os.path.join(folder, "."))
             irregular += [(Path(folder) / name).relative_to(game).as_posix() for name in dirs
                           if (Path(folder) / name).is_symlink()]
             for name in names:

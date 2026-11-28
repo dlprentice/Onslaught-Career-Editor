@@ -1113,7 +1113,14 @@ def _world_instance_join(
         raw = inflate_aya_bytes(arc_raw)
         wres = _chunk_payload(raw, "WRES", f"level {level}")
         wrld = _chunk_payload(wres, "WRLD", f"level {level} WRES")
-        for world_chunk in parse_top_level_chunks(wrld):
+        wrld_chunks = parse_top_level_chunks(wrld)
+        seen_world_tags: set[str] = set()
+        for world_chunk in wrld_chunks:
+            if world_chunk.tag in ("WDAT", "BSWD", "RLWD"):
+                if world_chunk.tag in seen_world_tags:
+                    raise ValueError(f"level {level} WRLD contains duplicate {world_chunk.tag} chunks")
+                seen_world_tags.add(world_chunk.tag)
+        for world_chunk in wrld_chunks:
             if world_chunk.tag not in ("BSWD", "RLWD"):
                 continue
             body = wrld[

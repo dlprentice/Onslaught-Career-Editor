@@ -66,7 +66,7 @@ KEEPS = {"all base things kept": lambda e: True, "no base thing kept": lambda e:
 
 def physics_of(game: Path) -> tuple[dict, dict]:
     """The definition lookups parse_world_body needs, and unit name -> behaviour (the first definition of a name)."""
-    path = find_file(game, "data/default physics.dat")
+    path = _resolve_gate_path(game, "data/default physics.dat", want_dir=False)
     if path is None:
         raise wre.EncodeError("missing data/default physics.dat")
     data = cc.read_install_file(path)
@@ -189,36 +189,123 @@ def check_named_things(level: int, worlds: dict, behaviours: dict, counts: colle
             "literals": dict(sorted(statuses.items()))}
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _check_dir_searchable(folder: Path, label: str) -> None:
+    """Confirm folder is a plain, searchable directory (chmod 0o400 fails stat(dir + '/.') even when empty)."""
+    try:
+        info = os.lstat(folder)
+    except OSError as error:
+        raise wre.EncodeError(f"{label}: cannot stat directory: {error}") from error
+    if _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        raise wre.EncodeError(f"{label}: not a plain directory")
+    try:
+        os.stat(os.path.join(os.fspath(folder), "."))
+    except OSError as error:
+        raise wre.EncodeError(f"{label}: directory cannot be searched: {error}") from error
+
+
+def _scan_dir_entries(folder: Path, label: str) -> list[tuple[os.DirEntry, os.stat_result]]:
+    """List folder with explicit searchability and lstat checks; never swallows PermissionError like Path.is_file()."""
+    _check_dir_searchable(folder, label)
+    rows: list[tuple[os.DirEntry, os.stat_result]] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                rows.append((entry, info))
+    except OSError as error:
+        raise wre.EncodeError(f"{label}: could not list directory: {error}") from error
+    rows.sort(key=lambda item: item[0].name)
+    return rows
+
+
+def _resolve_gate_path(game: Path, rel: str, *, want_dir: bool) -> Path | None:
+    """Resolve one plain file or directory inside game case-insensitively.
+
+    Returns None only when a path component is genuinely absent. Raises wre.EncodeError on symlinks/reparse points,
+    case collisions, wrong entry types, or unreadable/unsearchable directories so optional gate inputs fail closed.
+    """
+    raw_game = Path(game)
+    if _has_traversal_or_reparse(raw_game):
+        raise wre.EncodeError("selected game folder must not contain symlinks or '..' traversal")
+    here = Path(os.path.abspath(raw_game))
+    _check_dir_searchable(here, "selected game folder")
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        expect_dir = True if index < len(parts) - 1 else want_dir
+        cur_label = "/".join(parts[:index]) or "selected game folder"
+        entries = _scan_dir_entries(here, cur_label)
+        matches = [(entry, info) for entry, info in entries if entry.name.casefold() == part.casefold()]
+        if not matches:
+            return None
+        target_label = "/".join(parts[:index + 1])
+        if len(matches) > 1:
+            names = ", ".join(entry.name for entry, _info in matches)
+            raise wre.EncodeError(f"{target_label}: ambiguous case-colliding entries ({names})")
+        entry, info = matches[0]
+        if _is_reparse(info):
+            raise wre.EncodeError(f"{target_label}: symlink or reparse point is not allowed ({entry.name})")
+        if expect_dir:
+            if not stat.S_ISDIR(info.st_mode):
+                raise wre.EncodeError(f"{target_label}: expected a plain directory ({entry.name})")
+            _check_dir_searchable(Path(entry.path), target_label)
+        elif not stat.S_ISREG(info.st_mode):
+            raise wre.EncodeError(f"{target_label}: expected a plain file ({entry.name})")
+        here = Path(entry.path)
+    return here
+
+
 def find_dir(game: Path, rel: str) -> Path | None:
-    """A plain directory of the game folder by its path, in any letter case, never following links."""
+    """A plain searchable directory of the game folder by its path, in any letter case, never following links."""
     raw_game = Path(game)
     if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         return None
     here = Path(os.path.abspath(raw_game))
+    try:
+        os.stat(os.path.join(os.fspath(here), "."))
+    except OSError:
+        return None
     for part in rel.split("/"):
         try:
-            entries = sorted(here.iterdir())
+            with os.scandir(here) as entries:
+                items = [(entry, entry.stat(follow_symlinks=False)) for entry in entries]
         except OSError:
             return None
-        matches = [p for p in entries if p.name.casefold() == part.casefold() and not p.is_symlink() and p.is_dir()]
+        matches = [
+            Path(entry.path)
+            for entry, info in sorted(items, key=lambda pair: pair[0].name)
+            if entry.name.casefold() == part.casefold() and not _is_reparse(info) and stat.S_ISDIR(info.st_mode)
+        ]
         if len(matches) != 1:
             return None
         here = matches[0]
+        try:
+            os.stat(os.path.join(os.fspath(here), "."))
+        except OSError:
+            return None
     return here
 
 
 def resource_archives(game: Path) -> list[Path]:
-    folder = find_dir(game, "data/resources")
+    folder = _resolve_gate_path(game, "data/resources", want_dir=True)
     if folder is None:
         return []
-    found = sorted(p for p in folder.iterdir()
-                   if p.name.casefold().endswith("_res_pc.aya") and not p.is_symlink() and p.is_file())
+    entries = _scan_dir_entries(folder, "data/resources")
+    found: list[Path] = []
     seen: dict[str, str] = {}
-    for p in found:
-        folded = p.name.casefold()
+    for entry, info in entries:
+        folded = entry.name.casefold()
+        if not folded.endswith("_res_pc.aya"):
+            continue
         if folded in seen:
-            raise wre.EncodeError(f"ambiguous resource archive name: {seen[folded]} and {p.name}")
-        seen[folded] = p.name
+            raise wre.EncodeError(f"ambiguous resource archive name: {seen[folded]} and {entry.name}")
+        seen[folded] = entry.name
+        if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+            raise wre.EncodeError(f"resource archive is not a regular file: {entry.name}")
+        found.append(Path(entry.path))
     return found
 
 
@@ -287,7 +374,11 @@ def check_payloads(path: Path, counts: collections.Counter, failures: list[str])
 
 def check_physics_and_particles(game: Path, counts: collections.Counter, failures: list[str]) -> None:
     """Every physics statement/value in default physics.dat and every particle set in data/ParticleSets/*.par."""
-    phys_path = find_file(game, "data/default physics.dat")
+    try:
+        phys_path = _resolve_gate_path(game, "data/default physics.dat", want_dir=False)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"default physics.dat: {error}")
+        phys_path = None
     if phys_path is not None:
         try:
             parsed = pvd.parse_physics(cc.read_install_file(phys_path))
@@ -303,14 +394,31 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
                 failures.append(f"default physics.dat has {vstatus['mis-sized']} mis-sized value(s)")
             if parsed["trailingBytes"]:
                 failures.append(f"default physics.dat has {parsed['trailingBytes']} trailing byte(s)")
-    par_dir = find_dir(game, "data/particlesets")
+    try:
+        par_dir = _resolve_gate_path(game, "data/ParticleSets", want_dir=True)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"data/ParticleSets: {error}")
+        return
     if par_dir is not None:
         try:
-            par_files = sorted(p for p in par_dir.iterdir()
-                               if not p.is_symlink() and p.is_file() and p.name.casefold().endswith(".par"))
-        except OSError as error:
+            par_entries = _scan_dir_entries(par_dir, "data/ParticleSets")
+        except (wre.EncodeError, OSError) as error:
             failures.append(f"data/ParticleSets: could not list particle sets: {error}")
             return
+        par_files: list[Path] = []
+        seen_pars: dict[str, str] = {}
+        for entry, info in par_entries:
+            folded = entry.name.casefold()
+            if not folded.endswith(".par"):
+                continue
+            if folded in seen_pars:
+                failures.append(f"data/ParticleSets: ambiguous particle set name: {seen_pars[folded]} and {entry.name}")
+                continue
+            seen_pars[folded] = entry.name
+            if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+                failures.append(f"data/ParticleSets/{entry.name}: particle set is not a regular file")
+                continue
+            par_files.append(Path(entry.path))
         for par in par_files:
             try:
                 walked = particle_set_walk.walk_descriptors(cc.read_install_file(par))
@@ -331,28 +439,43 @@ def find_file(game: Path, rel: str) -> Path | None:
     if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         return None
     here = Path(os.path.abspath(raw_game))
+    try:
+        os.stat(os.path.join(os.fspath(here), "."))
+    except OSError:
+        return None
     parts = rel.split("/")
     for index, part in enumerate(parts):
         want_dir = index < len(parts) - 1
         try:
-            entries = sorted(here.iterdir())
+            with os.scandir(here) as entries:
+                items = [(entry, entry.stat(follow_symlinks=False)) for entry in entries]
         except OSError:
             return None
         matches = [
-            p for p in entries
-            if p.name.casefold() == part.casefold()
-            and not p.is_symlink()
-            and (p.is_dir() if want_dir else p.is_file())
+            Path(entry.path)
+            for entry, info in sorted(items, key=lambda pair: pair[0].name)
+            if entry.name.casefold() == part.casefold()
+            and not _is_reparse(info)
+            and (stat.S_ISDIR(info.st_mode) if want_dir else stat.S_ISREG(info.st_mode))
         ]
         if len(matches) != 1:
             return None
         here = matches[0]
+        if want_dir:
+            try:
+                os.stat(os.path.join(os.fspath(here), "."))
+            except OSError:
+                return None
     return here
 
 
 def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter, failures: list[str]) -> None:
     """The configurations and the sound effect table: decoded, and what they name counted."""
-    phys_path = find_file(game, "data/default physics.dat")
+    try:
+        phys_path = _resolve_gate_path(game, "data/default physics.dat", want_dir=False)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"default physics.dat: {error}")
+        return
     if phys_path is None:
         failures.append("no data/default physics.dat")
         return
@@ -361,26 +484,66 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     except (pvd.PhysicsError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
         failures.append(f"default physics.dat does not decode: {error}")
         return
-    path = find_file(game, "data/battle engine configurations.dat")
-    records = []
-    if path is None:
-        failures.append("no data/battle engine configurations.dat")
+    try:
+        path = _resolve_gate_path(game, "data/battle engine configurations.dat", want_dir=False)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"battle engine configurations.dat: {error}")
+        path = None
+        records = []
     else:
-        try:
-            records = gtd.parse_battle_engine_configurations(cc.read_install_file(path))["records"]
-        except (gtd.DecodeError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
-            failures.append(f"the battle engine configurations do not decode: {error}")
+        records = []
+        if path is None:
+            failures.append("no data/battle engine configurations.dat")
+        else:
+            try:
+                records = gtd.parse_battle_engine_configurations(cc.read_install_file(path))["records"]
+            except (gtd.DecodeError, cc.CatalogInputError, ValueError, struct.error, OSError) as error:
+                failures.append(f"the battle engine configurations do not decode: {error}")
     counts["configurations"] += len(records)
+    mesh_files: set[str] = set()
+    meshes_ok = True
+    if records:
+        try:
+            meshes_dir = _resolve_gate_path(game, "data/resources/meshes", want_dir=True)
+        except (wre.EncodeError, OSError) as error:
+            failures.append(f"data/resources/meshes: {error}")
+            meshes_ok = False
+        else:
+            if meshes_dir is not None:
+                try:
+                    mesh_entries = _scan_dir_entries(meshes_dir, "data/resources/meshes")
+                except (wre.EncodeError, OSError) as error:
+                    failures.append(f"data/resources/meshes: {error}")
+                    meshes_ok = False
+                else:
+                    seen_meshes: dict[str, str] = {}
+                    for entry, info in mesh_entries:
+                        folded = entry.name.casefold()
+                        if folded in seen_meshes:
+                            failures.append(
+                                f"data/resources/meshes: ambiguous mesh name: {seen_meshes[folded]} and {entry.name}"
+                            )
+                            continue
+                        seen_meshes[folded] = entry.name
+                        if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+                            if folded.endswith(".aya"):
+                                failures.append(f"data/resources/meshes/{entry.name}: loose mesh is not a regular file")
+                            continue
+                        mesh_files.add(folded)
     for c in records:
         for name in [*c["walkerWeapons"], *c["jetWeapons"], c["primaryWeapon"] or "", c["augWeapon"] or ""]:
             if name:
                 counts["configuration weapon names" + ("" if name in physics["weapon"] else " with no weapon")] += 1
         counts["configuration explosions" + ("" if c["explosion"] in physics["explosion"] else " with no explosion")] += 1
-        if find_file(game, "data/resources/meshes/" + meshcensus._loose_mesh_key(c["cockpit"])) is None:
+        if meshes_ok and meshcensus._loose_mesh_key(c["cockpit"]) not in mesh_files:
             counts["configuration cockpits with no loose mesh"] += 1
         if c["languageName"] not in gtd.BE_DESCRIPTION_TEXT:
             counts["configurations the description switch has no case for"] += 1
-    headers_path = find_file(game, "data/worldheaders.dat")
+    try:
+        headers_path = _resolve_gate_path(game, "data/worldheaders.dat", want_dir=False)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"worldheaders.dat: {error}")
+        headers_path = None
     pages = {}
     if headers_path is not None:
         try:
@@ -397,7 +560,11 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
         for name in header:
             counts["world header configuration names" + ("" if gtd.find_configuration(records, name)
                                                          else " that fall back")] += 1
-    path = find_file(game, "data/sounds/sounds.sfx")
+    try:
+        path = _resolve_gate_path(game, "data/sounds/sounds.sfx", want_dir=False)
+    except (wre.EncodeError, OSError) as error:
+        failures.append(f"data/sounds/sounds.sfx: {error}")
+        return
     if path is None:
         failures.append("no data/sounds/sounds.sfx")
         return
@@ -412,11 +579,24 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     if table["trailingBytes"]:
         counts["sounds.sfx bytes after the last effect"] += table["trailingBytes"]
     try:
-        banks = sorted(p for p in path.parent.iterdir()
-                       if p.name.casefold().endswith("_pc.xap") and not p.is_symlink() and p.is_file())
-    except OSError as error:
+        sound_entries = _scan_dir_entries(path.parent, "data/sounds")
+    except (wre.EncodeError, OSError) as error:
         failures.append(f"data/sounds: could not list sample banks: {error}")
         return
+    banks: list[Path] = []
+    seen_banks: dict[str, str] = {}
+    for entry, info in sound_entries:
+        folded = entry.name.casefold()
+        if not folded.endswith("_pc.xap"):
+            continue
+        if folded in seen_banks:
+            failures.append(f"data/sounds: ambiguous sample bank name: {seen_banks[folded]} and {entry.name}")
+            continue
+        seen_banks[folded] = entry.name
+        if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+            failures.append(f"data/sounds/{entry.name}: sample bank is not a regular file")
+            continue
+        banks.append(Path(entry.path))
     for bank in banks:
         try:
             _magic, samples = xap_bank_walk.read_bank(cc.read_install_file(bank))

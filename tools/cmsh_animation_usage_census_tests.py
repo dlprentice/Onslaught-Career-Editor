@@ -1347,6 +1347,41 @@ class CensusSecurityAndPhysicsRegressionTests(unittest.TestCase):
             self.assertEqual(read_counts[phys], 1)
             self.assertEqual(read_counts[script], 1)
 
+    def test_duplicate_world_body_chunks_in_wrld_are_rejected(self) -> None:
+        import tempfile
+        import zlib
+
+        def chunk(tag: bytes, payload: bytes) -> bytes:
+            return tag + struct.pack("<I", len(payload)) + payload
+
+        def aya(raw: bytes) -> bytes:
+            packed = zlib.compress(raw)
+            return struct.pack("<I", len(packed)) + packed
+
+        wdat = chunk(b"WDAT", struct.pack("<ii", -1, 200))
+        empty_body = b"\x00" * 16
+        cases = (
+            ("duplicate RLWD", wdat + chunk(b"RLWD", empty_body) + chunk(b"RLWD", empty_body), "duplicate RLWD"),
+            ("duplicate BSWD", wdat + chunk(b"BSWD", empty_body) + chunk(b"BSWD", empty_body) + chunk(b"RLWD", empty_body), "duplicate BSWD"),
+            ("duplicate WDAT", wdat + wdat + chunk(b"RLWD", empty_body), "duplicate WDAT"),
+        )
+        for label, wrld_payload, expected_msg in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                data_root = Path(tmp) / "data"
+                (data_root / "resources" / "meshes").mkdir(parents=True)
+                (data_root / "MissionScripts").mkdir(parents=True)
+                (data_root / "default physics.dat").write_bytes(struct.pack("<H", 18) + struct.pack("<i", -1))
+                (data_root / "resources" / "200_res_PC.aya").write_bytes(
+                    aya(chunk(b"WRES", chunk(b"WRLD", wrld_payload)))
+                )
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    census._world_instance_join(
+                        data_root,
+                        meshes=[],
+                        membership={"rows": [], "levelsByLooseMesh": {}},
+                        animation_calls={"rows": []},
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

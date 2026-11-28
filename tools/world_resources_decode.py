@@ -217,13 +217,19 @@ def read_script_value(r: Reader, dtype: int):
     if dtype in (1, 5):
         return r.i32()
     if dtype == 2:
-        return r.f32()
+        value = r.f32()
+        if not math.isfinite(value):
+            raise DecodeError("non-finite script float")
+        return value
     if dtype == 3:
         return r.lstring("i")
     if dtype == 4:
         return r.i32() != 0
     if dtype == 6:
-        return list(r.unpack("3f"))
+        vec = list(r.unpack("3f"))
+        if not finite(vec):
+            raise DecodeError("non-finite script position")
+        return vec
     raise DecodeError(f"unknown script data type {dtype}")
 
 
@@ -304,9 +310,8 @@ def analyse_script(code: dict) -> dict:
             if c["native"] == "PostEvent"
             and c["args"]
             and c["args"][0]
-            and isinstance(c["args"][0]["value"], (str, int, float, bool))
-        },
-        key=str,
+            and isinstance(c["args"][0]["value"], str)
+        }
     )
     return {"calls": calls, "postedEvents": posted,
             "handledEvents": events,
@@ -340,6 +345,8 @@ def read_init(r: Reader, version: int, cls: str) -> dict:
         raise DecodeError("non-finite placement")
     if cls == "spawner":
         amount, delay, squad_delay, initial_delay, squad_size = r.unpack("ifffi")
+        if not finite((delay, squad_delay, initial_delay)):
+            raise DecodeError("non-finite spawner timing")
         init["spawner"] = {"amount": amount, "delay": delay, "squadDelay": squad_delay, "initialDelay": initial_delay,
                            "squadSize": squad_size, "spawnUnit": r.cstring(),
                            "spawnerSpawnScript": r.cstring() if version > 43 else None}
@@ -352,9 +359,15 @@ def read_init(r: Reader, version: int, cls: str) -> dict:
     elif cls == "tree":
         init["tree"] = {"treeType": r.cstring()}
     elif cls == "wall":
-        init["wall"] = {"length": r.f32(), "life": r.f32(), "wallType": r.cstring()}
+        length, life = r.f32(), r.f32()
+        if not finite((length, life)):
+            raise DecodeError("non-finite wall dimensions")
+        init["wall"] = {"length": length, "life": life, "wallType": r.cstring()}
     elif cls == "sphere-trigger":
-        init["sphereTrigger"] = {"radius": r.f32()}
+        radius = r.f32()
+        if not math.isfinite(radius):
+            raise DecodeError("non-finite sphere-trigger radius")
+        init["sphereTrigger"] = {"radius": radius}
     return init
 
 
@@ -454,6 +467,8 @@ def parse_world_body(body: bytes, physics: dict, *, base: bool) -> dict:
         paths.append({"ordinal": ordinal, "offset": at, "name": name, "members": members})
     timings = dict(zip(("oldF", "oldG", "oldH", "preRun", "pan", "sGrade", "dGrade", "timeLimit", "fullScoreTime",
                         "percentageScoreTime", "scorePercentage"), r.unpack("fffffiiffff")))
+    if not finite(v for v in timings.values() if isinstance(v, float)):
+        raise DecodeError("non-finite world timing")
     if 45 <= version < 48:
         r.unpack("iiiff")
     grids = []
@@ -465,6 +480,8 @@ def parse_world_body(body: bytes, physics: dict, *, base: bool) -> dict:
         if version < 50:
             r.unpack("5i")
     start_time = r.f32() if version >= 49 else None
+    if start_time is not None and not math.isfinite(start_time):
+        raise DecodeError("non-finite level start time")
     if r.pos != len(body):
         raise DecodeError(f"world body has {len(body) - r.pos} unread bytes")
     return {"version": version, "header": header, "baseLevel": base_level, "mapNumber": map_number,
@@ -522,15 +539,20 @@ def parse_eres(payload: bytes) -> dict:
     f32 = lambda o: struct.unpack_from("<f", hf, o)[0]
     i32 = lambda o: struct.unpack_from("<i", hf, o)[0]
     hfp = 0x1078
+    height_scale, water_level = f32(0x102C), f32(0x1034)
+    fog_density = f32(hfp + 0x20)
+    sun_position = [f32(hfp + 0x2C), f32(hfp + 0x30), f32(hfp + 0x34)]
+    if not finite((height_scale, water_level, fog_density, *sun_position)):
+        raise DecodeError("non-finite heightfield value")
     heightfield = {
         "tiles": [HF_TILES, HF_TILES], "samplesPerTile": [HF_SAMPLES, HF_SAMPLES],
         "sampleCount": len(heights), "sampleMin": min(heights), "sampleMax": max(heights),
         "samplesSha256": hashlib.sha256(samples).hexdigest(),
-        "heightScale": f32(0x102C), "waterLevel": f32(0x1034), "gridShift": [i32(0x1038), i32(0x103C)],
+        "heightScale": height_scale, "waterLevel": water_level, "gridShift": [i32(0x1038), i32(0x103C)],
         "fog": i32(hfp + 0x00) & 0xFFFFFFFF, "sun": i32(hfp + 0x04) & 0xFFFFFFFF,
         "antiSun": i32(hfp + 0x08) & 0xFFFFFFFF, "ambient": i32(hfp + 0x14) & 0xFFFFFFFF,
-        "fogDensity": f32(hfp + 0x20), "visibleSun": bool(u8(hfp + 0x28)),
-        "sunPosition": [f32(hfp + 0x2C), f32(hfp + 0x30), f32(hfp + 0x34)],
+        "fogDensity": fog_density, "visibleSun": bool(u8(hfp + 0x28)),
+        "sunPosition": sun_position,
         # CMap::Deserialize's arguments: SetKempyCube(mHFP+0x18), LoadMixers(+0x1030), LoadMixerTexture(mHFP+0x1c),
         # SetWater(mHFP+0x1d)
         "skyCube": u8(hfp + 0x18), "mixerSet": u8(0x1030), "detailMixer": u8(hfp + 0x1C), "water": u8(hfp + 0x1D),

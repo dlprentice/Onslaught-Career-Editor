@@ -718,6 +718,100 @@ class StreamOutputTests(unittest.TestCase):
                 with self.assertRaisesRegex(worlddec.DecodeError, f"CALL names native {bad_index}, beyond the table"):
                     worlddec.parse_world_body(body, PHYSICS, base=False)
 
+    def test_analyse_script_posted_events_keeps_only_string_literals(self) -> None:
+        post_event_idx = next(i for i, (name, _types) in enumerate(worlddec.SCRIPT_NATIVES) if name == "PostEvent")
+        call_attr = post_event_idx | (1 << 8)
+        code = {
+            "instructions": [
+                (worlddec.OP_PUSH, 0), (worlddec.OP_CALL, call_attr),
+                (worlddec.OP_PUSH, 1), (worlddec.OP_CALL, call_attr),
+                (worlddec.OP_PUSH, 2), (worlddec.OP_CALL, call_attr),
+                (worlddec.OP_PUSH, 3), (worlddec.OP_CALL, call_attr),
+                (worlddec.OP_PUSH, 4), (worlddec.OP_CALL, call_attr),
+            ],
+            "symbols": [
+                {"dataType": "int", "value": 42},
+                {"dataType": "bool", "value": True},
+                {"dataType": "float", "value": 1.5},
+                {"dataType": "position", "value": [1.0, 2.0, 3.0]},
+                {"dataType": "string", "value": "GO"},
+            ],
+            "eventFunctions": [],
+            "eventPCs": [-1],
+        }
+        self.assertEqual(worlddec.analyse_script(code)["postedEvents"], ["GO"])
+
+    def test_world_and_eres_decoders_reject_non_finite_floats(self) -> None:
+        for label, bits in (("nan", "0000c07f"), ("+inf", "0000807f"), ("-inf", "000080ff")):
+            raw_f32 = bytes.fromhex(bits)
+            with self.subTest(field="script_float", kind=label):
+                with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                    worlddec.read_script_value(worlddec.Reader(raw_f32), 2)
+            with self.subTest(field="script_vec3", kind=label):
+                with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                    worlddec.read_script_value(worlddec.Reader(struct.pack("<2f", 1.0, 2.0) + raw_f32), 6)
+
+            with self.subTest(field="wall.length", kind=label):
+                w = enc.Writer()
+                enc.write_init(w, {
+                    "position": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0], "meshNumber": 0,
+                    "allegiance": 1, "target": -1, "script": "", "name": "", "spawnScript": "",
+                    "active": 1, "attachScriptsToUnits": 0,
+                    "wall": {"length": {"f32bits": bits}, "life": 10.0, "wallType": "brick"},
+                }, 50, "wall")
+                with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                    worlddec.read_init(worlddec.Reader(w.bytes()), 50, "wall")
+            with self.subTest(field="wall.life", kind=label):
+                w = enc.Writer()
+                enc.write_init(w, {
+                    "position": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0], "meshNumber": 0,
+                    "allegiance": 1, "target": -1, "script": "", "name": "", "spawnScript": "",
+                    "active": 1, "attachScriptsToUnits": 0,
+                    "wall": {"length": 5.0, "life": {"f32bits": bits}, "wallType": "brick"},
+                }, 50, "wall")
+                with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                    worlddec.read_init(worlddec.Reader(w.bytes()), 50, "wall")
+
+            for field_case, mutate in (
+                ("spawner.delay", lambda m: m["things"][0]["init"]["spawner"].__setitem__("delay", {"f32bits": bits})),
+                ("spawner.squadDelay", lambda m: m["things"][0]["init"]["spawner"].__setitem__("squadDelay", {"f32bits": bits})),
+                ("spawner.initialDelay", lambda m: m["things"][0]["init"]["spawner"].__setitem__("initialDelay", {"f32bits": bits})),
+                ("sphereTrigger.radius", lambda m: m["things"][1]["init"]["sphereTrigger"].__setitem__("radius", {"f32bits": bits})),
+                ("timings.preRun", lambda m: m["timings"].__setitem__("preRun", {"f32bits": bits})),
+                ("levelStartTime", lambda m: m.__setitem__("levelStartTime", {"f32bits": bits})),
+            ):
+                with self.subTest(field=field_case, kind=label):
+                    base_init = {"position": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0], "meshNumber": 0,
+                                 "allegiance": 1, "target": -1, "script": "", "name": "", "spawnScript": "",
+                                 "active": 1, "attachScriptsToUnits": 0}
+                    model = enc.read_world_model(fixtures.world_body())
+                    model["things"] = [
+                        {"oid": 19, "init": {**base_init, "spawner": {"amount": 1, "delay": 1.0, "squadDelay": 1.0,
+                                                                      "initialDelay": 1.0, "squadSize": 1,
+                                                                      "spawnUnit": "Tank", "spawnerSpawnScript": ""}}},
+                        {"oid": 36, "init": {**base_init, "sphereTrigger": {"radius": 4.0}}},
+                    ]
+                    model["waypointPaths"] = []
+                    mutate(model)
+                    body = enc.write_world_body(model)
+                    with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                        worlddec.parse_world_body(body, PHYSICS, base=False)
+
+            for field_case, hf_off in (
+                ("heightScale", 0x102C),
+                ("waterLevel", 0x1034),
+                ("fogDensity", 0x1078 + 0x20),
+                ("sunPosition[0]", 0x1078 + 0x2C),
+                ("sunPosition[1]", 0x1078 + 0x30),
+                ("sunPosition[2]", 0x1078 + 0x34),
+            ):
+                with self.subTest(eres=field_case, kind=label):
+                    eres = bytearray(fixtures.eres_payload())
+                    hf_pos = eres.index(b"HFLD") + 16
+                    eres[hf_pos + hf_off:hf_pos + hf_off + 4] = raw_f32
+                    with self.assertRaisesRegex(worlddec.DecodeError, "non-finite"):
+                        worlddec.parse_eres(bytes(eres))
+
 
 if __name__ == "__main__":
     unittest.main()
