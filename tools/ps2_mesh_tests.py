@@ -67,18 +67,18 @@ def mesp(groups, **more) -> bytes:
 WALKABLE_TEXR = struct.pack("<6I", 0, *(0xFFFFFFFF,) * 5)   # texture 0 of the mesh in the first slot, the other five unused
 
 
-def walkable_cmsp() -> bytes:
-    """A CMSP record whose words the walk admits: a normal part with one virtual and one hand frame (positions and orientations), no chain, bones or field of view."""
+def walkable_cmsp(index: int = 0) -> bytes:
+    """A CMSP record whose words the walk admits: a normal part with one virtual and one hand frame (positions and orientations), one cached frame (CPOS/CORI), no chain, bones or field of view."""
     record = bytearray(316)
-    for offset, value in ((0x8C, 1), (0xB8, 1), (0xBC, 1), (0xC8, 1), (0x10C, 1)):
+    for offset, value in ((0x88, index), (0x8C, 1), (0xB8, 1), (0xBC, 1), (0xC8, 1), (0x104, 1), (0x108, 1), (0x10C, 1), (0x118, 1)):
         struct.pack_into("<I", record, offset, value)
     return bytes(record)
 
 
-def walkable_mesp(groups) -> bytes:
+def walkable_mesp(groups, *, index: int = 0) -> bytes:
     """A part the walk admits around `groups` (the MMPV chunks of its P2VB)."""
-    kids = (chunk(b"CMSP", walkable_cmsp()) + chunk(b"BBOX", chunk(b"BBOX", bytes(40))) + chunk(b"VHFM", bytes(1)) + chunk(b"HORI", bytes(48)) + chunk(b"HPOS", bytes(16))
-            + p2vb(groups))
+    kids = (chunk(b"CMSP", walkable_cmsp(index)) + chunk(b"BBOX", chunk(b"BBOX", bytes(40))) + chunk(b"VHFM", bytes(1)) + chunk(b"HORI", bytes(48)) + chunk(b"HPOS", bytes(16))
+            + chunk(b"CPOS", bytes(16)) + chunk(b"CORI", bytes(48)) + p2vb(groups))
     return chunk(b"MESP", kids)
 
 
@@ -322,7 +322,7 @@ class LoaderWalkTests(unittest.TestCase):
 
     def test_groups_sharing_a_pool_and_several_parts_are_admitted(self):
         second = struct.pack("<6I", 1, *(0xFFFFFFFF,) * 5)
-        parts = [walkable_mesp([self.group(), self.group(second, 2.0)]), walkable_mesp([self.group(dx=4.0)]), walkable_mesp([])]
+        parts = [walkable_mesp([self.group(), self.group(second, 2.0)], index=0), walkable_mesp([self.group(dx=4.0)], index=1), walkable_mesp([], index=2)]
         self.assertIsNone(inline_mesh_walk.check_inline_mesh(self.converted(parts)))
 
     def test_the_counting_pattern_of_the_other_tests_is_refused_by_the_walk(self):
@@ -384,6 +384,24 @@ class RefusalTests(unittest.TestCase):
         self.refuses(stream([mesp([])], texture_ids=(9,)), "names TEXT chunk 9")
         self.refuses(stream([mesp([])], texture_ids=(0,)), "does not fit", names=["x" * 128])
         self.refuses(stream([mesp([])], texture_ids=(0,)), "", names=[])
+        self.refuses(stream([mesp([])], texture_ids=(0,)), "empty", names=[""])
+        self.refuses(stream([mesp([])], texture_ids=(0,)), "printable ASCII", names=["bad\x01name.tga"])
+        self.refuses(stream([mesp([])], texture_ids=(0,)), "printable ASCII", names=["bad\x7fname.tga"])
+        self.refuses(stream([mesp([])], texture_ids=(0,)), "printable ASCII", names=["non\u2603ascii.tga"])
+
+    def test_archive_texture_names_refuses_empty_unterminated_and_non_printable_names(self):
+        def archive_with_text(raw_name_field: bytes) -> bytes:
+            ptex = chunk(b"PTEX", struct.pack("<II", 0x1234, 160) + raw_name_field + bytes(16))
+            return chunk(b"LVLR", bytes(8)) + chunk(b"TEXT", ptex) + chunk(b"WRES", bytes(4))
+
+        for label, field in (
+            ("empty", bytes(160)),
+            ("unterminated", b"a" * 160),
+            ("control byte", b"bad\x01.tga".ljust(160, b"\0")),
+            ("non-ASCII byte", b"bad\x80.tga".ljust(160, b"\0")),
+        ):
+            with self.subTest(label), self.assertRaises(pm.Ps2MeshError):
+                pm.archive_texture_names(archive_with_text(field))
 
     def test_a_skinned_mesh_is_not_read_as_a_pc_mesh(self):
         out = pm.convert(stream([mesp([mmpv(quad_records())])]), NAMES)

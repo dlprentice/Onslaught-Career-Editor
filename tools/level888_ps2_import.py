@@ -46,6 +46,8 @@ sys.path.insert(0, str(TOOLS))
 import level888_build as lvl  # noqa: E402
 import ps2_disc  # noqa: E402
 import ps2_mesh  # noqa: E402
+import safe_generated_output as safe  # noqa: E402
+import world_mod_stage as mod_stage  # noqa: E402
 import world_resources_encode as enc  # noqa: E402
 
 MOD_ID = "flagship-duel-ps2"
@@ -54,6 +56,7 @@ FRESH_FOLDER = "onslaught-ce-level888"
 STAND_IN_ID = lvl.MOD_ID                 # the generator's own mod, which adds the same archive: only one of the two can be active
 MEMBER_TAG = b"LVLR"
 ID_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
+MAX_MOD_ID = 48
 MAX_INI = 1 << 20
 
 
@@ -112,13 +115,16 @@ def world_body(member: bytes) -> bytes:
     """The world of level 888 in the member: WDAT naming no base world and level 888, and one RLWD body, nothing else."""
     try:
         worlds = enc.level_worlds(member)
+        real_level = worlds["realLevel"]
+        base_level = worlds["baseLevel"]
+        bodies = worlds["bodies"]
     except (enc.EncodeError, ValueError, KeyError, IndexError) as error:
         raise ImportFailure(f"the member has no readable world: {error}") from error
-    if worlds["realLevel"] != lvl.LEVEL or worlds["baseLevel"] != -1:
-        raise ImportFailure(f"the member's world is level {worlds['realLevel']} on base {worlds['baseLevel']}, not level {lvl.LEVEL} with no base")
-    if sorted(worlds["bodies"]) != ["RLWD"]:
-        raise ImportFailure(f"the member's world has the bodies {sorted(worlds['bodies'])}, not one RLWD")
-    return worlds["bodies"]["RLWD"]
+    if real_level != lvl.LEVEL or base_level != -1:
+        raise ImportFailure(f"the member's world is level {real_level} on base {base_level}, not level {lvl.LEVEL} with no base")
+    if sorted(bodies) != ["RLWD"]:
+        raise ImportFailure(f"the member's world has the bodies {sorted(bodies)}, not one RLWD")
+    return bodies["RLWD"]
 
 
 def shadow_chunk(member: bytes) -> bytes:
@@ -164,7 +170,7 @@ def build(source: Path, game: Path, out: Path, *, ce_min: str, mod_id: str = MOD
         result = lvl.build(install, world_body=body, shadows=shadow_chunk(member), inline_meshes=inline)
         summary = lvl.stage_build(result, enc.selected_game_root(game), out, ce_min=ce_min, mod_id=mod_id, name=name, version=version, author=author,
                                   ce_max=ce_max)
-    except (lvl.BuildError, enc.EncodeError, enc.wrd.DecodeError, ps2_mesh.Ps2MeshError) as error:
+    except (lvl.BuildError, lvl.headers.WorldHeadersError, enc.EncodeError, enc.wrd.DecodeError, ps2_mesh.Ps2MeshError) as error:
         raise ImportFailure(str(error)) from error
     report = dict(result.report) | {"member": record}
     report["warnings"] = list(result.warnings) + record["warnings"]
@@ -200,12 +206,57 @@ def _stat(path: Path):
 
 def _chain(path: Path) -> list:
     """The folder (links followed) and each of its parents, with the stat of each that exists: identity is by device and inode as well as by name."""
-    resolved = path.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ImportFailure(f"{path} cannot be resolved: {error}") from None
     return [(p, _stat(p)) for p in (resolved, *resolved.parents)]
 
 
 def _same(a: tuple, b: tuple) -> bool:
     return a[0] == b[0] or (a[1] is not None and b[1] is not None and os.path.samestat(a[1], b[1]))
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """True when `a` and `b` name the same folder or either lies inside the other (lexically or physically)."""
+    a_abs = Path(os.path.abspath(a))
+    b_abs = Path(os.path.abspath(b))
+    if safe._is_within(a_abs, b_abs) or safe._is_within(b_abs, a_abs):
+        return True
+    chain_a = _chain(a_abs)
+    chain_b = _chain(b_abs)
+    return (
+        _same(chain_a[0], chain_b[0])
+        or any(_same(parent, chain_b[0]) for parent in chain_a[1:])
+        or any(_same(chain_a[0], parent) for parent in chain_b[1:])
+    )
+
+
+def _game_install_conflict(path: Path, env=os.environ) -> str | None:
+    """Refuse staging into, inside, or over a Battle Engine Aquila game installation (by BEA.exe+data/ or BEA_GAME)."""
+    candidates: list[Path] = []
+    abs_path = Path(os.path.abspath(path))
+    candidates.extend((abs_path, *abs_path.parents))
+    mine = _chain(path)
+    candidates.extend(p for p, _ in mine)
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.fspath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        if safe._is_game_tree_root(candidate):
+            return "is inside a Battle Engine Aquila game installation"
+    bea_game = env.get("BEA_GAME")
+    if bea_game:
+        theirs = _chain(Path(bea_game))
+        if _same(mine[0], theirs[0]):
+            return "is the game installation named by BEA_GAME"
+        if any(_same(parent, theirs[0]) for parent in mine[1:]):
+            return "is inside the game installation named by BEA_GAME"
+        if any(_same(mine[0], parent) for parent in theirs[1:]):
+            return "holds the game installation named by BEA_GAME"
+    return None
 
 
 def real_conflict(path: Path, env=os.environ) -> str | None:
@@ -363,12 +414,20 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     except ValueError as error:
         raise ImportFailure(f"{moddir}/mod.json cannot be read: {error}") from None
     mod_id = manifest.get("id") if isinstance(manifest, dict) else None
-    if not isinstance(mod_id, str) or not mod_id or not set(mod_id) <= ID_CHARS or mod_id != folder_name:
-        raise ImportFailure(f"mod.json's id {mod_id!r} is not the folder's name {folder_name!r}")
+    if (
+        not isinstance(mod_id, str)
+        or not mod_id
+        or len(mod_id) > MAX_MOD_ID
+        or not set(mod_id) <= ID_CHARS
+        or mod_id.upper() in mod_stage.DEVICE_NAMES
+        or mod_id != folder_name
+    ):
+        raise ImportFailure(f"mod.json's id {mod_id!r} is not a valid CE mod id matching the folder's name {folder_name!r}")
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ImportFailure("mod.json lists no files")
     listed: set[str] = set()
+    listed_lower: set[str] = set()
     for entry in files:
         rel = entry.get("path") if isinstance(entry, dict) else None
         if (not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/")
@@ -376,17 +435,26 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
             raise ImportFailure(f"mod.json lists a path that is not inside the mod: {rel!r}")
         if rel == "mod.json":
             raise ImportFailure("mod.json cannot list itself in files")
-        if rel in listed:
+        path_err = mod_stage.path_problem(rel)
+        if path_err is not None:
+            raise ImportFailure(f"mod.json lists an invalid CE mod path {rel!r}: {path_err}")
+        rel_lower = rel.lower()
+        if rel in listed or rel_lower in listed_lower:
             raise ImportFailure(f"mod.json lists {rel!r} more than once")
         if rel not in present:
             raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
         path = moddir / rel
         if path.is_symlink() or not path.is_file():
             raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
+        expected_size = entry.get("size")
+        expected_sha = entry.get("sha256")
+        if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0 or not isinstance(expected_sha, str):
+            raise ImportFailure(f"{rel} has an invalid size or SHA-256 in mod.json")
         data = _read_regular_bounded(path, MAX_MOD_FILE_BYTES, label=rel)
-        if len(data) != entry.get("size") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+        if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_sha:
             raise ImportFailure(f"{rel} is not the file mod.json describes (size or SHA-256)")
         listed.add(rel)
+        listed_lower.add(rel_lower)
     extra = present - {"mod.json"} - listed
     if extra:
         raise ImportFailure(f"the mod folder holds files mod.json does not list: {sorted(extra)[:3]}")
@@ -429,6 +497,10 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
     player's own CE folder is refused unless `into_real`. An existing ce.ini is kept first. Nothing outside user_dir is touched."""
     manifest = check_mod_folder(moddir)
     mod_id = manifest["id"]
+    moddir_abs = Path(os.path.abspath(moddir))
+    game_conflict = _game_install_conflict(user_dir, env)
+    if game_conflict is not None:
+        raise ImportFailure(f"{user_dir} {game_conflict}: stage into a CE user folder outside the game installation")
     relation = real_conflict(user_dir, env)
     real = relation == "is"
     if relation is not None and not (real and into_real):
@@ -442,6 +514,8 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
         raise ImportFailure(f"{user_dir} is not there: start CE once so that it makes its own folder")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", clock())
     target, ini = user_dir / "mods" / mod_id, user_dir / "ce.ini"
+    if _paths_overlap(moddir_abs, user_dir) or _paths_overlap(moddir_abs, target):
+        raise ImportFailure(f"source mod folder {moddir} overlaps the staging destination {user_dir}")
     if ini.is_symlink() or (ini.exists() and not ini.is_file()):
         raise ImportFailure(f"{ini} is not a plain file")
     ini_exists = ini.exists()
@@ -467,11 +541,19 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
         raise ImportFailure(f"the mod could not be put in {target} (nothing was changed): {staging} already exists")
     if plan["movedAside"] and os.path.lexists(plan["movedAside"]):
         raise ImportFailure(f"the mod could not be put in {target} (nothing was changed): {plan['movedAside']} already exists")
-    user_dir.mkdir(parents=True, exist_ok=True)
-    mods.mkdir(exist_ok=True)
+    dirs_to_create: list[Path] = []
+    cursor = mods
+    while not os.path.lexists(cursor) and cursor.parent != cursor:
+        dirs_to_create.append(cursor)
+        cursor = cursor.parent
+    dirs_to_create.reverse()
+    created_dirs: list[Path] = []
     made: list[Path] = []                       # files this call made, taken away again if a later step fails
     moved = placed = staging_owned = False
     try:
+        for directory in dirs_to_create:
+            directory.mkdir()
+            created_dirs.append(directory)
         staging_owned = True
         try:
             shutil.copytree(moddir, staging, symlinks=True, copy_function=_copy_regular_nofollow)
@@ -502,6 +584,11 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
             shutil.rmtree(staging, ignore_errors=True)
         for path in made:
             path.unlink(missing_ok=True)
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
         if isinstance(error, OSError):
             raise ImportFailure(f"the mod could not be put in {target} (nothing was changed): {error.strerror or error}") from None
         raise
@@ -587,6 +674,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ImportFailure, lvl.BuildError, enc.EncodeError, enc.wrd.DecodeError, ps2_disc.Ps2DiscError) as error:
+    except (ImportFailure, lvl.BuildError, lvl.headers.WorldHeadersError, enc.EncodeError, enc.wrd.DecodeError, ps2_disc.Ps2DiscError, OSError) as error:
         print(f"level 888 import: {error}", file=sys.stderr)
         sys.exit(2)

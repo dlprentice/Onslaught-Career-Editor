@@ -437,10 +437,8 @@ class HostileZipTests(Workspace):
             broken = bytearray(data)
             broken[at:at + 16] = bytes(16)
             with self.subTest(at=at):
-                try:
+                with self.assertRaises(disc.Ps2DiscError):
                     disc.read_member(self.write(broken, f"broken{at}.zip"))
-                except disc.Ps2DiscError:
-                    pass
         self.refused(self.write(data[:len(data) // 2], "cut.zip"), "the zip cannot be read")
 
 
@@ -515,13 +513,14 @@ class CommandLineTests(Workspace):
 _retail_image = os.environ.get("BEA_PS2_IMAGE")
 
 
-@unittest.skipUnless(_retail_image and Path(_retail_image).is_file(),
-                     "BEA_PS2_IMAGE does not name the player's own PS2 image "
+@unittest.skipUnless(_retail_image,
+                     "BEA_PS2_IMAGE is not set to the player's own PS2 image "
                      "(a plain ISO or a Redump-style zip of one)")
 class RetailImageGate(unittest.TestCase):
     """The released Europe or USA disc: the package index and level 888 are the pinned ones."""
 
     def test_the_index_and_level_888_are_the_pinned_ones(self) -> None:
+        self.assertTrue(Path(_retail_image).is_file(), f"BEA_PS2_IMAGE does not name an existing file: {_retail_image}")
         report = disc.gate(_retail_image)  # one read: a plain ISO in place, a zip in two stream passes
         self.assertEqual([], report["warnings"])
         self.assertTrue(report["pass"] and report["package"]["indexPinned"] and report["member"]["pinned"])

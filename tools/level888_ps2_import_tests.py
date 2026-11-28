@@ -92,14 +92,13 @@ class ImportCase(built.FolderTest):
     def member_with_fenrir(self) -> bytes:
         """The authored member plus what a PS2 archive holds for the Fenrir: two TEXT chunks (the textures the authored game's boss-fenrir uses) and the MESH chunk of a mesh in
         the PS2 form, which names those textures by the index of their TEXT chunk."""
-        chunks = stager_tests.level_chunks(lvl.LEVEL, texts=("a.tga",), meshes=("a.msh",), children=[(b"WDAT", struct.pack("<ii", -1, lvl.LEVEL)), (b"RLWD", self.body)])
+        chunks = stager_tests.level_chunks(lvl.LEVEL, texts=(), meshes=("a.msh",), children=[(b"WDAT", struct.pack("<ii", -1, lvl.LEVEL)), (b"RLWD", self.body)])
         chunks = [(tag, EMPTY_SHADOWS if tag == b"SSHD" else payload) for tag, payload in chunks]
-        first = sum(1 for tag, _ in chunks if tag == b"TEXT")
         text = [(b"TEXT", mesh_tests.chunk(b"PTEX", struct.pack("<II", 0x1234, 160) + n.encode().ljust(160, b"\0") + bytes(16)))
-                for n in ("meshtex\\BOSSfenrir.tga", "meshtex\\BOSSfenrir-int.tga")]
-        stream = mesh_tests.walkable_stream([mesh_tests.walkable_mesp([mesh_tests.mmpv(mesh_tests.quad_records(), texr=mesh_tests.WALKABLE_TEXR)])], texture_ids=(first, first + 1))
+                for n in ("a.tga", "meshtex\\BOSSfenrir.tga", "meshtex\\BOSSfenrir-int.tga")]
+        stream = mesh_tests.walkable_stream([mesh_tests.walkable_mesp([mesh_tests.mmpv(mesh_tests.quad_records(), texr=mesh_tests.WALKABLE_TEXR)])], texture_ids=(1, 2))
         mesh = (b"MESH", mesh_tests.chunk(b"PMSH", lvl.FENRIR_FILELESS_MESH.encode().ljust(304, b"\0") + stream))
-        return stager_tests.level_stream(chunks[:3 + first] + text + [mesh] + chunks[3 + first:])          # behind the existing TEXT chunks, so their indices are first and first + 1
+        return stager_tests.level_stream(chunks[:3] + text + [mesh] + chunks[3:])          # behind the header chunks, so Fenrir's textures are at indices 1 and 2
 
     def image(self, member: bytes | None = None, *, zipped: bool = False) -> Path:
         package = disc_tests.package([(disc_tests.TARGET, self.member if member is None else member), ("\\data\\language\\english.dat", b"x" * 100)])
@@ -839,6 +838,110 @@ class CommandLineTests(ImportCase):
         ):
             with self.subTest(source=bad_source), self.assertRaises(imp.ImportFailure):
                 imp.read_source(bad_source)
+
+    def test_stage_refuses_game_install_bea_game_moddir_overlap_and_symlink_loops(self) -> None:
+        out = self.root / "stage-safety-mods"
+        imp.build(self.member_path, self.game, out, ce_min="0.1.13")
+        mod = out / imp.MOD_ID
+        env = {"XDG_DATA_HOME": str(self.root / "xdg-safe"), "BEA_GAME": str(self.game)}
+        clock = lambda: (2026, 10, 30, 23, 45, 30, 0, 0, 0)
+        # Game install root (BEA.exe + data/) and subdirectory must be refused even without BEA_GAME
+        bea_root = self.root / "bea-install"
+        (bea_root / "data").mkdir(parents=True)
+        (bea_root / "BEA.exe").write_bytes(b"stand-in")
+        for target_dir, test_env in (
+            (bea_root, {"XDG_DATA_HOME": str(self.root / "xdg-safe")}),
+            (bea_root / "user-sub", {"XDG_DATA_HOME": str(self.root / "xdg-safe")}),
+            (self.game, env),
+            (self.game / "sub", env),
+        ):
+            with self.subTest(target_dir=target_dir), self.assertRaisesRegex(imp.ImportFailure, "game installation"):
+                imp.stage(mod, target_dir, dry_run=False, clock=clock, env=test_env)
+        self.assertFalse((bea_root / "ce.ini").exists())
+        self.assertFalse((bea_root / "mods").exists())
+        # Source moddir overlapping target/user_dir must be refused
+        self_user = self.root / "self-stage-user"
+        self_mod = self_user / "mods" / imp.MOD_ID
+        shutil.copytree(mod, self_mod)
+        with self.assertRaisesRegex(imp.ImportFailure, "overlaps"):
+            imp.stage(self_mod, self_user, replace=True, dry_run=False, clock=clock, env={"XDG_DATA_HOME": str(self.root / "xdg-safe")})
+        # Symlink loop must raise ImportFailure (not uncaught RuntimeError)
+        loop_a = self.root / "loop-a"
+        loop_b = self.root / "loop-b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        with self.assertRaises(imp.ImportFailure):
+            imp.stage(mod, loop_a, dry_run=True, clock=clock, env={"XDG_DATA_HOME": str(self.root / "xdg-safe")})
+
+    def test_stage_rolls_back_created_directories_on_mkdir_failure(self) -> None:
+        out = self.root / "mkdir-rb-mods"
+        imp.build(self.member_path, self.game, out, ce_min="0.1.13")
+        mod = out / imp.MOD_ID
+        fresh = self.root / "brand-new-user" / "nested"
+        env = {"XDG_DATA_HOME": str(self.root / "xdg-rb")}
+        clock = lambda: (2026, 10, 30, 23, 45, 30, 0, 0, 0)
+        real_mkdir = Path.mkdir
+
+        def fail_mods_mkdir(path_self, *args, **kwargs):
+            if path_self.name == "mods":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_mkdir(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", autospec=True, side_effect=fail_mods_mkdir), \
+                self.assertRaisesRegex(imp.ImportFailure, "could not be put in"):
+            imp.stage(mod, fresh, dry_run=False, clock=clock, env=env)
+        self.assertFalse((self.root / "brand-new-user").exists())
+
+    def test_world_body_missing_wdat_and_build_worldheaders_error_raise_import_failure(self) -> None:
+        no_wdat = stager_tests.level_stream([
+            (b"LVLR", struct.pack("<I", 103)),
+            (b"WRES", mesh_tests.chunk(b"WRLD", mesh_tests.chunk(b"RLWD", self.body))),
+        ])
+        with self.assertRaisesRegex(imp.ImportFailure, "no readable world"):
+            imp.world_body(no_wdat)
+        (self.game / "data/worldheaders.dat").write_bytes(b"corrupt")
+        with self.assertRaises(imp.ImportFailure):
+            imp.build(self.member_path, self.game, self.root / "bad-wh-out", ce_min="0.1.13")
+
+    def test_check_mod_folder_matches_ce_mod_id_device_case_and_bool_size_rules(self) -> None:
+        def make_mod(folder_name: str, entries: list[dict], files: dict[str, bytes]) -> Path:
+            moddir = self.root / "ce-checks" / folder_name
+            if moddir.exists():
+                shutil.rmtree(moddir)
+            moddir.mkdir(parents=True)
+            for rel, payload in files.items():
+                target = moddir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+            (moddir / "mod.json").write_text(json.dumps({"id": folder_name, "files": entries}), encoding="utf-8")
+            return moddir
+
+        one_byte = b"x"
+        one_sha = hashlib.sha256(one_byte).hexdigest()
+        # len(mod_id) > 48
+        long_id = "a" * 49
+        with self.assertRaises(imp.ImportFailure):
+            imp.check_mod_folder(make_mod(long_id, [{"path": "data/a.bin", "size": 1, "sha256": one_sha}], {"data/a.bin": one_byte}))
+        # Reserved Windows device name as mod_id
+        with self.assertRaises(imp.ImportFailure):
+            imp.check_mod_folder(make_mod("con", [{"path": "data/a.bin", "size": 1, "sha256": one_sha}], {"data/a.bin": one_byte}))
+        # Reserved Windows device name in file path
+        with self.assertRaises(imp.ImportFailure):
+            imp.check_mod_folder(make_mod("dev-file", [{"path": "data/aux.txt", "size": 1, "sha256": one_sha}], {"data/aux.txt": one_byte}))
+        # Case-colliding manifest entries
+        with self.assertRaisesRegex(imp.ImportFailure, "more than once"):
+            imp.check_mod_folder(make_mod(
+                "case-dup",
+                [{"path": "data/A.bin", "size": 1, "sha256": one_sha}, {"path": "data/a.bin", "size": 1, "sha256": one_sha}],
+                {"data/A.bin": one_byte, "data/a.bin": one_byte},
+            ))
+        # JSON boolean 'size': true for 1-byte file
+        with self.assertRaisesRegex(imp.ImportFailure, "invalid size"):
+            imp.check_mod_folder(make_mod(
+                "bool-size",
+                [{"path": "data/a.bin", "size": True, "sha256": one_sha}],
+                {"data/a.bin": one_byte},
+            ))
 
 
 @unittest.skipUnless(os.environ.get("BEA_PS2_IMAGE") and os.environ.get("BEA_GAME"), "the retail gate needs BEA_PS2_IMAGE and BEA_GAME (both read only)")

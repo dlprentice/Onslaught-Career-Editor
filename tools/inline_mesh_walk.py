@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""The inline-mesh walker of the Onslaught CE mod loader, in Python (onslaught-ce, port/platform/common/mods.cpp: CheckInlineMesh, CheckMeshPart, CheckMeshGrid).
+"""The inline-mesh walker of the Onslaught CE mod loader, in Python (onslaught-ce, port/platform/common/mods.cpp: CheckInlineMesh, CheckOneMesh, CheckMeshPart, CheckMeshGrid).
 
 A level archive a mod ADDS (data/resources/NNN_res_PC.aya, NNN 850 to 899) may hold ONE MESH chunk whose reference carries no name: the mesh's data follows the chunk's 325
 reference bytes, and the game reads it with CMesh::Deserialize. The loader walks that stream the way the readers take it, from the counts in the records they have just read and never
 from a chunk's declared size (the grammar is onslaught-preservation/formats/cmsh-fields.md), and refuses it where they would read a count's worth of something that is not there.
-One profile is admitted, the one the shipped rigid meshes have:
-no cutscene sequences, no skeletal or camera parts, none of the older vertex and triangle arrays, 36-byte vertices in at most 12 pieces; meshes chained to it are admitted, up to 16 in all, each
-framed as the game's own are. Every count, size and index is bounded, so a stream that passes cannot make the readers allocate, copy or index beyond what it holds. What the vertices, the matrices
-or the texture names say is not looked at.
+One profile is admitted, built from what the shipped meshes have:
+no cutscene sequences, none of the older vertex and triangle arrays, 36-byte vertices in at most 12 pieces, skeletal parts of at most 19 bones whose 48-byte vertices name those bones,
+camera parts with a field of view for each hand frame and no vertices, parts numbered by their place with each parent before its part and each child after it, no part listed as a child
+twice, a PRNT on exactly the parts some part lists naming that part, no part more than 32 parts below one that no part lists, each part's cache as CMeshPart::BuildCache leaves it
+(a cached-frame count of 1 or the virtual-frame count, a CPOS exactly when the position is not static and a CORI exactly when the orientation is not, and a static flag only on a part
+with a parent), animation modes whose records are as the shipped ones are, and meshes chained to it up to 16 in all, each framed as the game's own are and with as many animation modes
+as the first. Every count, size and index is bounded, so a stream that passes cannot make the readers allocate, copy or index beyond what it holds.
 
 This module is a mirror of that walk for the stager, so that a mod folder is refused here, with the loader's own words, before the game is asked to refuse it. It must agree with the
 loader's walk on every stream: the reason strings are the loader's, character for character, and tools/inline_mesh_walk_tests.py holds the cases of the loader's own tests. The loader is
-the authority; a change of its profile is a change here in the same step. `check_inline_mesh(stream, first_id)` takes the bytes after the chunk's 325 reference bytes and the first mesh's runtime id and returns None
-when the stream is a mesh or a chain of meshes of the profile, else the reason.
+the authority; a change of its profile is a change here in the same step. `check_inline_mesh(stream, first_id)` takes the bytes after the chunk's 325 reference bytes and the first
+mesh's runtime id and returns None when the stream is a mesh or a chain of meshes of the profile, else the reason.
 """
 from __future__ import annotations
 
 import struct
 
 MESH_MAX_BYTES = 16 << 20
-MESH_MAX_TEXTURES = 16
+MESH_MAX_TEXTURES = 32
 MESH_MAX_PARTS = 512
-MESH_MAX_ANIM_MODES = 8
+MESH_MAX_ANIM_MODES = 32
 MESH_MAX_EMITTERS = 512
 MESH_MAX_VERTICES = 100000
 MESH_MAX_INDICES = 600000
@@ -33,11 +36,17 @@ MESH_MAX_CELLS = 16384
 MESH_MAX_GRID_TRIANGLES = 32767
 MESH_MAX_GRID_INDICES = 1 << 20
 MESH_MAX_GRID_VERTICES = 32767
+MESH_MAX_BONES = 19
+MESH_MAX_DEPTH = 32
 MESH_MAX_CHAIN = 16
 
 
 def _le32(b: bytes, at: int) -> int:
     return struct.unpack_from("<I", b, at)[0]
+
+
+def _i32(b: bytes, at: int) -> int:
+    return struct.unpack_from("<i", b, at)[0]
 
 
 class _Cursor:
@@ -156,18 +165,49 @@ def _check_grid(b: bytes, start: int, grid_size: int) -> str | None:
     return None if g.done() else "an inline mesh whose collision grid has bytes after its last vertex"
 
 
-def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int, totals: list) -> str | None:
-    """A part (the payload of an MESP): the chunks CMeshPart's reader takes, in its order, each there as the part record says. `totals` is [vertices, indices, groups] of the whole mesh so far."""
+def _check_part(
+    b: bytes,
+    start: int,
+    part_size: int,
+    index: int,
+    parts: int,
+    textures: int,
+    totals: list,
+    types: list[int],
+    targets: list[int],
+    links: list[list[int]],
+    state: list[int],
+) -> str | None:
+    """A part (the payload of an MESP): the chunks CMeshPart's reader takes, in its order, each there as the part record says.
+    `totals` is [vertices, indices, groups] of the whole stream so far; `links[i]` is [listed_by, depth]; `state[0]` is lowered to the part's virtual-frame count."""
     m = _Cursor(b, start, start + part_size)
     got = m.take(b"CMSP")
     if got is None or got[1] != 316:
         return "an inline mesh part that does not start with a 316-byte CMSP record"
     p = got[0]
-    kind, children, vframes, hframes, cached = _le32(b, p + 0x8C), _le32(b, p + 0x90), _le32(b, p + 0xB8), _le32(b, p + 0xBC), _le32(b, p + 0x118)
-    if kind < 1 or kind > 6 or kind == 3 or kind == 4:
-        return "an inline mesh part that is skeletal or a camera (a normal, null, emitter or reference part is admitted)"
-    if any(_le32(b, p + off) for off in (0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xC0, 0xCC, 0xD0, 0xD4, 0xD8)):
-        return "an inline mesh part with a chain, older-format vertices or triangles, bones or a field of view (none is admitted)"
+    part_type = _le32(b, p + 0x8C)
+    children = _le32(b, p + 0x90)
+    vframes = _le32(b, p + 0xB8)
+    hframes = _le32(b, p + 0xBC)
+    bones = _le32(b, p + 0xC0)
+    cached = _le32(b, p + 0x118)
+    if part_type < 1 or part_type > 6:
+        return "an inline mesh part whose type is not one of the game's six"
+    if _le32(b, p + 0x88) != index:
+        return "an inline mesh part whose part number is not its place in the mesh"
+    types[index] = part_type
+    targets[index] = 0
+    skeletal = part_type == 3
+    camera = part_type == 4
+    fov = _le32(b, p + 0xCC) != 0
+    if any(_le32(b, p + off) for off in (0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xD4, 0xD8)):
+        return "an inline mesh part with a chain, older-format vertices or triangles, or bone weights or slots (none is admitted)"
+    if skeletal and (not bones or bones > MESH_MAX_BONES):
+        return "an inline mesh skeletal part with no bones or more than 19"
+    if not skeletal and (bones or _le32(b, p + 0xD0)):
+        return "an inline mesh part that is not skeletal with bones or a bones pointer"
+    if fov != camera:
+        return "an inline mesh part with a field of view that is not a camera, or a camera without one"
     if _le32(b, p + 0xB4) > MESH_MAX_FRAME_SETS:
         return "an inline mesh part with more position sets than the shipped parts have (its frame-set count)"
     if not vframes:
@@ -176,35 +216,73 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
         return "an inline mesh part with no hand frames (every shipped part has some; the reader would keep the record's pointers to their tables)"
     if children > parts or vframes > MESH_MAX_FRAMES or hframes > MESH_MAX_FRAMES or cached > MESH_MAX_FRAMES:
         return "an inline mesh part with a child, frame or cache count out of bounds"
-    parent, grid = _le32(b, p + 0x98) != 0, _le32(b, p + 0x100) != 0
-    cached_positions, cached_orientations = _le32(b, p + 0x104) != 0, _le32(b, p + 0x108) != 0
-    orientations, positions, reference = _le32(b, p + 0x10C) != 0, _le32(b, p + 0xC8) != 0, _le32(b, p + 0x124) != 0
+    state[0] = min(state[0], vframes)
+    parent = _le32(b, p + 0x98) != 0
+    grid = _le32(b, p + 0x100) != 0
+    cached_positions = _le32(b, p + 0x104) != 0
+    cached_orientations = _le32(b, p + 0x108) != 0
+    orientations = _le32(b, p + 0x10C) != 0
+    positions = _le32(b, p + 0xC8) != 0
+    reference = _le32(b, p + 0x124) != 0
+    position_static = _le32(b, p + 0x11C) != 0
+    orientation_static = _le32(b, p + 0x120) != 0
+    if not orientations or not positions:
+        return "an inline mesh part without its HORI and HPOS (every shipped part has both)"
+    if reference != (part_type == 6):
+        return "an inline mesh part with a REFR that is not a reference part, or a reference part without one"
     if children:
         got = m.take(b"CHLD")
         if got is None or got[1] != 4 * children:
             return "an inline mesh part whose CHLD is not its child count"
         for i in range(children):
-            if _le32(b, got[0] + 4 * i) >= parts:
-                return "an inline mesh part with a child that is not a part of the mesh"
+            child = _le32(b, got[0] + 4 * i)
+            if child <= index or child >= parts:
+                return "an inline mesh part with a child that is not a later part of the mesh"
+            if links[child][0]:
+                return "an inline mesh part with a child that it or another part of the mesh lists already"
+            if links[index][1] >= MESH_MAX_DEPTH:
+                return "an inline mesh part with a child more than 32 parts below a part that no part lists"
+            links[child] = [index + 1, links[index][1] + 1]
+    parent_index = 0
     if parent:
         got = m.take(b"PRNT")
-        if got is None or got[1] != 4 or _le32(b, got[0]) >= parts:
-            return "an inline mesh part whose PRNT is not one part of the mesh"
+        if got is None or got[1] != 4:
+            return "an inline mesh part whose PRNT is not one earlier part of the mesh"
+        parent_index = _le32(b, got[0])
+        if parent_index >= index:
+            return "an inline mesh part whose PRNT is not one earlier part of the mesh"
+    if (parent_index + 1 if parent else 0) != links[index][0]:
+        return "an inline mesh part whose PRNT is not the part that lists it as a child (a part has one exactly when some part lists it)"
     if not _take_box(m):
         return "an inline mesh part without its bounding box"
     if vframes:
         got = m.take(b"VHFM")
         if got is None or got[1] != vframes:
             return "an inline mesh part whose VHFM is not its virtual-frame count"
+        vhfm_at = got[0]
+        for i in range(vframes):
+            if b[vhfm_at + i] >= hframes:
+                return "an inline mesh part whose VHFM names a frame past its frame count"
     if hframes:
-        if orientations:
-            got = m.take(b"HORI")
-            if got is None or got[1] != 48 * hframes:
-                return "an inline mesh part whose HORI is not its frame count of matrices"
-        if positions:
-            got = m.take(b"HPOS")
-            if got is None or got[1] != 16 * hframes:
-                return "an inline mesh part whose HPOS is not its frame count of vectors"
+        got = m.take(b"HORI")
+        if got is None or got[1] != 48 * hframes:
+            return "an inline mesh part whose HORI is not its frame count of matrices"
+        got = m.take(b"HPOS")
+        if got is None or got[1] != 16 * hframes:
+            return "an inline mesh part whose HPOS is not its frame count of vectors"
+        if fov:
+            got = m.take(b"HFOV")
+            if got is None or got[1] != 4 * hframes:
+                return "an inline mesh part whose HFOV is not its frame count of values"
+    offsets: set[int] = set()
+    if bones:
+        got = m.take(b"BONE")
+        if got is None or got[1] != 4 * bones:
+            return "an inline mesh part whose BONE is not its bone count"
+        for i in range(bones):
+            if _le32(b, got[0] + 4 * i) >= parts:
+                return "an inline mesh part with a bone that is not a part of the mesh"
+            offsets.add(struct.unpack("<I", struct.pack("<f", 3.0 * i))[0])
     if grid:
         got = m.take(b"PBKT")
         if got is None:
@@ -212,6 +290,14 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
         bad = _check_grid(b, got[0], got[1])
         if bad:
             return bad
+    if cached != 1 and cached != vframes:
+        return "an inline mesh part whose cached frame count is neither 1 nor its virtual-frame count"
+    if cached_positions == position_static:
+        return "an inline mesh part with a CPOS when its position is static, or without one when it is not"
+    if cached_orientations == orientation_static:
+        return "an inline mesh part with a CORI when its orientation is static, or without one when it is not"
+    if (position_static or orientation_static) and not parent:
+        return "an inline mesh part with no parent whose position or orientation is static (the walk up its parents would leave the mesh)"
     if cached_positions:
         got = m.take(b"CPOS")
         if got is None or got[1] != 16 * cached:
@@ -224,6 +310,7 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
         got = m.take(b"REFR")
         if got is None or got[1] != 4 or _le32(b, got[0]) >= parts:
             return "an inline mesh part whose REFR is not one part of the mesh"
+        targets[index] = _le32(b, got[0])
     got = m.take(b"PMVB")
     if got is None:
         return "an inline mesh part without its PMVB"
@@ -235,13 +322,17 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
     pieces = _le32(b, p + 0x108)
     if pieces > 12:
         return "an inline mesh part with more than 12 vertex-buffer pieces"
+    if (not pieces) if skeletal else (camera and pieces):
+        return "an inline mesh skeletal part without vertices, or a camera part with them"
     if _le32(b, p + 0x110):
         return "an inline mesh part whose vertex buffer carries a shader pointer (the reader would keep it and call it)"
     for slot in range(pieces, 64):
         if _le32(b, p + 8 + 4 * slot):
             return "an inline mesh part whose vertex buffer carries a piece pointer beyond its pieces (the destructor would free it)"
-    if pieces and (_le32(b, p + 0x114) != 36 or _le32(b, p + 0x118) != 0x152 or _le32(b, p + 0x11C) != 4):
-        return "an inline mesh part whose vertices are not the 36-byte format drawn as a strip"
+    stride = 48 if skeletal else 36
+    fmt = 0 if skeletal else 0x152
+    if pieces and (_le32(b, p + 0x114) != stride or _le32(b, p + 0x118) != fmt or _le32(b, p + 0x11C) != 4):
+        return "an inline mesh part whose vertices are not the 36-byte format of a rigid part or the 48-byte format of a skeletal one, drawn as a strip"
     vertex_count = vertex_bytes = 0
     for piece in range(pieces):
         got = v.take(b"MMPT")
@@ -252,7 +343,7 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
         if built != 1 or ic < 3 or ic > 65535 or ib != 2 * ic or prims != ic - 2:
             return "an inline mesh piece whose MMPT counts disagree (built, index count and bytes, primitive count)"
         if not piece:
-            if not vc or vc > 65535 or vb != 36 * vc:
+            if not vc or vc > 65535 or vb != stride * vc:
                 return "an inline mesh piece whose vertex count is zero, over 65535, or not its vertex bytes"
             vertex_count, vertex_bytes = vc, vb
             totals[0] += vc
@@ -270,6 +361,12 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
         got = v.take(b"VBUF")
         if got is None or got[1] != (0 if piece else vertex_bytes):
             return "an inline mesh piece whose VBUF is not its vertices (the first piece) or empty (the others)"
+        if skeletal and not piece:
+            vbuf_at = got[0]
+            for at in range(12, vertex_bytes, 48):
+                for slot in range(3):
+                    if _le32(b, vbuf_at + at + 4 * slot) not in offsets:
+                        return "an inline mesh skeletal vertex whose palette offset is not 3 times the number of one of its bones"
         got = v.take(b"TEXR")
         if got is None or got[1] != 24:
             return "an inline mesh piece without a 24-byte TEXR"
@@ -282,9 +379,9 @@ def _check_part(b: bytes, start: int, part_size: int, parts: int, textures: int,
     return None if m.done() else "an inline mesh part with bytes after its vertex buffer"
 
 
-def _check_mesh(c: _Cursor, totals: list) -> str | None:
-    """One mesh of the stream, from its CMSH to its last chunk (the box, or the emitters after it); the cursor is left after it. `totals` is [vertices, indices, groups, chained]: the first three are the
-    whole stream's, so the meshes of a chain share them, and the last is set from the record's next-in-chain word (a pointer, which the loader tests only for zero)."""
+def _check_mesh(c: _Cursor, totals: list, state: list[int]) -> str | None:
+    """One mesh of the stream, from its CMSH to its last chunk (the box, or the emitters after it); the cursor is left after it.
+    `totals` is [vertices, indices, groups, chained]; `state` is [part_frames, mode_frames, modes]."""
     b = c.b
     got = c.take(b"CMSH")
     if got is None or got[1] != 372:
@@ -296,6 +393,7 @@ def _check_mesh(c: _Cursor, totals: list) -> str | None:
     if sequences:
         return "an inline mesh with cutscene sequences (not admitted)"
     totals[3] = 1 if chain else 0
+    state[2] = anim_modes
     if textures > MESH_MAX_TEXTURES or anim_modes > MESH_MAX_ANIM_MODES or emitters > MESH_MAX_EMITTERS or not parts or parts > MESH_MAX_PARTS:
         return "an inline mesh with a texture, animation-mode, emitter or part count out of bounds"
     got = c.take(b"CMST")
@@ -320,17 +418,36 @@ def _check_mesh(c: _Cursor, totals: list) -> str | None:
             return "an inline mesh texture whose name is empty or not terminated"
         if any(ch < 0x20 or ch >= 0x7F for ch in b[name:end]):
             return "an inline mesh texture whose name is not printable ASCII"
-    for _ in range(parts):
+    types = [0] * parts
+    targets = [0] * parts
+    links = [[0, 0] for _ in range(parts)]
+    for i in range(parts):
         got = c.take(b"MESP")
         if got is None:
             return "an inline mesh with fewer MESP parts than its part count"
-        bad = _check_part(b, got[0], got[1], parts, textures, totals)
+        bad = _check_part(b, got[0], got[1], i, parts, textures, totals, types, targets, links, state)
         if bad:
             return bad
+    for i in range(parts):
+        if types[i] == 6 and types[targets[i]] != 1:
+            return "an inline mesh reference part that does not name a normal part"
     if anim_modes:
         got = c.take(b"CAMD")
         if got is None or got[1] != 36 * anim_modes:
             return "an inline mesh whose CAMD is not its animation-mode count of 36-byte records"
+        camd_at = got[0]
+        for i in range(anim_modes):
+            mode = camd_at + 36 * i
+            if b.find(b"\0", mode, mode + 16) < 0:
+                return "an inline mesh animation mode whose name is not terminated"
+            start_frame = _i32(b, mode + 0x14)
+            last_frame = _i32(b, mode + 0x18)
+            scaler = _i32(b, mode + 0x1C)
+            if last_frame != start_frame + scaler and not (scaler > 0 and last_frame == start_frame + scaler - 1):
+                return "an inline mesh animation mode whose last frame is not its start plus its frame scaler (or, going forward, one less)"
+            if _le32(b, mode + 0x20) > 0x3F800000:
+                return "an inline mesh animation mode whose rate is not a float from 0 to 1"
+            state[1] = max(state[1], _le32(b, mode + 0x14), _le32(b, mode + 0x18))
     if not _take_box(c):
         return "an inline mesh without its bounding box"
     if emitters:
@@ -364,13 +481,25 @@ def check_inline_mesh(stream: bytes, first_id: int = 0) -> str | None:
         return "an inline mesh over 16 MiB"
     c = _Cursor(b, 0, n)
     totals = [0, 0, 0, 0]
+    state = [0xFFFFFFFF, 0, 0]  # [part_frames, mode_frames, modes]
     ids = [first_id]
+    first_modes = 0
+    depth = 0
     while True:
-        bad = _check_mesh(c, totals)
+        depth += 1
+        bad = _check_mesh(c, totals, state)
         if bad:
             return bad
+        if depth == 1:
+            first_modes = state[2]
+        elif state[2] != first_modes:
+            return "an inline mesh whose chained mesh has another number of animation modes than the first mesh of its chain"
         if not totals[3]:
-            return None if c.done() else "an inline mesh with bytes after its last chunk"
+            if not c.done():
+                return "an inline mesh with bytes after its last chunk"
+            if state[1] < state[0]:
+                return None
+            return "an inline mesh animation mode whose start or last is not a virtual frame of every part of its mesh and the meshes chained to it"
         if len(ids) == MESH_MAX_CHAIN:
             return "an inline mesh with a chain of more than 16 meshes"
         rest = n - c.at

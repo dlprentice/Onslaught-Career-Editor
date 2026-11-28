@@ -249,7 +249,15 @@ def convert(stream: bytes, texture_names: Sequence[str]) -> bytes:
             prefix, at = value
             if at >= len(texture_names):
                 raise Ps2MeshError(f"a texture binding names TEXT chunk {at}, and the archive has {len(texture_names)}")
-            name = texture_names[at].encode("latin-1")
+            raw_name = texture_names[at]
+            if not isinstance(raw_name, str) or not raw_name:
+                raise Ps2MeshError(f"texture binding {at} names an empty texture")
+            try:
+                name = raw_name.encode("ascii")
+            except UnicodeEncodeError as error:
+                raise Ps2MeshError(f"texture binding {at} name is not printable ASCII") from error
+            if any(byte < 0x20 or byte >= 0x7F for byte in name):
+                raise Ps2MeshError(f"texture binding {at} name is not printable ASCII")
             if len(name) >= NAME_FIELD:
                 raise Ps2MeshError(f"texture name of {len(name)} bytes does not fit the {NAME_FIELD}-byte field")
             out.append(_chunk("MSHT", _chunk("TEXB", prefix + name.ljust(NAME_FIELD, b"\0"))))
@@ -337,7 +345,14 @@ def archive_texture_names(member: bytes) -> list:
             if inner < 8 or inner > size - 8:
                 raise Ps2MeshError("a TEXT chunk's inner payload size is out of bounds")
             payload = member[at + 8:at + 8 + inner]
-            names.append(payload[8:8 + 160].split(b"\0")[0].decode("latin-1"))
+            raw_field = payload[8:8 + 160]
+            nul = raw_field.find(b"\0")
+            if nul <= 0:
+                raise Ps2MeshError("a TEXT chunk has an empty or unterminated texture name")
+            raw_name = raw_field[:nul]
+            if any(byte < 0x20 or byte >= 0x7F for byte in raw_name):
+                raise Ps2MeshError("a TEXT chunk texture name is not printable ASCII")
+            names.append(raw_name.decode("ascii"))
     return names
 
 

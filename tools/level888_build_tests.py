@@ -981,6 +981,41 @@ class CommandLineTests(FolderTest):
         with self.assertRaisesRegex(lvl.BuildError, "ambiguous"):
             lvl.Install(self.game).find("data/dup.dat")
 
+    def test_physics_deep_acyclic_chains_do_not_hit_recursion_limit(self) -> None:
+        depth = 1500
+        statements = [(lvl.UNIT_KIND, "u0", [(lvl.MESH_FIELD[lvl.UNIT_KIND], s("m0.msh"))])]
+        for i in range(1, depth):
+            statements.append((lvl.UNIT_KIND, f"u{i}", [(lvl.BASED_ON_FIELD[lvl.UNIT_KIND], s(f"u{i - 1}"))]))
+        for i in range(depth):
+            statements.append((lvl.SPAWNER_KIND, f"sp{i}", [(lvl.UNIT_FIELD[lvl.SPAWNER_KIND], s(f"c{i + 1}"))]))
+            statements.append((lvl.UNIT_KIND, f"c{i}", [(lvl.SPAWNER_FIELD[lvl.UNIT_KIND], s(f"sp{i}"))]))
+        statements.append((lvl.UNIT_KIND, f"c{depth}", [(lvl.MESH_FIELD[lvl.UNIT_KIND], s("end.msh"))]))
+        physics = lvl.Physics(physics_file(*statements))
+        self.assertEqual("m0.msh", physics.values(lvl.UNIT_KIND, f"u{depth - 1}")[0])
+        units, meshes = physics.closure("c0")
+        self.assertEqual(depth + 1, len(units))
+        self.assertEqual(["end.msh"], meshes)
+
+    def test_corrupt_worldheaders_and_missing_donor_rlwd_are_clean_errors(self) -> None:
+        (self.game / "data/worldheaders.dat").write_bytes(b"corrupt")
+        gate_results = lvl.run_gate(self.game)
+        self.assertEqual([("build", False)], [(name, ok) for name, ok, _ in gate_results])
+        cli = self.run_tool("closure", "--game", str(self.game))
+        self.assertEqual(2, cli.returncode)
+        self.assertNotIn("Traceback", cli.stderr.decode())
+        # Restore folder and test missing RLWD in donor archive
+        shutil.rmtree(self.game)
+        self.folder = Folder(self.game)
+        no_rlwd = stager_tests.level_stream(stager_tests.level_chunks(
+            lvl.DONOR,
+            texts=DONOR_TEXTS,
+            meshes=DONOR_MESHES,
+            children=[(b"WDAT", struct.pack("<ii", -1, lvl.DONOR))],
+        ))
+        (self.game / f"data/resources/{lvl.DONOR}_res_PC.aya").write_bytes(lvl.pack(no_rlwd))
+        with self.assertRaisesRegex(lvl.BuildError, "RLWD"):
+            lvl.build(lvl.Install(self.game))
+
 
 # ---- the retail gate --------------------------------------------------------------------------------------------------------
 @unittest.skipUnless(os.environ.get("BEA_GAME"), "the retail gate needs BEA_GAME to name a game folder (read only)")

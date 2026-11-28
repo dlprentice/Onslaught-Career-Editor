@@ -458,10 +458,17 @@ class CommandLineTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    RETAIL_PATH is not None and RETAIL_PATH.is_file(),
-    "BEA_BATTLE_ENGINE_CONFIG_DAT does not name the local hash-pinned retail file",
+    RETAIL_PATH is not None,
+    "BEA_BATTLE_ENGINE_CONFIG_DAT is not set to the local hash-pinned retail file",
 )
 class HashPinnedRetailTests(unittest.TestCase):
+    def setUp(self) -> None:
+        assert RETAIL_PATH is not None
+        self.assertTrue(
+            RETAIL_PATH.is_file(),
+            f"BEA_BATTLE_ENGINE_CONFIG_DAT does not name an existing file: {RETAIL_PATH}",
+        )
+
     def test_exact_baseline_has_six_source_order_records_and_cited_field_bits(self) -> None:
         assert RETAIL_PATH is not None
         data = RETAIL_PATH.read_bytes()

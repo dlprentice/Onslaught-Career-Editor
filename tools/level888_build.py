@@ -396,58 +396,101 @@ class Physics:
     def values(self, kind: int, name: str, trail: tuple = ()) -> tuple[str | None, list[str], list[str], list[str]]:
         """(mesh, components, spawners, units) of a definition with BASED_ON applied where it stands among the nodes: the last mesh
         wins, the lists add up."""
-        statement = self.by.get((kind, name))
-        if statement is None:
+        key0 = (kind, name)
+        if key0 not in self.by:
             raise BuildError(f"default physics.dat has no {KIND_NAMES[kind]} named {name!r}")
-        if (kind, name) in trail:
+        active: set[tuple[int, str]] = set(trail)
+        if key0 in active:
             raise BuildError(f"default physics.dat: {KIND_NAMES[kind]} {name!r} is based on itself")
-        mesh: str | None = None
-        components: list[str] = []
-        spawners: list[str] = []
-        units: list[str] = []
-        for node in statement.nodes:
-            what = f"{KIND_NAMES[kind]} {name!r} field {node.field}"
-            if node.field == BASED_ON_FIELD[kind]:
-                base = self.values(kind, cstring(node.value, what), trail + ((kind, name),))
-                mesh = base[0] if base[0] is not None else mesh
-                components += base[1]
-                spawners += base[2]
-                units += base[3]
-            elif node.field == MESH_FIELD.get(kind):
-                mesh = cstring(node.value, what)
-            elif node.field == COMPONENT_FIELD.get(kind):
-                components.append(cstring(node.value, what))
-            elif node.field == SPAWNER_FIELD.get(kind):
-                spawners.append(cstring(node.value, what))
-            elif node.field == UNIT_FIELD.get(kind):
-                units.append(cstring(node.value, what))
-        return mesh, components, spawners, units
+        cache = getattr(self, "_values_cache", None)
+        if cache is None:
+            cache = {}
+            self._values_cache = cache
+        if not trail and key0 in cache:
+            cmesh, ccomp, cspawn, cunits = cache[key0]
+            return cmesh, list(ccomp), list(cspawn), list(cunits)
+        stack: list[list] = [[kind, name, self.by[key0].nodes, 0, None, [], [], []]]
+        active.add(key0)
+        while stack:
+            frame = stack[-1]
+            f_kind, f_name, nodes, idx, mesh, components, spawners, units = frame
+            if idx >= len(nodes):
+                stack.pop()
+                active.remove((f_kind, f_name))
+                if not trail:
+                    cache[(f_kind, f_name)] = (mesh, list(components), list(spawners), list(units))
+                if not stack:
+                    return mesh, components, spawners, units
+                parent = stack[-1]
+                if mesh is not None:
+                    parent[4] = mesh
+                parent[5] += components
+                parent[6] += spawners
+                parent[7] += units
+                continue
+            node = nodes[idx]
+            frame[3] = idx + 1
+            what = f"{KIND_NAMES[f_kind]} {f_name!r} field {node.field}"
+            if node.field == BASED_ON_FIELD[f_kind]:
+                base_name = cstring(node.value, what)
+                bkey = (f_kind, base_name)
+                if bkey not in self.by:
+                    raise BuildError(f"default physics.dat has no {KIND_NAMES[f_kind]} named {base_name!r}")
+                if bkey in active:
+                    raise BuildError(f"default physics.dat: {KIND_NAMES[f_kind]} {base_name!r} is based on itself")
+                if not trail and bkey in cache:
+                    bm, bc, bs, bu = cache[bkey]
+                    if bm is not None:
+                        frame[4] = bm
+                    frame[5] += bc
+                    frame[6] += bs
+                    frame[7] += bu
+                else:
+                    active.add(bkey)
+                    stack.append([f_kind, base_name, self.by[bkey].nodes, 0, None, [], [], []])
+            elif node.field == MESH_FIELD.get(f_kind):
+                frame[4] = cstring(node.value, what)
+            elif node.field == COMPONENT_FIELD.get(f_kind):
+                frame[5].append(cstring(node.value, what))
+            elif node.field == SPAWNER_FIELD.get(f_kind):
+                frame[6].append(cstring(node.value, what))
+            elif node.field == UNIT_FIELD.get(f_kind):
+                frame[7].append(cstring(node.value, what))
+        raise AssertionError("unreachable")
 
     def closure(self, unit: str) -> tuple[list[str], list[str]]:
         """(the unit definitions, the mesh names) a unit builds on: its own mesh, its components' meshes, and everything the
         spawners of the unit and of its components can make, in discovery order."""
         units: list[str] = []
+        seen_units: set[str] = set()
         meshes: list[str] = []
+        seen_meshes: set[str] = set()
 
         def add_mesh(name: str | None) -> None:
-            if name and name.lower() not in (known.lower() for known in meshes):
+            if name and name.lower() not in seen_meshes:
+                seen_meshes.add(name.lower())
                 meshes.append(name)
 
-        def visit(name: str) -> None:
-            if name in units:
-                return
+        stack = [unit]
+        while stack:
+            name = stack.pop()
+            if name in seen_units:
+                continue
+            seen_units.add(name)
             units.append(name)
             mesh, components, spawners, _ = self.values(UNIT_KIND, name)
             add_mesh(mesh)
+            all_spawners = list(spawners)
             for component in components:
                 cmesh, _c, cspawners, _u = self.values(COMPONENT_KIND, component)
                 add_mesh(cmesh)
-                spawners = spawners + cspawners
-            for spawner in spawners:
-                for made in self.values(SPAWNER_KIND, spawner)[3]:
-                    visit(made)
-
-        visit(unit)
+                all_spawners.extend(cspawners)
+            next_units: list[str] = []
+            for spawner in all_spawners:
+                next_units.extend(self.values(SPAWNER_KIND, spawner)[3])
+            for made in reversed(next_units):
+                if made not in seen_units:
+                    stack.append(made)
         return units, meshes
 
 
@@ -781,12 +824,20 @@ def build(install: Install, *, lives: int = DEFAULT_LIVES, ai_state: int | None 
         donor_shadows = len(merged[at[0]][1])
         merged = merged[:at[0]] + [("SSHD", shadows)] + merged[at[0] + 1:]
 
-    parsed = headers.parse_worldheaders(install.read(WORLDHEADERS_PATH, LIMIT_SMALL))
+    try:
+        parsed = headers.parse_worldheaders(install.read(WORLDHEADERS_PATH, LIMIT_SMALL))
+    except headers.WorldHeadersError as error:
+        raise BuildError(f"worldheaders.dat cannot be read: {error}") from error
     record, donor_record = parsed.by_world(LEVEL), parsed.by_world(DONOR)
     if record is None or donor_record is None:
         raise BuildError(f"worldheaders.dat has no record for level {LEVEL if record is None else DONOR}")
-    donor_world = enc.level_worlds(b"".join(chunk_bytes(t, p) for t, p in donor))
+    try:
+        donor_world = enc.level_worlds(b"".join(chunk_bytes(t, p) for t, p in donor))
+    except (enc.EncodeError, wrd.DecodeError) as error:
+        raise BuildError(f"donor archive world cannot be read: {error}") from error
     if disc is None:
+        if "RLWD" not in donor_world.get("bodies", {}):
+            raise BuildError(f"the donor archive (level {DONOR}) has no RLWD world body")
         scripts = compile_scripts(sources)
         body, model = build_world(donor_world["bodies"]["RLWD"], record, donor_record, scripts)
     else:
@@ -959,7 +1010,7 @@ def run_gate(game: Path, *, strict_pins: bool = False, lives: int = DEFAULT_LIVE
     try:
         first = build(install, lives=lives, ai_state=ai_state)
         second = build(Install(game, strict_pins=strict_pins), lives=lives, ai_state=ai_state)
-    except BuildError as error:
+    except (BuildError, headers.WorldHeadersError, enc.EncodeError, wrd.DecodeError) as error:
         check("build", False, str(error))
         return results
     report = first.report
@@ -969,7 +1020,7 @@ def run_gate(game: Path, *, strict_pins: bool = False, lives: int = DEFAULT_LIVE
 
     try:
         gate_checks(game, install, first, check, lives, ai_state)
-    except (BuildError, enc.EncodeError, ValueError, KeyError, TypeError, struct.error) as error:
+    except (BuildError, headers.WorldHeadersError, enc.EncodeError, wrd.DecodeError, ValueError, KeyError, TypeError, struct.error) as error:
         check("the checks ran to the end", False, f"{type(error).__name__}: {error}")
     return results
 
@@ -1042,6 +1093,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (BuildError, enc.EncodeError) as error:
+    except (BuildError, headers.WorldHeadersError, enc.EncodeError, wrd.DecodeError) as error:
         print(f"level 888: {error}", file=sys.stderr)
         sys.exit(2)
