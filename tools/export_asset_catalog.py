@@ -81,6 +81,8 @@ def _read_selected_source(source_root: Path, source_path: Path, budget: SourceRe
     """
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise SourceInspectionError("unsupported", "descriptor-safe reads unavailable")
+    if ".." in Path(source_root).parts or ".." in Path(source_path).parts:
+        raise SourceInspectionError("rejected", "parent directory traversal is not permitted")
     root = Path(os.path.abspath(source_root))
     path = Path(os.path.abspath(source_path))
     try:
@@ -1086,28 +1088,34 @@ def build_summary(
     }
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo-root", type=Path, default=Path("."))
+    ap.add_argument("--repo-root", type=_nonempty_path, default=Path("."))
     ap.add_argument(
         "--bundle-root",
-        type=Path,
+        type=_nonempty_path,
         help="Single generated export root that contains every catalog export path",
     )
-    ap.add_argument("--packed-manifest", type=Path, default=Path(".artifacts/aya-assets/packed-manifest.json"))
-    ap.add_argument("--texture-manifest", type=Path, default=Path(".artifacts/asset-export/loose-textures/manifest.json"))
-    ap.add_argument("--loose-mesh-manifest", type=Path, default=Path(".artifacts/asset-export/loose-meshes/manifest.json"))
-    ap.add_argument("--embedded-mesh-manifest", type=Path, default=Path(".artifacts/asset-export/embedded-meshes/manifest.json"))
-    ap.add_argument("--video-manifest", type=Path, default=Path(".artifacts/video-manifest/manifest.json"))
-    ap.add_argument("--language-matrix", type=Path, default=Path(".artifacts/language-export/merged_matrix.json"))
-    ap.add_argument("--out-dir", type=Path, default=Path(".artifacts/asset_catalog"))
+    ap.add_argument("--packed-manifest", type=_nonempty_path, default=Path(".artifacts/aya-assets/packed-manifest.json"))
+    ap.add_argument("--texture-manifest", type=_nonempty_path, default=Path(".artifacts/asset-export/loose-textures/manifest.json"))
+    ap.add_argument("--loose-mesh-manifest", type=_nonempty_path, default=Path(".artifacts/asset-export/loose-meshes/manifest.json"))
+    ap.add_argument("--embedded-mesh-manifest", type=_nonempty_path, default=Path(".artifacts/asset-export/embedded-meshes/manifest.json"))
+    ap.add_argument("--video-manifest", type=_nonempty_path, default=Path(".artifacts/video-manifest/manifest.json"))
+    ap.add_argument("--language-matrix", type=_nonempty_path, default=Path(".artifacts/language-export/merged_matrix.json"))
+    ap.add_argument("--out-dir", type=_nonempty_path, default=Path(".artifacts/asset_catalog"))
     ap.add_argument("--self-test", action="store_true", help="Run built-in catalog assembly checks without game assets")
-    ap.add_argument("--inspect-source-root", type=Path,
+    ap.add_argument("--inspect-source-root", type=_nonempty_path,
                     help="Opt in to bounded metadata reads of manifest-selected sources below this explicit root; "
                          "raw TEXT requires texture row source_inspection kind=packed-text and platform=PC/XBOX; no discovery")
-    ap.add_argument("--inspect-pc-text-archive", type=Path, action="append",
+    ap.add_argument("--inspect-pc-text-archive", type=_nonempty_path, action="append",
                     help="Inspect exactly one explicitly selected PC chunked-zlib AYA; no DDS or catalog joins")
-    ap.add_argument("--archive-source-root", type=Path, action="append",
+    ap.add_argument("--archive-source-root", type=_nonempty_path, action="append",
                     help="Explicit root for --inspect-pc-text-archive; a relative archive path is relative to this root")
     return ap.parse_args()
 

@@ -457,6 +457,18 @@ sys.exit(0)
                     name="Big World",
                 )
 
+            # Symlinked game_dir root and empty --game-dir CLI arg are refused.
+            real_game = root / "real-game"
+            (real_game / "data/language").mkdir(parents=True)
+            (real_game / "data/language/english.dat").write_bytes(b"DATA")
+            link_game = root / "link-game"
+            link_game.symlink_to(real_game, target_is_directory=True)
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "symlink"):
+                mod_starter.resolve_game_file(link_game, "data/language/english.dat")
+            with self.assertRaises(SystemExit) as caught:
+                mod_starter.main(["--out", str(root / "empty-game"), "--game-dir", ""])
+            self.assertEqual(2, caught.exception.code)
+
     def test_discover_bea_runtime_libs_requires_dxvk_present(self):
         from unittest import mock
         clean_env = {k: v for k, v in os.environ.items() if k != "BEA_PORT_DATA"}

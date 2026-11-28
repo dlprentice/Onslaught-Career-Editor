@@ -113,18 +113,28 @@ def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
     return found, sorted(irregular)
 
 
+MAX_INFLATED_ARCHIVE_BYTES = 256 * 1024 * 1024
+
+
 def inflate_members(data: bytes) -> bytes:
     """AYA's members, with nothing but zlib: u32 stored length, then a complete zlib stream."""
-    out, position = [], 0
+    out, position, total = [], 0, 0
     while position < len(data):
         if position + 4 > len(data):
             raise ValueError("truncated member length")
         (length,) = struct.unpack_from("<I", data, position)
         position += 4
-        inflater = zlib.decompressobj()
-        out.append(inflater.decompress(data[position:position + length]))
-        if not length or not inflater.eof or inflater.unused_data or position + length > len(data):
+        if not length or position + length > len(data):
             raise ValueError("member does not close")
+        remaining = MAX_INFLATED_ARCHIVE_BYTES - total
+        inflater = zlib.decompressobj()
+        block = inflater.decompress(data[position:position + length], remaining + 1)
+        if len(block) > remaining or inflater.unconsumed_tail:
+            raise ValueError("inflated archive exceeds safety limit")
+        if not inflater.eof or inflater.unused_data:
+            raise ValueError("member does not close")
+        total += len(block)
+        out.append(block)
         position += length
     return b"".join(out)
 
@@ -674,7 +684,7 @@ def bink_fields(asset: dict, data: bytes) -> dict:
 def animation_fields(start: int, last: int, rate: float | None) -> dict:
     """An animation mode runs through the virtual frames from start to last, either way. Its phase grows by its rate
     once per game tick, 20 ticks a second, a rate up to 0.0001 counting as 1
-    (reverse-engineering/asset-formats/cmsh-animation-keys.md); a rate that is not a finite number gives no duration."""
+    (onslaught-preservation/formats/cmsh-animation-keys.md); a rate that is not a finite number gives no duration."""
     seconds = None if rate is None else round(1 / (20 * (rate if rate > 0.0001 else 1.0)), 3)
     return expect(format="camd", frames=abs(last - start) + 1, durationSeconds=seconds)
 
@@ -1114,10 +1124,16 @@ def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
     return report
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--game", required=True, type=Path, help="the installed game folder the run read")
-    parser.add_argument("--inventory", type=Path, default=ROOT / "local-data" / "content-inventory")
+    parser.add_argument("--game", required=True, type=_nonempty_path, help="the installed game folder the run read")
+    parser.add_argument("--inventory", type=_nonempty_path, default=ROOT / "local-data" / "content-inventory")
     parser.add_argument("--no-compose", action="store_true", help="skip the animation composition check")
     args = parser.parse_args(argv)
     report = run(args.game, args.inventory, compose=not args.no_compose)

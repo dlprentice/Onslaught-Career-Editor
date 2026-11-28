@@ -301,7 +301,7 @@ def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
         raise ModStarterError(f"{path}: must be a regular file (not a symlink or directory)")
     if info.st_size <= 0 or info.st_size > max_bytes:
         raise ModStarterError(f"{path}: size {info.st_size} outside 1..{max_bytes} bytes")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags)
     except OSError as error:
@@ -329,9 +329,14 @@ def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
 def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
     """Resolve `rel_path` (`data/...`) inside `game_dir` case-insensitively without following symlinks."""
     check_mod_path(rel_path)
+    if game_dir.is_symlink():
+        raise ModStarterError(f"refusing symlink in game directory: {game_dir}")
+    if not game_dir.is_dir():
+        raise ModStarterError(f"game directory not found: {game_dir}")
     cur = game_dir
     actual_parts: list[str] = []
-    for part in rel_path.split("/"):
+    parts = rel_path.split("/")
+    for index, part in enumerate(parts):
         try:
             entries = sorted(os.listdir(cur))
         except OSError as error:
@@ -339,14 +344,21 @@ def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
         match = next((e for e in entries if e == part), None)
         if match is None:
             low = part.casefold()
-            match = next((e for e in entries if e.casefold() == low), None)
+            matches = [e for e in entries if e.casefold() == low]
+            if len(matches) > 1:
+                raise ModStarterError(f"ambiguous case-colliding path for {rel_path!r} under {cur}")
+            match = matches[0] if matches else None
         if match is None:
             raise ModStarterError(f"game file not found for {rel_path!r} under {game_dir}")
         nxt = cur / match
         if nxt.is_symlink():
             raise ModStarterError(f"refusing symlink in game directory: {nxt}")
+        if index < len(parts) - 1 and not nxt.is_dir():
+            raise ModStarterError(f"game path component is not a directory: {nxt}")
         actual_parts.append(match)
         cur = nxt
+    if not cur.is_file():
+        raise ModStarterError(f"game target is not a regular file: {cur}")
     canonical = "/".join(actual_parts)
     # Normalize leading Data/ to lowercase data/ as expected by mods.cpp.
     if canonical.casefold().startswith("data/"):
@@ -550,30 +562,37 @@ def _classify_target_type(path: str, asset_types: set[str]) -> str:
 def _iter_catalog_records(catalog_path: Path):
     """Yield asset/file dicts from a content_catalog directory, .jsonl file, or .json file."""
     target = catalog_path
+    if target.is_symlink():
+        raise ModStarterError(f"refusing symlink catalog path: {catalog_path}")
     if target.is_dir():
         jsonl = target / "assets.jsonl"
+        if jsonl.is_symlink():
+            raise ModStarterError(f"refusing symlink catalog file: {jsonl}")
         if jsonl.is_file():
             target = jsonl
         else:
-            candidates = sorted(p for p in target.glob("*.json") if p.is_file())
+            candidates = sorted(p for p in target.glob("*.json") if not p.is_symlink() and p.is_file())
             if not candidates:
                 raise ModStarterError(f"{catalog_path}: directory contains no assets.jsonl or .json catalog")
             target = candidates[0]
-    if not target.is_file():
+    if target.is_symlink() or not target.is_file():
         raise ModStarterError(f"catalog not found: {catalog_path}")
 
     if target.suffix.casefold() == ".jsonl":
-        with target.open("r", encoding="utf-8") as handle:
-            for lineno, line in enumerate(handle, 1):
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    record = json.loads(text)
-                except json.JSONDecodeError as error:
-                    raise ModStarterError(f"{target}:{lineno}: invalid JSON: {error}") from error
-                if isinstance(record, dict):
-                    yield record
+        try:
+            with target.open("r", encoding="utf-8") as handle:
+                for lineno, line in enumerate(handle, 1):
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        record = json.loads(text)
+                    except json.JSONDecodeError as error:
+                        raise ModStarterError(f"{target}:{lineno}: invalid JSON: {error}") from error
+                    if isinstance(record, dict):
+                        yield record
+        except OSError as error:
+            raise ModStarterError(f"{target}: cannot read JSONL catalog: {error}") from error
         return
 
     try:
@@ -758,7 +777,14 @@ def validate_with_bea(
     if not exe.is_file() or not os.access(exe, os.X_OK):
         raise ModStarterError(f"bea executable not found or not executable: {exe}")
     mod_dir = Path(os.path.abspath(mod_root))
-    if mod_dir.name != mod_id or not (mod_dir / "mod.json").is_file():
+    manifest_file = mod_dir / "mod.json"
+    if (
+        mod_dir.name != mod_id
+        or mod_dir.is_symlink()
+        or not mod_dir.is_dir()
+        or manifest_file.is_symlink()
+        or not manifest_file.is_file()
+    ):
         raise ModStarterError(f"expected mod folder ending in {mod_id!r} with mod.json: {mod_dir}")
 
     env = {k: v for k, v in os.environ.items() if k not in HEADLESS_STRIP_ENV}
@@ -824,13 +850,22 @@ def validate_with_bea(
     return result
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def _parse_payload_arg(spec: str) -> tuple[str, Path]:
     if "=" not in spec:
         raise ModStarterError(f"--payload must be <data/rel/path>=<local_file>, got {spec!r}")
     rel_path, local_path = spec.split("=", 1)
     rel_path = rel_path.strip().replace("\\", "/")
+    local_str = local_path.strip()
+    if not local_str:
+        raise ModStarterError(f"--payload requires a non-empty local file path, got {spec!r}")
     check_mod_path(rel_path)
-    return rel_path, Path(local_path.strip())
+    return rel_path, Path(local_str)
 
 
 DEFAULT_DESCRIPTION = "Verified Onslaught CE schema-1 starter mod."
@@ -841,13 +876,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Scaffold, discover targets for, and validate Onslaught CE schema-1 mods."
     )
-    parser.add_argument("--catalog", type=Path, help="Path to content_catalog.py output dir, assets.jsonl, or JSON file.")
+    parser.add_argument("--catalog", type=_nonempty_path, help="Path to content_catalog.py output dir, assets.jsonl, or JSON file.")
     parser.add_argument("--list-targets", action="store_true", help="List valid replaceable data/... paths and level IDs from --catalog.")
     parser.add_argument("--type", default="all", help="Filter --list-targets by kind (all, texture, mesh, world, archive, audio, video, table).")
     parser.add_argument("--filter", default="", help="Case-insensitive substring filter for --list-targets.")
     parser.add_argument("--limit", type=int, default=None, help="Maximum targets printed by --list-targets.")
 
-    parser.add_argument("--out", type=Path, help="Parent directory where <out>/<id>/ will be created.")
+    parser.add_argument("--out", type=_nonempty_path, help="Parent directory where <out>/<id>/ will be created.")
     parser.add_argument("--id", dest="mod_id", default="ce-example-starter", help="Mod folder ID ([a-z0-9_-]{1,48}).")
     parser.add_argument("--name", default="CE Example Starter", help="Human-readable mod display name (1..64 ASCII chars).")
     parser.add_argument("--version", default="1.0.0", help="Mod version string (1..32 ASCII chars).")
@@ -860,10 +895,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ce-min", default=None, help="Optional minimum Onslaught CE version (e.g. 0.1.14).")
     parser.add_argument("--ce-max", default=None, help="Optional maximum Onslaught CE version.")
 
-    parser.add_argument("--game-dir", type=Path, default=None, help="Read-only retail PC Battle Engine Aquila folder.")
+    parser.add_argument("--game-dir", type=_nonempty_path, default=None, help="Read-only retail PC Battle Engine Aquila folder.")
     parser.add_argument("--target", action="append", default=[], help="Game-relative data/... path to copy from --game-dir (repeatable).")
     parser.add_argument("--world-level", type=int, default=None, help="Stage data/worlds/worldNNN.wrd for level NNN (0..999).")
-    parser.add_argument("--payload-file", type=Path, default=None, help="Local .wrd payload file for --world-level.")
+    parser.add_argument("--payload-file", type=_nonempty_path, default=None, help="Local .wrd payload file for --world-level.")
     parser.add_argument(
         "--synthetic-fixture",
         "--world-fixture",
@@ -873,7 +908,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--payload", action="append", default=[], help="Explicit <data/rel/path>=<local_file> entry (repeatable).")
 
-    parser.add_argument("--validate-with", type=Path, default=None, help="Path to Onslaught CE `bea` executable to run `--check-mods <id>`.")
+    parser.add_argument("--validate-with", type=_nonempty_path, default=None, help="Path to Onslaught CE `bea` executable to run `--check-mods <id>`.")
     parser.add_argument("--validate-only", action="store_true", help="Validate an existing mod folder at <out>/<id>/ with --validate-with without scaffolding.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     return parser
@@ -909,7 +944,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ModStarterError("--validate-only cannot be combined with scaffolding flags (--payload, --target, --world-level, --payload-file, --synthetic-fixture)")
             check_mod_id(args.mod_id)
             mod_root = Path(os.path.abspath(args.out)) / args.mod_id
-            if mod_root.is_symlink() or not mod_root.is_dir() or not (mod_root / "mod.json").is_file():
+            manifest_file = mod_root / "mod.json"
+            if mod_root.is_symlink() or not mod_root.is_dir() or manifest_file.is_symlink() or not manifest_file.is_file():
                 raise ModStarterError(f"existing mod folder not found at {mod_root}")
             validation = validate_with_bea(
                 args.validate_with,

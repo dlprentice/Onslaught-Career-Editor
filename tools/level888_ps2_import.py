@@ -164,7 +164,7 @@ def build(source: Path, game: Path, out: Path, *, ce_min: str, mod_id: str = MOD
         result = lvl.build(install, world_body=body, shadows=shadow_chunk(member), inline_meshes=inline)
         summary = lvl.stage_build(result, enc.selected_game_root(game), out, ce_min=ce_min, mod_id=mod_id, name=name, version=version, author=author,
                                   ce_max=ce_max)
-    except (lvl.BuildError, enc.EncodeError, ps2_mesh.Ps2MeshError) as error:
+    except (lvl.BuildError, enc.EncodeError, enc.wrd.DecodeError, ps2_mesh.Ps2MeshError) as error:
         raise ImportFailure(str(error)) from error
     report = dict(result.report) | {"member": record}
     report["warnings"] = list(result.warnings) + record["warnings"]
@@ -227,14 +227,58 @@ def is_real_folder(path: Path, env=os.environ) -> bool:
     return real_conflict(path, env) is not None
 
 
+MAX_MANIFEST_BYTES = 1 << 20
+MAX_MOD_FILE_BYTES = enc.MAX_ARCHIVE_BYTES
+
+
+def _read_regular_bounded(path: Path, max_bytes: int, label: str | None = None) -> bytes:
+    """Read a regular non-symlink file once up to max_bytes without blocking on FIFOs."""
+    name = label or str(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise ImportFailure(f"{name} cannot be opened: {error.strerror or error}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ImportFailure(f"{name} is not a plain file")
+        if info.st_size > max_bytes:
+            raise ImportFailure(f"{name} is larger than {max_bytes} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise ImportFailure(f"{name} cannot be read: {error.strerror or error}") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise ImportFailure(f"{name} is larger than {max_bytes} bytes")
+    return data
+
+
+def _copy_regular_nofollow(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, follow_symlinks: bool = True) -> str:
+    """Copy a single regular file using O_NOFOLLOW|O_NONBLOCK bounded reads without following symlinks."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    limit = MAX_MANIFEST_BYTES if src_path.name == "mod.json" else MAX_MOD_FILE_BYTES
+    data = _read_regular_bounded(src_path, limit, label=src_path.name)
+    with open(dst_path, "xb") as out:
+        out.write(data)
+    return os.fspath(dst_path)
+
+
 def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     """mod.json and every file it lists, as the loader will check them: the folder is the id (or `expect_name`, for a copy not yet in its place), each file is there with
     its size and SHA-256, and nothing else is staged."""
     folder_name = moddir.name if expect_name is None else expect_name
     if moddir.is_symlink() or not moddir.is_dir():
         raise ImportFailure(f"{moddir} is not a folder of a mod")
+
+    def on_walk_error(error: OSError) -> None:
+        raise ImportFailure(f"{moddir}: cannot traverse mod directory ({error.strerror or error})")
+
     present: set[str] = set()
-    for folder, dirs, names in os.walk(moddir, followlinks=False):
+    for folder, dirs, names in os.walk(moddir, followlinks=False, onerror=on_walk_error):
         folder_path = Path(folder)
         for name in dirs:
             candidate = folder_path / name
@@ -250,8 +294,8 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ImportFailure(f"{moddir}/mod.json is missing or is not a plain file")
     try:
-        manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, ValueError) as error:
+        manifest = json.loads(_read_regular_bounded(manifest_path, MAX_MANIFEST_BYTES, label=f"{moddir}/mod.json"))
+    except ValueError as error:
         raise ImportFailure(f"{moddir}/mod.json cannot be read: {error}") from None
     mod_id = manifest.get("id") if isinstance(manifest, dict) else None
     if not isinstance(mod_id, str) or not mod_id or not set(mod_id) <= ID_CHARS or mod_id != folder_name:
@@ -259,18 +303,22 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ImportFailure("mod.json lists no files")
-    listed = set()
+    listed: set[str] = set()
     for entry in files:
         rel = entry.get("path") if isinstance(entry, dict) else None
         if (not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/")
                 or "\\" in rel or any(part in ("", ".", "..") for part in rel.split("/"))):
             raise ImportFailure(f"mod.json lists a path that is not inside the mod: {rel!r}")
+        if rel == "mod.json":
+            raise ImportFailure("mod.json cannot list itself in files")
+        if rel in listed:
+            raise ImportFailure(f"mod.json lists {rel!r} more than once")
         if rel not in present:
             raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
         path = moddir / rel
         if path.is_symlink() or not path.is_file():
             raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
-        data = path.read_bytes()
+        data = _read_regular_bounded(path, MAX_MOD_FILE_BYTES, label=rel)
         if len(data) != entry.get("size") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
             raise ImportFailure(f"{rel} is not the file mod.json describes (size or SHA-256)")
         listed.add(rel)
@@ -329,15 +377,8 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
     target, ini = user_dir / "mods" / mod_id, user_dir / "ce.ini"
     if ini.is_symlink() or (ini.exists() and not ini.is_file()):
         raise ImportFailure(f"{ini} is not a plain file")
-    if ini.exists():
-        if ini.stat().st_size > MAX_INI:
-            raise ImportFailure(f"{ini} is larger than {MAX_INI} bytes")
-        with ini.open("rb") as handle:
-            old = handle.read(MAX_INI + 1)
-        if len(old) > MAX_INI:
-            raise ImportFailure(f"{ini} is larger than {MAX_INI} bytes")
-    else:
-        old = b""
+    ini_exists = ini.exists()
+    old = _read_regular_bounded(ini, MAX_INI, label=str(ini)) if ini_exists else b""
     mods = user_dir / "mods"
     if mods.is_symlink() or (mods.exists() and not mods.is_dir()):
         raise ImportFailure(f"{mods} is not a plain folder")
@@ -360,7 +401,7 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
     made: list[Path] = []                       # files this call made, taken away again if a later step fails
     moved = placed = False
     try:
-        shutil.copytree(moddir, staging)
+        shutil.copytree(moddir, staging, symlinks=True, copy_function=_copy_regular_nofollow)
         check_mod_folder(staging, expect_name=mod_id)            # what was copied is what mod.json describes, before it is put in its place
         with open(temporary, "xb") as handle:
             made.append(temporary)
@@ -468,6 +509,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ImportFailure, lvl.BuildError, enc.EncodeError, ps2_disc.Ps2DiscError) as error:
+    except (ImportFailure, lvl.BuildError, enc.EncodeError, enc.wrd.DecodeError, ps2_disc.Ps2DiscError) as error:
         print(f"level 888 import: {error}", file=sys.stderr)
         sys.exit(2)

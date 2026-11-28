@@ -731,6 +731,20 @@ class CommandLineTests(ImportCase):
         with mock.patch.object(Path, "home", return_value=Path("/h")):
             self.assertEqual(Path("/h/.local/share/onslaught-ce"), imp.ce_user_folder({}))
 
+    def test_check_mod_folder_refuses_self_listing_and_duplicate_manifest_entries(self) -> None:
+        moddir = self.root / "bad-mod"
+        (moddir / "data").mkdir(parents=True)
+        payload = b"hello"
+        (moddir / "data/test.bin").write_bytes(payload)
+        entry = {"path": "data/test.bin", "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        (moddir / "mod.json").write_text(json.dumps({"id": "bad-mod", "files": [entry, entry]}), encoding="utf-8")
+        with self.assertRaisesRegex(imp.ImportFailure, "more than once"):
+            imp.check_mod_folder(moddir)
+        self_entry = {"path": "mod.json", "size": 1, "sha256": "0" * 64}
+        (moddir / "mod.json").write_text(json.dumps({"id": "bad-mod", "files": [self_entry, entry]}), encoding="utf-8")
+        with self.assertRaisesRegex(imp.ImportFailure, "list itself"):
+            imp.check_mod_folder(moddir)
+
 
 @unittest.skipUnless(os.environ.get("BEA_PS2_IMAGE") and os.environ.get("BEA_GAME"), "the retail gate needs BEA_PS2_IMAGE and BEA_GAME (both read only)")
 class RetailGate(unittest.TestCase):

@@ -944,6 +944,15 @@ class CommandLineTests(FolderTest):
         result = self.run_tool("gate", "--game", str(self.root / "nothing"))
         self.assertEqual(1, result.returncode, "a build that cannot be made is a failed gate, not a usage error")
 
+    def test_install_refuses_symlinked_root_and_ambiguous_case_collisions(self) -> None:
+        link_game = self.root / "link-game"
+        link_game.symlink_to(self.game, target_is_directory=True)
+        self.assertFalse(lvl.Install(link_game).has("data/default physics.dat"))
+        (self.game / "data/DUP.DAT").write_bytes(b"a")
+        (self.game / "data/dup.dat").write_bytes(b"b")
+        with self.assertRaisesRegex(lvl.BuildError, "ambiguous"):
+            lvl.Install(self.game).find("data/dup.dat")
+
 
 # ---- the retail gate --------------------------------------------------------------------------------------------------------
 @unittest.skipUnless(os.environ.get("BEA_GAME"), "the retail gate needs BEA_GAME to name a game folder (read only)")

@@ -536,22 +536,31 @@ def expected_texture_file(name: str, frame: int, tex_format: int, compressible: 
 def _find_walked_file(game: Path, files: list[dict] | None, target_lower: str) -> Path | None:
     """Resolve one install file case-insensitively without following symlinks."""
     if files is not None:
-        for row in files:
-            if row.get("size") is not None and row["path"].casefold() == target_lower:
-                return game / row["path"]
-        return None
+        matches = [
+            game / row["path"] for row in files
+            if row.get("size") is not None and row["path"].casefold() == target_lower
+        ]
+        return matches[0] if len(matches) == 1 else None
     here = game
     if here.is_symlink() or not here.is_dir():
         return None
     parts = target_lower.split("/")
     for index, part in enumerate(parts):
-        match = next((p for p in here.iterdir() if p.name.casefold() == part), None)
-        if match is None or match.is_symlink():
+        want_dir = index < len(parts) - 1
+        try:
+            entries = sorted(here.iterdir())
+        except OSError:
             return None
-        if index < len(parts) - 1 and not match.is_dir():
+        matches = [
+            p for p in entries
+            if p.name.casefold() == part
+            and not p.is_symlink()
+            and (p.is_dir() if want_dir else p.is_file())
+        ]
+        if len(matches) != 1:
             return None
-        here = match
-    return here if here.is_file() else None
+        here = matches[0]
+    return here
 
 
 def parse_text_record(payload: bytes) -> dict:
@@ -3777,17 +3786,23 @@ def run_self_test() -> int:
     return 1 if failures else 0
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"))
-    parser.add_argument("--out", type=Path, default=ROOT / "local-data" / "content-catalog")
-    parser.add_argument("--decomp", type=Path, help="optional onslaught-decomp checkout: adds texture and mesh "
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None)
+    parser.add_argument("--out", type=_nonempty_path, default=ROOT / "local-data" / "content-catalog")
+    parser.add_argument("--decomp", type=_nonempty_path, help="optional onslaught-decomp checkout: adds texture and mesh "
                         "names that game code looks up literally")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
-    if not args.game:
+    if args.game is None:
         parser.error("--game (or BEA_GAME) is required")
     game = Path(os.path.abspath(args.game))
     out = Path(os.path.abspath(args.out))

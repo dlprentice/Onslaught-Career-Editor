@@ -12,12 +12,34 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections import defaultdict
+import stat
+import struct
+import tempfile
 from datetime import date
 from pathlib import Path
 
 import language_dat_decode as langdat
 from safe_generated_output import SecuredOutputRoot
+
+
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    """Read a regular file once without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
 
 
 def _tsv_cell(value: object) -> str:
@@ -44,42 +66,49 @@ def _dump_tsv(output: SecuredOutputRoot, path: Path, rows: list[dict[str, object
     output.atomic_write_text(path, "\n".join(lines) + "\n")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--language-dir",
-        type=Path,
+        type=_nonempty_path,
         default=Path("game/data/LANGUAGE"),
         help="Directory containing language DAT files (default: game/data/LANGUAGE)",
     )
     ap.add_argument(
         "--stf",
-        type=Path,
+        type=_nonempty_path,
         default=Path("game/data/MissionScripts/text/text.stf"),
         help="Optional STF mapping file (default: game/data/MissionScripts/text/text.stf)",
     )
     ap.add_argument(
         "--out-dir",
-        type=Path,
+        type=_nonempty_path,
         default=Path(".artifacts") / "language-export" / date.today().isoformat(),
         help="Output directory for TSV/JSON/matrix exports",
     )
-    return ap.parse_args()
+    ap.add_argument("--self-test", action="store_true", help="Run built-in export/guard checks without game assets")
+    return ap.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
-    language_dir = Path(os.path.abspath(args.language_dir))
-    if not language_dir.is_dir():
-        raise SystemExit(f"language directory does not exist: {language_dir}")
-    stf_path = Path(os.path.abspath(args.stf))
-    out_dir = Path(os.path.abspath(args.out_dir))
+def export_corpus(language_dir: Path, stf_path: Path, out_dir: Path) -> dict[str, object]:
+    language_dir = Path(os.path.abspath(language_dir))
+    if language_dir.is_symlink() or not language_dir.is_dir():
+        raise SystemExit(f"language directory does not exist or is not a regular directory: {language_dir}")
+    stf_path = Path(os.path.abspath(stf_path))
+    out_dir = Path(os.path.abspath(out_dir))
 
     id_to_name: dict[int, str] = {}
-    if stf_path.exists():
-        id_to_name = langdat.parse_text_stf(stf_path)
+    stf_exists = False
+    if stf_path.is_symlink():
+        raise SystemExit(f"refusing symlink STF input: {stf_path}")
+    if stf_path.is_file():
+        id_to_name = langdat.parse_text_stf_bytes(_read_regular_bytes(stf_path))
+        stf_exists = True
 
-    files = sorted(language_dir.glob("*.dat", case_sensitive=False))
+    files = sorted(
+        p for p in language_dir.glob("*.dat", case_sensitive=False)
+        if not p.is_symlink() and p.is_file()
+    )
     if not files:
         raise SystemExit(f"no language dat files found under {language_dir}")
 
@@ -88,19 +117,19 @@ def main() -> int:
 
     protected_sources = (
         (language_dir, *files, stf_path)
-        if stf_path.exists()
+        if stf_exists
         else (language_dir, *files)
     )
     with SecuredOutputRoot(out_dir, protected_sources=protected_sources) as output:
         for path in files:
-            lang = langdat.parse_lang_dat(path)
-            data = path.read_bytes()
+            data = _read_regular_bytes(path)
+            lang = langdat.parse_lang_dat_bytes(data, path=path)
             rows = [langdat.entry_record(lang, data, entry, id_to_name=id_to_name) for entry in lang.entries]
 
             json_payload = {
                 "path": str(path),
                 "language": path.stem.lower(),
-                "size": path.stat().st_size,
+                "size": len(data),
                 "ver": lang.ver,
                 "wide_flag": lang.wide_flag,
                 "count": lang.count,
@@ -165,6 +194,54 @@ def main() -> int:
             "stf_names_loaded": len(id_to_name),
         }
         output.atomic_write_json(out_dir / "summary.json", summary)
+    return summary
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        lang_dir = root / "language"
+        lang_dir.mkdir()
+        text_pool = "Hello\tWorld\0".encode("utf-16-le")
+        dat = (
+            struct.pack("<III", langdat.MAGIC_V3, 3, 1)
+            + struct.pack("<III", 42, 0, 0xFFFFFFFF)
+            + struct.pack("<I", len(text_pool))
+            + text_pool
+            + struct.pack("<I", 0)
+        )
+        (lang_dir / "ENGLISH.DAT").write_bytes(dat)
+        # Directories named *.dat and symlinked .dat files must be skipped, not crashed on or followed.
+        (lang_dir / "folder.dat").mkdir()
+        outside = root / "outside.dat"
+        outside.write_bytes(dat)
+        (lang_dir / "french.dat").symlink_to(outside)
+
+        stf = root / "text.stf"
+        stf.write_text("#define TEXT_HELLO 42\n", encoding="utf-8")
+        out_dir = root / "out"
+
+        summary = export_corpus(lang_dir, stf, out_dir)
+        assert summary["language_count"] == 1
+        assert summary["merged_row_count"] == 1
+        assert summary["stf_names_loaded"] == 1
+        exported = json.loads((out_dir / "english.json").read_text(encoding="utf-8"))
+        assert exported["size"] == len(dat)
+        assert exported["rows"][0]["name"] == "TEXT_HELLO"
+        tsv_lines = (out_dir / "english.tsv").read_text(encoding="utf-8").splitlines()
+        assert len(tsv_lines) == 2
+        assert len(tsv_lines[1].split("\t")) == 5
+        assert "Hello\\tWorld" in tsv_lines[1]
+
+    print("export_language_corpus self-test: PASS")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    summary = export_corpus(args.language_dir, args.stf, args.out_dir)
     print(json.dumps(summary, indent=2))
     return 0
 

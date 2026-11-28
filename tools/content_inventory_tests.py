@@ -1720,6 +1720,35 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(bad_jpg_reading.items, [])
         self.assertTrue(bad_jpg_reading.problems)
 
+    def test_empty_game_arg_and_regular_file_resolver_collision_guards(self):
+        for fn in (inv.main, gate.main):
+            with self.assertRaises(SystemExit) as caught:
+                fn(["--game", ""])
+            self.assertEqual(caught.exception.code, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            (game / "data").mkdir(parents=True)
+            real = game / "data" / "default physics.dat"
+            real.write_bytes(b"real")
+            outside = root / "outside.dat"
+            outside.write_bytes(b"outside")
+            (game / "data" / "DEFAULT PHYSICS.DAT").symlink_to(outside)
+            ctx = inv.Context(game)
+            self.assertEqual(ctx._find_regular_file("data/default physics.dat"), real)
+            (game / "data" / "dup.dat").write_bytes(b"one")
+            (game / "data" / "DUP.DAT").write_bytes(b"two")
+            with self.assertRaises(inv.AccountError):
+                ctx._find_regular_file("data/dup.dat")
+            # Symlinked data/resources must not be followed by shipped_scripts.
+            ext_res = root / "ext_res"
+            ext_res.mkdir()
+            (ext_res / "100_res_PC.aya").write_bytes(b"not-a-valid-aya")
+            (game / "data" / "resources").symlink_to(ext_res, target_is_directory=True)
+            unread: dict[str, str] = {}
+            self.assertEqual(list(inv.shipped_scripts(game, unread)), [])
+            self.assertEqual(unread, {})
+
 
 if __name__ == "__main__":
     os.environ.pop("DISPLAY", None)

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import os
 import struct
 import sys
 from pathlib import Path
@@ -193,7 +194,11 @@ def find_dir(game: Path, rel: str) -> Path | None:
     if here.is_symlink() or not here.is_dir():
         return None
     for part in rel.split("/"):
-        matches = [p for p in here.iterdir() if p.name.casefold() == part.casefold() and not p.is_symlink() and p.is_dir()]
+        try:
+            entries = sorted(here.iterdir())
+        except OSError:
+            return None
+        matches = [p for p in entries if p.name.casefold() == part.casefold() and not p.is_symlink() and p.is_dir()]
         if len(matches) != 1:
             return None
         here = matches[0]
@@ -204,13 +209,20 @@ def resource_archives(game: Path) -> list[Path]:
     folder = find_dir(game, "data/resources")
     if folder is None:
         return []
-    return sorted(p for p in folder.iterdir()
-                  if p.name.casefold().endswith("_res_pc.aya") and not p.is_symlink() and p.is_file())
+    found = sorted(p for p in folder.iterdir()
+                   if p.name.casefold().endswith("_res_pc.aya") and not p.is_symlink() and p.is_file())
+    seen: dict[str, str] = {}
+    for p in found:
+        folded = p.name.casefold()
+        if folded in seen:
+            raise wre.EncodeError(f"ambiguous resource archive name: {seen[folded]} and {p.name}")
+        seen[folded] = p.name
+    return found
 
 
 def level_archives_checked(game: Path) -> dict[int, Path]:
-    """Keep every selected level visible; refuse case collisions instead of overwriting a dictionary entry."""
-    return wre.level_archives(game)
+    """Keep every selected level visible; refuse symlinks and case collisions instead of overwriting a dictionary entry."""
+    return wre.level_archives(game, allow_dir_symlinks=False)
 
 
 def check_payloads(path: Path, counts: collections.Counter, failures: list[str]) -> None:
@@ -313,14 +325,21 @@ def find_file(game: Path, rel: str) -> Path | None:
         return None
     parts = rel.split("/")
     for index, part in enumerate(parts):
-        if here.is_symlink() or not here.is_dir():
+        want_dir = index < len(parts) - 1
+        try:
+            entries = sorted(here.iterdir())
+        except OSError:
             return None
-        here = next((p for p in here.iterdir() if p.name.casefold() == part.casefold()), None)
-        if here is None or here.is_symlink():
+        matches = [
+            p for p in entries
+            if p.name.casefold() == part.casefold()
+            and not p.is_symlink()
+            and (p.is_dir() if want_dir else p.is_file())
+        ]
+        if len(matches) != 1:
             return None
-        if index < len(parts) - 1 and not here.is_dir():
-            return None
-    return here if here.is_file() else None
+        here = matches[0]
+    return here
 
 
 def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter, failures: list[str]) -> None:
@@ -396,12 +415,15 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--game", required=True, type=Path, help="an installed game folder (read only)")
+    parser.add_argument("--game", required=True, type=wre.nonempty_path, help="an installed game folder (read only)")
     parser.add_argument("--table", action="store_true", help="print one tab-separated row per level")
     parser.add_argument("--level", type=int, help="only the archive of this level")
     args = parser.parse_args(argv)
     try:
-        game = wre.selected_game_root(args.game)
+        raw_game = Path(os.path.abspath(args.game))
+        if raw_game.is_symlink():
+            raise wre.EncodeError("selected game folder must not be a symlink")
+        game = wre.selected_game_root(raw_game)
         archives = level_archives_checked(game)
         lookup, behaviours = physics_of(game)
     except (wre.EncodeError, cc.CatalogInputError, OSError) as error:
@@ -419,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             raw = level_bodies(path, level)
             worlds = {tag: wrd.parse_world_body(body, lookup, base=tag == "BSWD")
                       for tag, body in sorted(raw["bodies"].items())}
-        except (wre.EncodeError, wrd.DecodeError, struct.error, ValueError) as error:
+        except (wre.EncodeError, wrd.DecodeError, struct.error, ValueError, OSError) as error:
             failures.append(f"{level:03d}: the world bodies do not decode: {error}")
             continue
         worlds_by_level[level] = worlds
@@ -437,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             check_payloads(path, counts, failures)
-        except (wre.EncodeError, ValueError) as error:
+        except (wre.EncodeError, ValueError, OSError) as error:
             failures.append(f"{path.name}: the archive does not read: {error}")
     if args.table:
         print("level\tbase entries\treal entries\tnames\tnames on several\tnot joined\tliterals")

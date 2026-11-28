@@ -202,23 +202,32 @@ class Context:
 
     def _find_regular_file(self, target_lower: str) -> Path:
         if self.files is not None:
-            for row in self.files:
-                if row.get("size") is not None and row["path"].casefold() == target_lower:
-                    return self.game / row["path"]
-            raise AccountError(f"missing {target_lower}")
+            matches = [
+                self.game / row["path"] for row in self.files
+                if row.get("size") is not None and row["path"].casefold() == target_lower
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            raise AccountError(f"{'ambiguous' if len(matches) > 1 else 'missing'} {target_lower}")
         here = self.game
         if here.is_symlink() or not here.is_dir():
             raise AccountError(f"missing {target_lower}")
         parts = target_lower.split("/")
         for index, part in enumerate(parts):
-            match = next((p for p in here.iterdir() if p.name.casefold() == part), None)
-            if match is None or match.is_symlink():
-                raise AccountError(f"missing {target_lower}")
-            if index < len(parts) - 1 and not match.is_dir():
-                raise AccountError(f"missing {target_lower}")
-            here = match
-        if not here.is_file():
-            raise AccountError(f"missing {target_lower}")
+            want_dir = index < len(parts) - 1
+            try:
+                entries = sorted(here.iterdir())
+            except OSError:
+                raise AccountError(f"missing {target_lower}") from None
+            matches = [
+                p for p in entries
+                if p.name.casefold() == part
+                and not p.is_symlink()
+                and (p.is_dir() if want_dir else p.is_file())
+            ]
+            if len(matches) != 1:
+                raise AccountError(f"{'ambiguous' if len(matches) > 1 else 'missing'} {target_lower}")
+            here = matches[0]
         return here
 
     def world_lookup(self) -> dict:
@@ -300,7 +309,7 @@ def found_metadata(envelope: str, scope: str, *, chunk_path: list[int] | None = 
 
 
 # ---------------------------------------------------------------------------------------- archives (LVLR tag streams)
-# The prefix every archive opens with, read as reverse-engineering/asset-formats/lvlr-archive.md documents the PC loader
+# The prefix every archive opens with, read as onslaught-preservation/formats/lvlr-archive.md documents the PC loader
 # reading it: LVLR's resource-format version and TARG's target, one u32 each, read and ignored, and AYAD's six guard
 # words, the first five compared with the build's own record sizes. A size or value other than the documented PC build's
 # leaves the chunk referenced: what it would mean is not established.
@@ -1403,7 +1412,7 @@ def shipped_scripts(game: Path, unread: dict[str, str]):
     its install path mapped to the reason, instead of stopping the run; read_mission_script then judges no level
     folder's source."""
     try:
-        archives = wre.level_archives(game)
+        archives = wre.level_archives(game, allow_dir_symlinks=False)
     except wre.EncodeError:
         return
     for _level, path in archives.items():
@@ -1480,8 +1489,11 @@ def code_words(decomp: Path | None) -> frozenset[str]:
     if decomp is None:
         return frozenset()
     words: set[str] = set()
-    for path in sorted((decomp / "src").rglob("*")):
-        if path.suffix.casefold() in (".cpp", ".h") and path.is_file():
+    src_dir = decomp / "src"
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        return frozenset()
+    for path in sorted(src_dir.rglob("*")):
+        if path.suffix.casefold() in (".cpp", ".h") and not path.is_symlink() and path.is_file():
             text = cc.read_install_file(path).decode("latin-1")
             for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
                 words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
@@ -1802,7 +1814,7 @@ def animation_details(record: dict) -> dict:
 
 # A mode's phase runs from 0 to 1, growing by the mode's rate once per game tick, 20 ticks a second, and a rate up to
 # 0.0001 plays at 1 instead (CAnimation::Process and CAnimation::SetAnimMode, as
-# reverse-engineering/asset-formats/cmsh-animation-keys.md documents them and
+# onslaught-preservation/formats/cmsh-animation-keys.md documents them and
 # onslaught-godot's rebuild/OnslaughtRebuild.Parity/Things/Animation.cs follows them).
 TICKS_PER_SECOND = 20
 SLOWEST_RATE = 0.0001
@@ -2223,16 +2235,16 @@ def summary_lines(coverage: dict) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"))
-    parser.add_argument("--out", type=Path, default=ROOT / "local-data" / "content-inventory")
-    parser.add_argument("--decomp", type=Path, help="optional onslaught-decomp checkout, passed to the catalogue")
+    parser.add_argument("--game", type=wre.nonempty_path, default=os.environ.get("BEA_GAME") or None)
+    parser.add_argument("--out", type=wre.nonempty_path, default=ROOT / "local-data" / "content-inventory")
+    parser.add_argument("--decomp", type=wre.nonempty_path, help="optional onslaught-decomp checkout, passed to the catalogue")
     parser.add_argument("--media-decoder", default=shutil.which("ffmpeg"),
                         help="an ffmpeg executable for the independent Vorbis, Bink and JPEG decode (default: on PATH)")
     parser.add_argument("--no-media-decoder", action="store_true",
                         help="skip the independent decode: those payloads stay referenced, and the coverage says so")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="parallel decoder processes")
     args = parser.parse_args(argv)
-    if not args.game:
+    if args.game is None:
         parser.error("--game (or BEA_GAME) is required")
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")

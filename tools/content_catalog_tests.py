@@ -2670,6 +2670,37 @@ class FullAuditRegressionTests(unittest.TestCase):
         parsed = catalog.parse_text_record(bytes(nan_tex))
         self.assertIn(None, parsed["uvTransform"])
 
+    def test_empty_game_arg_and_resolver_symlink_and_case_collision_guards(self) -> None:
+        import content_catalog_gate as gate
+        for fn in (catalog.main, gate.main):
+            with self.assertRaises(SystemExit) as caught:
+                fn(["--game", ""])
+            self.assertEqual(caught.exception.code, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            (game / "data").mkdir(parents=True)
+            real = game / "data" / "worldheaders.dat"
+            real.write_bytes(b"real")
+            outside = root / "outside.dat"
+            outside.write_bytes(b"outside")
+            # Symlink colliding case-insensitively with a real file must not shadow the real file.
+            (game / "data" / "WORLDHEADERS.DAT").symlink_to(outside)
+            self.assertEqual(catalog._find_walked_file(game, None, "data/worldheaders.dat"), real)
+            self.assertEqual(gate.find_file(game, "data/worldheaders.dat"), real)
+            # Two real files with colliding names must be refused deterministically (not arbitrarily picked).
+            (game / "data" / "sounds.sfx").write_bytes(b"one")
+            (game / "data" / "SOUNDS.SFX").write_bytes(b"two")
+            self.assertIsNone(catalog._find_walked_file(game, None, "data/sounds.sfx"))
+            self.assertIsNone(gate.find_file(game, "data/sounds.sfx"))
+            # Symlinked data/resources must be refused by level_archives_checked.
+            ext_res = root / "ext_res"
+            ext_res.mkdir()
+            (ext_res / "100_res_PC.aya").write_bytes(b"fake")
+            (game / "data" / "resources").symlink_to(ext_res, target_is_directory=True)
+            with self.assertRaises(gate.wre.EncodeError):
+                gate.level_archives_checked(game)
+
 
 if __name__ == "__main__":
     unittest.main()

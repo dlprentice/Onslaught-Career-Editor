@@ -1072,6 +1072,11 @@ class CatalogSourceInspectionTests(unittest.TestCase):
         with patch("sys.argv", ["export_asset_catalog.py"]):
             parsed = catalog.parse_args()
         self.assertEqual("asset_catalog", parsed.out_dir.name)
+        # Parent-directory traversal in source_path must be rejected before abspath collapses symlink/..
+        good = self.source("textures/ok.dds", dds(4, 4))
+        with self.assertRaisesRegex(catalog.SourceInspectionError, "parent directory traversal"):
+            catalog._read_selected_source(self.sources, self.sources / "textures" / ".." / "textures" / "ok.dds",
+                                          catalog.SourceReadBudget(1 << 20))
 
 
 if __name__ == "__main__":

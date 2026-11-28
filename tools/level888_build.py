@@ -181,19 +181,27 @@ class Install:
 
     def find(self, rel: str) -> Path | None:
         at = self.root
-        for part in rel.split("/"):
+        if at.is_symlink() or not at.is_dir():
+            return None
+        parts = rel.split("/")
+        for index, part in enumerate(parts):
             try:
                 names = sorted(entry.name for entry in os.scandir(at) if entry.name.lower() == part.lower())
             except OSError:
                 return None
             if not names:
                 return None
-            at = at / names[0]
+            if len(names) > 1:
+                raise BuildError(f"{rel}: ambiguous case-colliding entries in {at}: {names}")
+            nxt = at / names[0]
+            if index < len(parts) - 1 and (nxt.is_symlink() or not nxt.is_dir()):
+                return None
+            at = nxt
         return at
 
     def has(self, rel: str) -> bool:
         found = self.find(rel)
-        return found is not None and found.is_file()
+        return found is not None and not found.is_symlink() and found.is_file()
 
     def read(self, rel: str, limit: int) -> bytes:
         key = rel.lower()
@@ -381,8 +389,11 @@ def redirect_unit_mesh(data: bytes, unit: str, old: str, new: str) -> bytes:
     if node.value.lower() != old.encode("ascii").lower() + b"\0":
         raise BuildError(f"unit {unit!r} names the mesh {cstring(node.value, 'its mesh')!r}, not {old!r}")
     value = new.encode("ascii") + b"\0"
+    new_size = statement.size + len(value) - len(node.value)
+    if new_size < 0 or new_size > 0xFFFFFFFF:
+        raise BuildError(f"unit {unit!r}: redirected statement size {new_size} is out of uint32 range")
     out = bytearray(data)
-    struct.pack_into("<I", out, statement.at + 4, statement.size + len(value) - len(node.value))
+    struct.pack_into("<I", out, statement.at + 4, new_size)
     struct.pack_into("<I", out, node.at + 4, len(value))
     out[node.at + 8:node.at + 8 + len(node.value)] = value
     result = bytes(out)
