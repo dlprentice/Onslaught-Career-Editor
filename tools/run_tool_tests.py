@@ -140,7 +140,15 @@ def missing_submodules(path: str, root: pathlib.Path = ROOT) -> list[str]:
 
 
 def _find_case_insensitive_file(root: pathlib.Path, rel: str) -> pathlib.Path | None:
-    """Resolve a POSIX-relative file path case-insensitively under root."""
+    """Resolve a POSIX-relative file path case-insensitively under root.
+
+    Returns a path (so the caller runs the suite rather than skipping it) for a
+    regular file, a symlink/reparse component along the matched path, or an
+    ambiguous case collision, ensuring malformed or symlinked installs fail
+    closed instead of silently skipping.
+    """
+    if root.is_symlink():
+        return root
     if not root.is_dir():
         return None
     current = root
@@ -158,13 +166,24 @@ def _find_case_insensitive_file(root: pathlib.Path, rel: str) -> pathlib.Path | 
             # Ambiguous collision on disk: report present so the suite runs and fails closed instead of skipping.
             return pathlib.Path(matches[0].path)
         entry = matches[0]
+        if entry.is_symlink():
+            # Symlinked directory or file along the matched path: run and fail closed instead of skipping.
+            return pathlib.Path(entry.path)
         is_last = index == len(parts) - 1
         if is_last:
             return pathlib.Path(entry.path) if entry.is_file(follow_symlinks=False) else None
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+        if not entry.is_dir(follow_symlinks=False):
             return None
         current = pathlib.Path(entry.path)
     return None
+
+
+def _is_reparse_entry(path: pathlib.Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return path.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def missing_retail_file(command: tuple[str, ...], host_os: str) -> pathlib.Path | None:
@@ -175,12 +194,20 @@ def missing_retail_file(command: tuple[str, ...], host_os: str) -> pathlib.Path 
         return None
     if host_os == "nt":
         game = pathlib.Path(r"C:\Program Files (x86)\Steam\steamapps\common\Battle Engine Aquila")
-    else:
-        game = pathlib.Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
+        candidate = game / rel
+        if _is_reparse_entry(game):
+            return None
+        current = game
+        for part in pathlib.PurePosixPath(rel).parts:
+            current = current / part
+            if _is_reparse_entry(current):
+                return None
+        if candidate.is_file():
+            return None
+        return candidate
+    game = pathlib.Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
     candidate = game / rel
-    if candidate.is_file():
-        return None
-    if host_os != "nt" and _find_case_insensitive_file(game, rel) is not None:
+    if _find_case_insensitive_file(game, rel) is not None:
         return None
     return candidate
 
@@ -424,6 +451,34 @@ class RunToolTestsSelfTest(unittest.TestCase):
                 )
                 mixed_file.parent.mkdir(parents=True)
                 mixed_file.write_bytes(b"placeholder")
+                self.assertIsNone(skip_reason(suite, "posix"))
+                # Symlinked files/directories (both lowercase and mixed-case) and case collisions must NOT skip:
+                # they must report present so the suite runs and fails closed consistently.
+                outside = pathlib.Path(temporary) / "outside_worldheaders.dat"
+                outside.write_bytes(b"placeholder")
+                mixed_file.unlink()
+                mixed_file.symlink_to(outside)
+                self.assertIsNone(skip_reason(suite, "posix"))
+                mixed_file.unlink()
+                mixed_file.parent.rmdir()
+                outside_dir = pathlib.Path(temporary) / "outside_data"
+                outside_dir.mkdir()
+                (outside_dir / "WORLDHEADERS.DAT").write_bytes(b"placeholder")
+                game_dir = pathlib.Path(temporary) / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
+                (game_dir / "DATA").symlink_to(outside_dir, target_is_directory=True)
+                self.assertIsNone(skip_reason(suite, "posix"))
+                (game_dir / "DATA").unlink()
+                (game_dir / "data").symlink_to(outside_dir, target_is_directory=True)
+                self.assertIsNone(skip_reason(suite, "posix"))
+                (game_dir / "data").unlink()
+                (game_dir / "data").mkdir()
+                (game_dir / "data" / "worldheaders.dat").symlink_to(outside)
+                self.assertIsNone(skip_reason(suite, "posix"))
+                (game_dir / "data" / "worldheaders.dat").unlink()
+                # Empty data/ with no worldheaders.dat still skips cleanly.
+                self.assertIsNotNone(skip_reason(suite, "posix"))
+                # Case-colliding data/ and DATA/ must run and fail closed instead of skipping.
+                (game_dir / "DATA").mkdir()
                 self.assertIsNone(skip_reason(suite, "posix"))
             # Explicit BEA_GAME (even empty) must never be silently skipped.
             with mock.patch.dict(os.environ, {**clean_env, "BEA_GAME": ""}, clear=True):

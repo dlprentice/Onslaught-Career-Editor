@@ -2686,6 +2686,24 @@ class FullAuditRegressionTests(unittest.TestCase):
             catalog.ogg_metadata(media_fixtures.page(6, 0, 0, [media_fixtures.identification(channels=0)]))
         with self.assertRaises(ValueError):
             catalog.ogg_metadata(media_fixtures.page(6, -2, 0, [media_fixtures.identification()]))
+        # Forward Ogg page walking handles a trailing EOS page with granule=-1 and ignores embedded b"OggS" in packets.
+        ident = media_fixtures.identification(1, 22050)
+        eos_neg_one = (
+            media_fixtures.page(2, 0, 0, [ident])
+            + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+            + media_fixtures.page(0, 2205, 2, [b"\x01" * 16])
+            + media_fixtures.page(4, -1, 3, [])
+        )
+        self.assertEqual(catalog.ogg_metadata(eos_neg_one)["samples"], 2205)
+        self.assertEqual(catalog.ogg_metadata(eos_neg_one)["seconds"], 0.1)
+        forged_tail = b"OggS\x00\x04" + struct.pack("<qIII", 999999, 1, 2, 0) + bytes([1, 3]) + b"abc"
+        embedded_oggs = (
+            media_fixtures.page(2, 0, 0, [ident])
+            + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+            + media_fixtures.page(4, 2205, 2, [b"\x01" * 8 + forged_tail])
+        )
+        self.assertEqual(catalog.ogg_metadata(embedded_oggs)["samples"], 2205)
+        self.assertEqual(catalog.ogg_metadata(embedded_oggs)["seconds"], 0.1)
         nan_tex = bytearray(text_record("meshtex\\nan.tga")[8:])
         struct.pack_into("<f", nan_tex, catalog.TEXT_CORE + 0x84, float("nan"))
         parsed = catalog.parse_text_record(bytes(nan_tex))

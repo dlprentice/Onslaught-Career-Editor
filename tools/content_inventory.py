@@ -1934,15 +1934,23 @@ def asset_metadata(items: list[dict], catalog: dict, file_rows: dict[str, dict],
         record = records.get(item["id"])
         if record is not None:
             fields, details = catalogue_metadata(record)
-            if record["type"] == "audio" and record["source"]["envelope"] == "ogg" and "decoder" not in file_row["facts"]:
-                fields = media_fields()
-                details = {**details, "audioStatus": "unparsed", "samples": None, "nominalBitrate": None}
-            elif record["type"] == "video" and record["source"]["envelope"] == "bink" and "decoder" not in file_row["facts"]:
-                fields = media_fields()
-                details = {**details, "videoStatus": "unparsed", "fps": None, "fpsRational": None, "audioTracks": None}
+            usage, upscale = record.get("usage"), record.get("upscale")
+            if record["type"] == "audio" and record["source"]["envelope"] == "ogg":
+                if "decoder" not in file_row["facts"]:
+                    fields = media_fields()
+                    details = {**details, "audioStatus": "unparsed", "samples": None, "nominalBitrate": None}
+                    upscale = None
+                elif details.get("audioStatus") != "parsed":
+                    upscale = None
+            elif record["type"] == "video" and record["source"]["envelope"] == "bink":
+                if "decoder" not in file_row["facts"]:
+                    fields = media_fields()
+                    details = {**details, "videoStatus": "unparsed", "fps": None, "fpsRational": None, "audioTracks": None}
+                    upscale = None
+                elif details.get("videoStatus") != "parsed":
+                    upscale = None
             wrapping = {"envelope": record["source"]["envelope"], "chunkPath": record["source"]["chunkPath"],
                         "sha256Scope": record["sha256Scope"]}
-            usage, upscale = record.get("usage"), record.get("upscale")
         elif item["id"] in found:
             reader = found[item["id"]]
             fields, details = reader["fields"], reader["details"]

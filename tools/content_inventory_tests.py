@@ -1989,6 +1989,74 @@ class BoundaryTests(unittest.TestCase):
         with self.assertRaises(gate.Unreadable):
             gate.damage_fields(b"\x00\x00")
 
+    def test_unparsed_media_clears_upscale_and_valid_rfc3533_ogg_passes_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            authored(game)
+            ident = media_fixtures.identification(1, 22050)
+            # (a) Valid RFC 3533 Ogg Vorbis stream whose final EOS page carries granule=-1 after audio page granule=2205.
+            eos_neg_one = (
+                media_fixtures.page(2, 0, 0, [ident])
+                + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+                + media_fixtures.page(0, 2205, 2, [b"\x01" * 16])
+                + media_fixtures.page(4, -1, 3, [])
+            )
+            # (b) Valid RFC 3533 Ogg Vorbis stream whose audio packet embeds an OggS capture pattern + fake granule.
+            forged_tail = b"OggS\x00\x04" + struct.pack("<qIII", 999999, 1, 2, 0) + bytes([1, 3]) + b"abc"
+            embedded_oggs = (
+                media_fixtures.page(2, 0, 0, [ident])
+                + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+                + media_fixtures.page(4, 2205, 2, [b"\x01" * 8 + forged_tail])
+            )
+            (game / "data/sounds/english/MessageBox/eos_neg1.ogg").write_bytes(eos_neg_one)
+            (game / "data/sounds/english/MessageBox/embedded_oggs.ogg").write_bytes(embedded_oggs)
+
+            inventory = inv.build_inventory(game)
+            by_id = {row["id"]: row for row in inventory["assets"]}
+
+            # Rejected/unparsed Ogg and Bink rows must clear upscale notes alongside fields and details.
+            hello = by_id["audio:data/sounds/english/messagebox/hello.ogg"]
+            self.assertEqual(hello["details"]["audioStatus"], "unparsed")
+            self.assertIsNone(hello["channels"])
+            self.assertIsNone(hello["sampleRate"])
+            self.assertIsNone(hello["upscale"])
+
+            briefing = by_id["video:data/video/briefings/pc_100_exact.vid"]
+            self.assertEqual(briefing["details"]["videoStatus"], "unparsed")
+            self.assertIsNone(briefing["width"])
+            self.assertIsNone(briefing["height"])
+            self.assertIsNone(briefing["details"]["fps"])
+            self.assertIsNone(briefing["upscale"])
+
+            # Both valid RFC 3533 edge-case Ogg streams must parse cleanly and pass the gate with zero row failures.
+            out = root / "out"
+            inv.write_outputs(out, game, inventory)
+            report = gate.run(game, out, compose=False)
+            for name in ("eos_neg1", "embedded_oggs"):
+                asset_id = f"audio:data/sounds/english/messagebox/{name}.ogg"
+                row = by_id[asset_id]
+                self.assertEqual(row["details"]["audioStatus"], "parsed", asset_id)
+                self.assertEqual(row["details"]["samples"], 2205, asset_id)
+                self.assertEqual(row["durationSeconds"], 0.1, asset_id)
+                self.assertEqual(row["channels"], 1, asset_id)
+                self.assertEqual(row["sampleRate"], 22050, asset_id)
+                self.assertIsNotNone(row["upscale"], asset_id)
+                row_failures = [line for line in report.failures if line.startswith(asset_id + ":")]
+                self.assertEqual(row_failures, [], (asset_id, row_failures))
+
+            # Tampering unvalidated upscale back onto an unparsed audio/video row must fail the gate.
+            tampered_rows = [json.loads(line) for line in (out / "asset-metadata.jsonl").read_text(encoding="utf-8").splitlines()]
+            for row in tampered_rows:
+                if row["id"] == hello["id"]:
+                    row["upscale"] = {"channels": 1, "sourceSampleRate": 44100}
+                elif row["id"] == briefing["id"]:
+                    row["upscale"] = {"sourceResolution": [201, 149], "fps": 25.0}
+            (out / "asset-metadata.jsonl").write_text("".join(json.dumps(r) + "\n" for r in tampered_rows), encoding="utf-8")
+            tampered_failures = gate.run(game, out, compose=False).failures
+            self.assertIn(f"{hello['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
+            self.assertIn(f"{briefing['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
+
 
 if __name__ == "__main__":
     os.environ.pop("DISPLAY", None)

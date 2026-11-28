@@ -1114,33 +1114,75 @@ SAMPLE_BANK_RE = re.compile(r"^data/sounds/sounds_(?P<lang>english|french|german
 
 def ogg_metadata(data: bytes) -> dict:
     """Ogg page framing and the Vorbis identification header (public container specification)."""
-    if data[:4] != b"OggS" or len(data) < 28 or data[4] != 0:
+    if data[:4] != b"OggS" or len(data) < 27:
         raise ValueError("not an Ogg stream (version 0)")
-    segments = data[26]
-    body = 27 + segments
-    lacing = data[27:body]
-    if len(lacing) != segments:
-        raise ValueError("truncated first Ogg page")
-    packet = data[body:body + sum(lacing)]
-    if packet[:7] != b"\x01vorbis" or len(packet) < 30:
+    position, pages, serial, open_packet = 0, 0, None, False
+    expected_sequence, granule, last_flags = 0, None, 0
+    first_packet = bytearray()
+    got_first_packet = False
+    while position < len(data):
+        if data[position:position + 4] != b"OggS" or position + 27 > len(data):
+            raise ValueError("truncated or misaligned Ogg page")
+        if data[position + 4] != 0:
+            raise ValueError("not an Ogg stream (version 0)")
+        flags = data[position + 5]
+        if flags & ~7:
+            raise ValueError("reserved Ogg page flag set")
+        page_granule, page_serial, sequence, _crc = struct.unpack_from("<qIII", data, position + 6)
+        segments = data[position + 26]
+        body = position + 27 + segments
+        if body > len(data):
+            raise ValueError("truncated Ogg segment table")
+        lacing = data[position + 27:body]
+        end = body + sum(lacing)
+        if end > len(data):
+            raise ValueError("truncated Ogg page body")
+        if pages == 0:
+            if not (flags & 2):
+                raise ValueError("first Ogg page lacks beginning-of-stream flag")
+            serial = page_serial
+        elif flags & 2:
+            raise ValueError("beginning-of-stream flag after first Ogg page")
+        if page_serial != serial:
+            raise ValueError("Ogg page belongs to another logical stream")
+        if sequence != expected_sequence:
+            raise ValueError("Ogg page sequence is not contiguous")
+        if bool(flags & 1) != open_packet:
+            raise ValueError("Ogg continuation flag disagrees with open packet")
+        expected_sequence += 1
+        pos = body
+        for value in lacing:
+            if not got_first_packet:
+                first_packet += data[pos:pos + value]
+            pos += value
+            if value < 255:
+                open_packet = False
+                if not got_first_packet:
+                    got_first_packet = True
+            else:
+                open_packet = True
+        if page_granule < -1:
+            raise ValueError("negative Ogg granule position")
+        if page_granule != -1:
+            granule = page_granule
+        last_flags = flags
+        pages += 1
+        position = end
+    if open_packet:
+        raise ValueError("Ogg stream ends inside a packet")
+    if not (last_flags & 4):
+        raise ValueError("last Ogg page lacks end-of-stream flag")
+    if not got_first_packet or first_packet[:7] != b"\x01vorbis" or len(first_packet) != 30:
         raise ValueError("first packet is not a Vorbis identification header")
-    channels = packet[11]
-    rate = struct.unpack_from("<I", packet, 12)[0]
-    nominal = struct.unpack_from("<i", packet, 20)[0]
-    if channels == 0 or rate == 0:
-        raise ValueError("Vorbis identification header has zero channels or sample rate")
-    last = data.rfind(b"OggS")
-    granule = None
-    while last >= 0:
-        if last + 27 <= len(data) and data[last + 4] == 0:
-            nseg = data[last + 26]
-            end = last + 27 + nseg + sum(data[last + 27:last + 27 + nseg])
-            if end == len(data):
-                granule = struct.unpack_from("<q", data, last + 6)[0]
-                break
-        last = data.rfind(b"OggS", 0, last)
-    if granule is None or granule < 0:
-        raise ValueError("no final Ogg page with a valid granule ends at the end of the file")
+    version, channels, rate = struct.unpack_from("<IBI", first_packet, 7)
+    nominal = struct.unpack_from("<i", first_packet, 20)[0]
+    if version != 0 or channels == 0 or rate == 0 or not (first_packet[29] & 1):
+        raise ValueError("invalid Vorbis identification header")
+    small, large = first_packet[28] & 15, first_packet[28] >> 4
+    if not 6 <= small <= large <= 13:
+        raise ValueError("Vorbis block sizes out of range")
+    if granule is None:
+        raise ValueError("no Ogg page holds a non-negative granule position")
     return {"codec": "vorbis", "channels": channels, "sampleRate": rate, "nominalBitrate": nominal,
             "samples": granule, "seconds": round(granule / rate, 3)}
 

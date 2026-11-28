@@ -1337,6 +1337,9 @@ def compare_fields(asset: dict, read, report: "Report", counted: str) -> None:
         wanted, unreadable = None, error
     if unreadable is not None and status is not None and asset["details"].get(status[0]) != status[1] \
             and all(asset[field] is None for field in inv.METADATA_FIELDS):
+        if form in ("voice", "music", "video") and asset.get("upscale") is not None:
+            report.fail(f"{name}: its upscale notes claim values for bytes the gate reads unparsed")
+            return
         report.count("rows neither the gate nor the row can read")  # the row says so and claims nothing
         return
     if unreadable is not None:

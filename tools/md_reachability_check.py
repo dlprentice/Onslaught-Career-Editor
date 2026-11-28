@@ -176,73 +176,480 @@ def strip_fenced_code(text: str) -> str:
 
 
 _ATX_START_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_BULLET_LIST_RE = re.compile(r"^ {0,3}[-+*](?:[ \t]+|$)")
+_ORDERED_LIST_RE = re.compile(r"^ {0,3}(?P<num>\d{1,9})[.)](?:[ \t]+|$)")
+_TABLE_DELIM_CELL_RE = re.compile(r"^[ \t]*:?-{1,}:?[ \t]*$")
+_HTML_TYPE1_START_RE = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I)
+_HTML_TYPE1_END_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
+_HTML_TYPE2_START_RE = re.compile(r"^ {0,3}<!--")
+_HTML_TYPE3_START_RE = re.compile(r"^ {0,3}<\?")
+_HTML_TYPE4_START_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_TYPE5_START_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_HTML_TYPE6_START_RE = re.compile(
+    r"^ {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    r"h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|"
+    r"ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)"
+    r"(?:[ \t]|/?>|$)",
+    re.I,
+)
+_HTML_TYPE7_START_RE = re.compile(
+    r"^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
+)
 
 
-def _inline_block_end(text: str, pos: int) -> int:
-    """Return the end offset of the CommonMark inline block (paragraph or ATX heading) containing pos."""
-    n = len(text)
-    line_start = text.rfind("\n", 0, pos) + 1
-    nl = text.find("\n", pos)
-    line_end = n if nl < 0 else nl
-    first_line = text[line_start:line_end].rstrip("\r")
-    bq_depth = 0
-    first_content = first_line
+def _strip_bq_all(line: str) -> Tuple[int, str, int]:
+    depth = 0
+    pos = 0
+    rest = line
     while True:
-        m = re.match(r"^ {0,3}> ?", first_content)
+        m = re.match(r"^ {0,3}> ?", rest)
         if not m:
             break
-        bq_depth += 1
-        first_content = first_content[m.end():]
-    if _ATX_START_RE.match(first_content):
-        return line_end
-    block_end = line_end
-    cursor = line_end + 1 if nl >= 0 else n
-    while cursor < n:
-        next_nl = text.find("\n", cursor)
-        next_end = n if next_nl < 0 else next_nl
-        raw = text[cursor:next_end].rstrip("\r")
-        if bq_depth:
-            content = _strip_bq_prefix(raw, bq_depth)
-            if content is None:
-                if not raw.strip():
-                    break
-                content = raw
+        depth += 1
+        pos += m.end()
+        rest = rest[m.end():]
+    return depth, rest, pos
+
+
+def _is_fence_open(content: str) -> Tuple[str, int] | None:
+    m = _FENCE_OPEN_RE.match(content)
+    if not m or m.group("bq"):
+        return None
+    fence = m.group("fence")
+    if fence[0] == "`" and "`" in m.group("info"):
+        return None
+    return fence[0], len(fence)
+
+
+def _html_block_type(content: str, *, in_paragraph: bool) -> int | None:
+    if _HTML_TYPE1_START_RE.match(content):
+        return 1
+    if _HTML_TYPE2_START_RE.match(content):
+        return 2
+    if _HTML_TYPE3_START_RE.match(content):
+        return 3
+    if _HTML_TYPE4_START_RE.match(content):
+        return 4
+    if _HTML_TYPE5_START_RE.match(content):
+        return 5
+    if _HTML_TYPE6_START_RE.match(content):
+        return 6
+    if not in_paragraph and _HTML_TYPE7_START_RE.match(content):
+        return 7
+    return None
+
+
+def _html_block_ends(html_type: int, content: str) -> bool:
+    if html_type == 1:
+        return bool(_HTML_TYPE1_END_RE.search(content))
+    if html_type == 2:
+        return "-->" in content
+    if html_type == 3:
+        return "?>" in content
+    if html_type == 4:
+        return ">" in content
+    if html_type == 5:
+        return "]]>" in content
+    return not content.strip()
+
+
+def _match_list_marker(content: str, *, allow_empty: bool, allow_any_number: bool) -> Tuple[int, int, str] | None:
+    if _THEMATIC_BREAK_RE.match(content):
+        return None
+    m = _BULLET_LIST_RE.match(content)
+    if m:
+        rest = content[m.end():]
+        if not allow_empty and not rest.strip():
+            return None
+        marker_col = len(content) - len(content.lstrip(" "))
+        content_col = m.end() if rest.strip() else marker_col + 2
+        return marker_col, content_col, rest
+    m = _ORDERED_LIST_RE.match(content)
+    if m:
+        rest = content[m.end():]
+        if not allow_empty and not rest.strip():
+            return None
+        if not allow_any_number and m.group("num") != "1":
+            return None
+        marker_col = len(content) - len(content.lstrip(" "))
+        content_col = m.end() if rest.strip() else (m.end() if content.endswith((" ", "\t")) else m.end() + 1)
+        return marker_col, content_col, rest
+    return None
+
+
+def _is_escaped_at(text: str, index: int) -> bool:
+    slashes = 0
+    k = index - 1
+    while k >= 0 and text[k] == "\\":
+        slashes += 1
+        k -= 1
+    return (slashes & 1) == 1
+
+
+def _table_cell_ranges(line: str, base_offset: int) -> List[Tuple[int, int]]:
+    lo = 0
+    hi = len(line)
+    while lo < hi and line[lo] in " \t":
+        lo += 1
+    while hi > lo and line[hi - 1] in " \t":
+        hi -= 1
+    if lo < hi and line[lo] == "|":
+        lo += 1
+    if hi > lo and line[hi - 1] == "|" and not _is_escaped_at(line, hi - 1):
+        hi -= 1
+    cells: List[Tuple[int, int]] = []
+    cell_start = lo
+    for idx in range(lo, hi):
+        if line[idx] == "|" and not _is_escaped_at(line, idx):
+            cells.append((base_offset + cell_start, base_offset + idx))
+            cell_start = idx + 1
+    cells.append((base_offset + cell_start, base_offset + hi))
+    return cells
+
+
+def _table_delimiter_columns(content: str) -> int | None:
+    if "|" not in content or content.startswith("    ") or content.startswith("\t"):
+        return None
+    if any(ch not in "-:| \t" for ch in content):
+        return None
+    cells = _table_cell_ranges(content, 0)
+    if not cells:
+        return None
+    if all(_TABLE_DELIM_CELL_RE.match(content[s:e]) for s, e in cells):
+        return len(cells)
+    return None
+
+
+def _strip_list_indent(line: str, target_cols: int) -> Tuple[int, str] | None:
+    if target_cols <= 0:
+        return 0, line
+    cols = 0
+    idx = 0
+    n = len(line)
+    while idx < n and cols < target_cols:
+        ch = line[idx]
+        if ch == " ":
+            cols += 1
+            idx += 1
+        elif ch == "\t":
+            cols += 4 - (cols % 4)
+            idx += 1
         else:
-            if re.match(r"^ {0,3}>", raw):
-                break
-            content = raw
-        if not content.strip() or _ATX_START_RE.match(content):
-            break
-        block_end = next_end
-        if next_nl < 0:
-            break
-        cursor = next_nl + 1
-    return block_end
+            return None
+    if cols < target_cols:
+        return None
+    return idx, (" " * (cols - target_cols)) + line[idx:]
 
 
-def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
-    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
-    ranges: List[Tuple[int, int]] = []
+def _leading_columns(line: str) -> int:
+    cols = 0
+    for ch in line:
+        if ch == " ":
+            cols += 1
+        elif ch == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            break
+    return cols
+
+
+def _iter_inline_spans(text: str) -> List[Tuple[int, int]]:
+    """Split Markdown text into CommonMark/GFM inline-content spans (paragraphs, ATX headings, and table cells)."""
+    lines: List[Tuple[int, int, str]] = []
+    pos = 0
     n = len(text)
+    while pos < n:
+        nl = text.find("\n", pos)
+        raw_end = n if nl < 0 else nl
+        end_no_eol = raw_end - 1 if raw_end > pos and text[raw_end - 1] == "\r" else raw_end
+        lines.append((pos, end_no_eol, text[pos:end_no_eol]))
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    spans: List[Tuple[int, int]] = []
+    para_start: int | None = None
+    para_end = 0
+    para_bq = 0
+    para_inner_bq = 0
+    list_indents: List[int] = []
+    list_bq = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_bq = 0
+    html_type: int | None = None
+    html_bq = 0
+
+    def close_para() -> None:
+        nonlocal para_start, para_inner_bq
+        if para_start is not None:
+            spans.append((para_start, para_end))
+            para_start = None
+        para_inner_bq = 0
+
+    def try_consume_table(
+        header_idx: int,
+        header_content: str,
+        header_offset: int,
+        bq_depth: int,
+        strip_indent: int,
+        in_list: bool,
+    ) -> int | None:
+        if header_idx + 1 >= len(lines) or header_content.startswith("    ") or header_content.startswith("\t"):
+            return None
+        _next_start, _next_end, next_raw = lines[header_idx + 1]
+        next_bq, next_after_bq, _next_bq_len = _strip_bq_all(next_raw)
+        if next_bq != bq_depth:
+            return None
+        stripped_next = _strip_list_indent(next_after_bq, strip_indent)
+        if stripped_next is None:
+            return None
+        _next_chars, next_content = stripped_next
+        delim_cols = _table_delimiter_columns(next_content)
+        if delim_cols is None:
+            return None
+        header_cells = _table_cell_ranges(header_content, header_offset)
+        if len(header_cells) != delim_cols:
+            return None
+        close_para()
+        spans.extend(header_cells)
+        j = header_idx + 2
+        while j < len(lines):
+            row_start, _row_end, row_raw = lines[j]
+            row_bq, row_after_bq, row_bq_len = _strip_bq_all(row_raw)
+            if row_bq != bq_depth or not row_after_bq.strip():
+                break
+            stripped_row = _strip_list_indent(row_after_bq, strip_indent)
+            if stripped_row is None:
+                break
+            row_chars, row_content = stripped_row
+            row_offset = row_start + row_bq_len + row_chars
+            if (
+                _ATX_START_RE.match(row_content)
+                or _THEMATIC_BREAK_RE.match(row_content)
+                or _is_fence_open(row_content) is not None
+                or _html_block_type(row_content, in_paragraph=True) is not None
+                or _match_list_marker(row_content, allow_empty=False, allow_any_number=in_list) is not None
+                or re.match(r"^ {0,3}>", row_content)
+            ):
+                break
+            extra_pad = len(row_content) - len(row_after_bq[row_chars:])
+            row_cells = _table_cell_ranges(row_content, row_offset - extra_pad)
+            spans.extend((max(row_offset, s), max(row_offset, e)) for s, e in row_cells)
+            j += 1
+        return j
+
     i = 0
-    while i < n:
-        if text[i] == "\\" and i + 1 < n:
+    total = len(lines)
+    while i < total:
+        line_start, line_end, raw = lines[i]
+        if in_fence:
+            rest = _strip_bq_prefix(raw, fence_bq) if fence_bq else raw
+            if rest is None:
+                in_fence = False
+            else:
+                close_m = _FENCE_CLOSE_RE.match(rest)
+                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
+                    in_fence = False
+                i += 1
+                continue
+
+        if html_type is not None:
+            rest = _strip_bq_prefix(raw, html_bq) if html_bq else raw
+            if rest is None:
+                html_type = None
+            elif html_type in (6, 7):
+                if not rest.strip():
+                    html_type = None
+                i += 1
+                continue
+            else:
+                if _html_block_ends(html_type, rest):
+                    html_type = None
+                i += 1
+                continue
+
+        bq_depth, after_bq, bq_len = _strip_bq_all(raw)
+        if not after_bq.strip():
+            close_para()
+            if bq_depth != list_bq:
+                list_indents = []
+            i += 1
+            continue
+
+        if para_start is not None and bq_depth > para_bq:
+            close_para()
+            list_indents = []
+
+        if bq_depth != list_bq:
+            list_indents = []
+            list_bq = bq_depth
+
+        lead_cols = _leading_columns(after_bq)
+        if para_start is None:
+            while list_indents and list_indents[-1] > lead_cols:
+                list_indents.pop()
+
+        strip_indent = 0
+        for ind in list_indents:
+            if ind <= lead_cols:
+                strip_indent = ind
+        stripped = _strip_list_indent(after_bq, strip_indent)
+        assert stripped is not None
+        strip_chars, content = stripped
+        content_extra_pad = len(content) - len(after_bq[strip_chars:])
+        content_offset = line_start + bq_len + strip_chars
+
+        inner_bq = 0
+        if strip_indent > 0:
+            inner_bq, inner_rest, inner_bq_len = _strip_bq_all(content)
+            if inner_bq > 0:
+                if para_start is not None and inner_bq > para_inner_bq:
+                    close_para()
+                content_offset += max(0, inner_bq_len - content_extra_pad)
+                content_extra_pad = max(0, content_extra_pad - inner_bq_len)
+                content = inner_rest
+                if not content.strip():
+                    close_para()
+                    i += 1
+                    continue
+
+        fence = _is_fence_open(content)
+        if fence is not None:
+            close_para()
+            fence_char, fence_len = fence
+            fence_bq = bq_depth
+            in_fence = True
+            i += 1
+            continue
+
+        if _THEMATIC_BREAK_RE.match(content):
+            close_para()
+            i += 1
+            continue
+
+        if para_start is not None and bq_depth == para_bq and _SETEXT_UNDERLINE_RE.match(content):
+            close_para()
+            i += 1
+            continue
+
+        if _ATX_START_RE.match(content):
+            close_para()
+            spans.append((content_offset, line_end))
+            i += 1
+            continue
+
+        ht = _html_block_type(content, in_paragraph=(para_start is not None))
+        if ht is not None:
+            close_para()
+            if ht in (1, 2, 3, 4, 5) and _html_block_ends(ht, content):
+                html_type = None
+            else:
+                html_type = ht
+                html_bq = bq_depth
+            i += 1
+            continue
+
+        in_list_context = bool(list_indents)
+        lm = _match_list_marker(
+            content,
+            allow_empty=(para_start is None or in_list_context),
+            allow_any_number=(para_start is None or in_list_context),
+        )
+        if lm is not None:
+            close_para()
+            marker_col, content_col, rest = lm
+            abs_marker_col = strip_indent + marker_col
+            while list_indents and list_indents[-1] > abs_marker_col:
+                list_indents.pop()
+            new_indent = strip_indent + content_col
+            list_indents.append(new_indent)
+            list_bq = bq_depth
+            rest_offset = content_offset + max(0, content_col - content_extra_pad)
+            rest_bq, rest_after_bq, rest_bq_len = _strip_bq_all(rest)
+            if rest_bq > 0:
+                rest = rest_after_bq
+                rest_offset += rest_bq_len
+            if not rest.strip():
+                i += 1
+                continue
+            rest_fence = _is_fence_open(rest)
+            if rest_fence is not None:
+                fence_char, fence_len = rest_fence
+                fence_bq = bq_depth
+                in_fence = True
+                i += 1
+                continue
+            if _THEMATIC_BREAK_RE.match(rest):
+                i += 1
+                continue
+            if _ATX_START_RE.match(rest):
+                spans.append((rest_offset, line_end))
+                i += 1
+                continue
+            rest_ht = _html_block_type(rest, in_paragraph=False)
+            if rest_ht is not None:
+                if not (rest_ht in (1, 2, 3, 4, 5) and _html_block_ends(rest_ht, rest)):
+                    html_type = rest_ht
+                    html_bq = bq_depth
+                i += 1
+                continue
+            if rest_bq == 0:
+                table_next = try_consume_table(i, rest, rest_offset, bq_depth, new_indent, True)
+                if table_next is not None:
+                    i = table_next
+                    continue
+            para_start = rest_offset
+            para_end = line_end
+            para_bq = bq_depth
+            para_inner_bq = rest_bq
+            i += 1
+            continue
+
+        table_next = try_consume_table(i, content, content_offset - content_extra_pad, bq_depth, strip_indent, in_list_context)
+        if table_next is not None:
+            i = table_next
+            continue
+
+        if para_start is None:
+            para_start = content_offset
+            para_end = line_end
+            para_bq = bq_depth
+            para_inner_bq = inner_bq
+        else:
+            para_end = line_end
+        i += 1
+
+    close_para()
+    return spans
+
+
+def _scan_inline_code_in_span(text: str, span_start: int, span_end: int) -> List[Tuple[int, int]]:
+    ranges: List[Tuple[int, int]] = []
+    i = span_start
+    while i < span_end:
+        if text[i] == "\\" and i + 1 < span_end:
             i += 2
             continue
         if text[i] != "`":
             i += 1
             continue
         start = i
-        while i < n and text[i] == "`":
+        while i < span_end and text[i] == "`":
             i += 1
         ticks = i - start
-        block_end = _inline_block_end(text, start)
         j = i
         found_end = -1
-        while j < block_end:
+        while j < span_end:
             if text[j] == "`":
                 close_start = j
-                while j < block_end and text[j] == "`":
+                while j < span_end and text[j] == "`":
                     j += 1
                 if j - close_start == ticks:
                     found_end = j
@@ -252,6 +659,14 @@ def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
         if found_end >= 0:
             ranges.append((start, found_end))
             i = found_end
+    return ranges
+
+
+def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
+    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
+    ranges: List[Tuple[int, int]] = []
+    for span_start, span_end in _iter_inline_spans(text):
+        ranges.extend(_scan_inline_code_in_span(text, span_start, span_end))
     return ranges
 
 
@@ -564,6 +979,36 @@ def self_test() -> int:
             expected_targets = {"target.md", "titled.md", "code-label.md", "sub/README.MD"}
             if targets != expected_targets:
                 failures.append(f"outgoing_markdown_targets={targets}, expected {expected_targets}")
+            # CommonMark/GFM block boundaries must not let an unclosed backtick swallow links in later blocks.
+            boundary_cases = [
+                ("bullet list", "- odd ` tick\n- real [link](target.md) and another ` tick\n"),
+                ("ordered list", "1. odd ` tick\n2. real [link](target.md) and another ` tick\n"),
+                ("gfm table rows", "| Col 1 | Col 2 |\n| --- | --- |\n| odd ` tick | [link](target.md) |\n| another ` tick | ok |\n"),
+                ("gfm table cells", "| Col 1 | Col 2 |\n| --- | --- |\n| odd ` tick | [link](target.md) and ` tick |\n"),
+                ("gfm table in list item", "- | Col 1 | Col 2 |\n  | --- | --- |\n  | odd ` tick | [link](target.md) |\n  | another ` tick | ok |\n"),
+                ("tab nested list", "- odd ` tick\n\t- nested [link](target.md) and another ` tick\n"),
+                ("thematic break", "odd ` tick\n---\nreal [link](target.md) and another ` tick\n"),
+                ("setext underline", "odd ` tick\n===\nreal [link](target.md) and another ` tick\n"),
+                ("nested blockquote", "> odd ` tick\n>> [link](target.md) `\n"),
+                ("html block", "odd ` tick\n<div>\nreal [link](target.md) and another ` tick\n</div>\n"),
+                ("html comment", "odd ` tick\n<!-- comment ` -->\nreal [link](target.md) and another ` tick\n"),
+            ]
+            for label, content in boundary_cases:
+                case_md = root / f"bound_{label.replace(' ', '_')}.md"
+                case_md.write_text(content, encoding="utf-8")
+                got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
+                if got != {"target.md"}:
+                    failures.append(f"boundary {label}: outgoing={got}, expected {{'target.md'}}")
+            # Valid multi-line inline code span inside a list item and escaped pipe in table cell stay ignored.
+            valid_md = root / "valid_code.md"
+            valid_md.write_text(
+                "- `foo\n  [not-a-link](orphan.md)\n  bar`\n\n"
+                "| Col 1 | Col 2 |\n| --- | --- |\n| `a \\| [not-a-link](orphan.md)` | [ok](target.md) |\n",
+                encoding="utf-8",
+            )
+            got_valid = {rel(p) for p in outgoing_markdown_targets(valid_md, False)}
+            if got_valid != {"target.md"}:
+                failures.append(f"valid_code: outgoing={got_valid}, expected {{'target.md'}}")
     finally:
         REPO_ROOT = saved_root
     print("md_reachability_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))
