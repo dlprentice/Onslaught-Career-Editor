@@ -224,13 +224,26 @@ _HTML_TYPE6_START_RE = re.compile(
     r"(?:[ \t]|/?>|$)",
     re.I,
 )
+_HTML_ATTR_PATTERN = (
+    r"""[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*"""
+    r"""(?:[ \t\r\n]*=[ \t\r\n]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?"""
+)
+_HTML_OPEN_TAG_RE = re.compile(rf"<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR_PATTERN})*[ \t\r\n]*/?>")
+_HTML_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t\r\n]*>")
+_HTML_TAG_ATTR_ITER_RE = re.compile(
+    r"""[ \t\r\n]+([A-Za-z_:][A-Za-z0-9_.:-]*)(?:[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
+_INLINE_RAW_HTML_OPEN_RE = re.compile(
+    rf"<(pre|script|style|textarea)(?:{_HTML_ATTR_PATTERN})*[ \t\r\n]*/?>",
+    re.I,
+)
 _HTML_TYPE7_START_RE = re.compile(
     r"^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
     r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
     r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
 )
 _HTML_TAG_OR_ESCAPE_RE = re.compile(
-    r"\\.|<!--.*?-->|<!\[CDATA\[.*?\]\]>|<!.*?>|<\?.*?\?>|</?[A-Za-z][A-Za-z0-9-]*(?:[\s/][^>]*)?>",
+    rf"\\.|<!--(?:>|->|.*?-->)|<!\[CDATA\[.*?\]\]>|<![A-Za-z]+\s+[^>]*>|<\?.*?\?>|{_HTML_OPEN_TAG_RE.pattern}|{_HTML_CLOSE_TAG_RE.pattern}",
     re.S,
 )
 _ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -474,14 +487,18 @@ def _table_delimiter_columns(content: str) -> int | None:
     return None
 
 
-def _parse_blocks(
-    text: str,
-) -> Tuple[List[Tuple[int, int]], Set[int], Set[int], List[Tuple[int, int, int, str, str]]]:
-    """Parse CommonMark/GFM container and leaf blocks.
+@dataclass
+class _ParsedDocument:
+    spans: List[Tuple[int, int]]
+    fenced_lines: Set[int]
+    indented_lines: Set[int]
+    raw_html_lines: Set[int]
+    atx_headings: List[str]
+    parsed_lines: List[Tuple[int, int, int, str, str]]
 
-    Returns ``(inline_spans, fenced_lines, indented_lines, parsed_lines)`` where each entry of
-    ``parsed_lines`` is ``(line_start, line_end_no_eol, raw_end_with_eol, content_no_eol, eol)``.
-    """
+
+def _parse_markdown(text: str) -> _ParsedDocument:
+    """Parse CommonMark/GFM container and leaf blocks, tracking inline spans, code/raw-HTML lines, and ATX headings."""
     parsed_lines: List[Tuple[int, int, int, str, str]] = []
     pos = 0
     n = len(text)
@@ -500,10 +517,14 @@ def _parse_blocks(
     spans: List[Tuple[int, int]] = []
     fenced_lines: Set[int] = set()
     indented_lines: Set[int] = set()
+    raw_html_lines: Set[int] = set()
+    atx_headings: List[str] = []
     containers: List[_BlockQuote | _ListItem] = []
     leaf_kind: str | None = None
     para_start = 0
     para_end = 0
+    html_start = 0
+    html_end = 0
     fence_char = ""
     fence_len = 0
     html_type = 0
@@ -512,6 +533,13 @@ def _parse_blocks(
         nonlocal leaf_kind
         if leaf_kind == "para":
             spans.append((para_start, para_end))
+            leaf_kind = None
+
+    def close_html() -> None:
+        nonlocal leaf_kind
+        if leaf_kind == "html":
+            if html_type in (6, 7):
+                spans.append((html_start, html_end))
             leaf_kind = None
 
     def mark_non_empty(count: int) -> None:
@@ -613,12 +641,16 @@ def _parse_blocks(
                 rest = (" " * pad) + raw[idx:]
                 if html_type in (6, 7):
                     if not rest.strip():
+                        close_html()
+                    else:
+                        html_end = line_end
+                else:
+                    raw_html_lines.add(i)
+                    if _html_block_ends(html_type, rest):
                         leaf_kind = None
-                elif _html_block_ends(html_type, rest):
-                    leaf_kind = None
                 i += 1
                 continue
-            leaf_kind = None
+            close_html()
             del containers[matched:]
             all_matched = True
         elif leaf_kind == "indented":
@@ -732,6 +764,7 @@ def _parse_blocks(
                 mark_non_empty(matched)
                 del containers[matched:]
                 spans.append((tail_offset, line_end))
+                atx_headings.append(tail)
                 i += 1
                 continue
 
@@ -740,11 +773,18 @@ def _parse_blocks(
                 close_para()
                 mark_non_empty(matched)
                 del containers[matched:]
-                if ht in (1, 2, 3, 4, 5) and _html_block_ends(ht, tail):
-                    leaf_kind = None
+                if ht in (1, 2, 3, 4, 5):
+                    raw_html_lines.add(i)
+                    if _html_block_ends(ht, tail):
+                        leaf_kind = None
+                    else:
+                        leaf_kind = "html"
+                        html_type = ht
                 else:
                     leaf_kind = "html"
                     html_type = ht
+                    html_start = tail_offset
+                    html_end = line_end
                 i += 1
                 continue
 
@@ -768,16 +808,74 @@ def _parse_blocks(
         i += 1
 
     close_para()
-    return spans, fenced_lines, indented_lines, parsed_lines
+    close_html()
+    return _ParsedDocument(
+        spans=spans,
+        fenced_lines=fenced_lines,
+        indented_lines=indented_lines,
+        raw_html_lines=raw_html_lines,
+        atx_headings=atx_headings,
+        parsed_lines=parsed_lines,
+    )
+
+
+def _parse_blocks(
+    text: str,
+) -> Tuple[List[Tuple[int, int]], Set[int], Set[int], List[Tuple[int, int, int, str, str]]]:
+    """Parse CommonMark/GFM container and leaf blocks.
+
+    Returns ``(inline_spans, fenced_lines, indented_lines, parsed_lines)`` where each entry of
+    ``parsed_lines`` is ``(line_start, line_end_no_eol, raw_end_with_eol, content_no_eol, eol)``.
+    """
+    doc = _parse_markdown(text)
+    return doc.spans, doc.fenced_lines, doc.indented_lines, doc.parsed_lines
 
 
 def strip_fenced_code(text: str) -> str:
     """Blank out CommonMark fenced code blocks (backtick or tilde, >=3 chars, length-matched), including inside lists/blockquotes."""
-    _spans, fenced_lines, _indented_lines, parsed_lines = _parse_blocks(text)
+    doc = _parse_markdown(text)
     return "".join(
-        eol if idx in fenced_lines else content + eol
-        for idx, (_start, _end, _raw_end, content, eol) in enumerate(parsed_lines)
+        eol if idx in doc.fenced_lines else content + eol
+        for idx, (_start, _end, _raw_end, content, eol) in enumerate(doc.parsed_lines)
     )
+
+
+def _mask_lines_and_ranges(
+    text: str,
+    parsed_lines: List[Tuple[int, int, int, str, str]],
+    excluded_lines: Set[int],
+    excluded_ranges: List[Tuple[int, int]],
+) -> List[str]:
+    """Return disjoint substrings of ``text`` outside ``excluded_lines`` and ``excluded_ranges``."""
+    masked: List[Tuple[int, int]] = []
+    for idx in excluded_lines:
+        line_start, line_end, _raw_end, _content, _eol = parsed_lines[idx]
+        if line_start < line_end:
+            masked.append((line_start, line_end))
+    for start, end in excluded_ranges:
+        if start < end:
+            masked.append((start, end))
+    if not masked:
+        return [text] if text else []
+    masked.sort()
+    out: List[str] = []
+    pos = 0
+    for start, end in masked:
+        if start > pos:
+            out.append(text[pos:start])
+        if end > pos:
+            pos = end
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+def strip_code_blocks_and_html_comments(text: str) -> str:
+    """Remove fenced/indented code blocks, raw HTML blocks (Types 1-5), and inline HTML comments/raw-text tags; keep inline code spans."""
+    doc = _parse_markdown(text)
+    _code_ranges, ignored_html_ranges = _scan_inline_protected(text, doc.spans)
+    excluded = doc.fenced_lines | doc.indented_lines | doc.raw_html_lines
+    return "\n".join(_mask_lines_and_ranges(text, doc.parsed_lines, excluded, ignored_html_ranges))
 
 
 def _iter_non_code_segments(
@@ -807,44 +905,104 @@ def _iter_inline_spans(text: str) -> List[Tuple[int, int]]:
     return _parse_blocks(text)[0]
 
 
-def _scan_inline_code_in_span(text: str, span_start: int, span_end: int) -> List[Tuple[int, int]]:
-    """Find CommonMark backtick inline code spans within a single inline span ``[span_start, span_end)``."""
-    ranges: List[Tuple[int, int]] = []
+def _scan_inline_protected_in_span(
+    text: str,
+    span_start: int,
+    span_end: int,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Find CommonMark inline code spans and inline HTML comments/raw-text elements within ``[span_start, span_end)``."""
+    code_ranges: List[Tuple[int, int]] = []
+    ignored_html_ranges: List[Tuple[int, int]] = []
     i = span_start
     while i < span_end:
-        if text[i] == "\\" and i + 1 < span_end:
+        ch = text[i]
+        if ch == "\\" and i + 1 < span_end:
             i += 2
             continue
-        if text[i] != "`":
-            i += 1
-            continue
-        start = i
-        while i < span_end and text[i] == "`":
-            i += 1
-        ticks = i - start
-        j = i
-        found_end = -1
-        while j < span_end:
-            if text[j] == "`":
-                close_start = j
-                while j < span_end and text[j] == "`":
+        if ch == "`":
+            start = i
+            while i < span_end and text[i] == "`":
+                i += 1
+            ticks = i - start
+            j = i
+            found_end = -1
+            while j < span_end:
+                if text[j] == "`":
+                    close_start = j
+                    while j < span_end and text[j] == "`":
+                        j += 1
+                    if j - close_start == ticks:
+                        found_end = j
+                        break
+                else:
                     j += 1
-                if j - close_start == ticks:
-                    found_end = j
-                    break
+            if found_end >= 0:
+                code_ranges.append((start, found_end))
+                i = found_end
+            continue
+        if ch == "<":
+            if text.startswith("<!--", i):
+                if i + 4 < span_end and text[i + 4] == ">":
+                    end = i + 5
+                elif i + 5 < span_end and text[i + 4:i + 6] == "->":
+                    end = i + 6
+                else:
+                    close = text.find("-->", i + 4, span_end)
+                    end = close + 3 if close >= 0 else -1
+                if end >= 0:
+                    ignored_html_ranges.append((i, end))
+                    i = end
+                    continue
+            elif text.startswith("<![CDATA[", i):
+                close = text.find("]]>", i + 9, span_end)
+                if close >= 0:
+                    ignored_html_ranges.append((i, close + 3))
+                    i = close + 3
+                    continue
+            elif text.startswith("<?", i):
+                close = text.find("?>", i + 2, span_end)
+                if close >= 0:
+                    ignored_html_ranges.append((i, close + 2))
+                    i = close + 2
+                    continue
             else:
-                j += 1
-        if found_end >= 0:
-            ranges.append((start, found_end))
-            i = found_end
-    return ranges
+                raw_m = _INLINE_RAW_HTML_OPEN_RE.match(text, i, span_end)
+                if raw_m is not None:
+                    if raw_m.group(0).endswith("/>"):
+                        ignored_html_ranges.append((i, raw_m.end()))
+                        i = raw_m.end()
+                        continue
+                    tag = raw_m.group(1)
+                    close_m = re.search(rf"</{tag}[ \t\r\n]*>", text[raw_m.end():span_end], re.I)
+                    if close_m is not None:
+                        end = raw_m.end() + close_m.end()
+                        ignored_html_ranges.append((i, end))
+                        i = end
+                        continue
+        i += 1
+    return code_ranges, ignored_html_ranges
+
+
+def _scan_inline_protected(
+    text: str,
+    spans: List[Tuple[int, int]],
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    code_ranges: List[Tuple[int, int]] = []
+    ignored_html_ranges: List[Tuple[int, int]] = []
+    for span_start, span_end in spans:
+        c_ranges, h_ranges = _scan_inline_protected_in_span(text, span_start, span_end)
+        code_ranges.extend(c_ranges)
+        ignored_html_ranges.extend(h_ranges)
+    return code_ranges, ignored_html_ranges
+
+
+def _scan_inline_code_in_span(text: str, span_start: int, span_end: int) -> List[Tuple[int, int]]:
+    """Find CommonMark backtick inline code spans within a single inline span ``[span_start, span_end)``."""
+    return _scan_inline_protected_in_span(text, span_start, span_end)[0]
 
 
 def _inline_code_ranges_from_spans(text: str, spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    ranges: List[Tuple[int, int]] = []
-    for span_start, span_end in spans:
-        ranges.extend(_scan_inline_code_in_span(text, span_start, span_end))
-    return ranges
+    return _scan_inline_protected(text, spans)[0]
 
 
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
@@ -1082,7 +1240,7 @@ def resolve_local_target(md_path: Path, target: str, root: Path = REPO_ROOT) -> 
     return (md_path.parent / target).resolve()
 
 
-def _unwrap_inline_links(text: str) -> str:
+def _unwrap_inline_links(text: str, stash_label: Any = None) -> str:
     """Replace inline images/links (including parenthesized URLs/titles) and reference links with their label text."""
     code_ranges = _scan_inline_code_in_span(text, 0, len(text))
     code_starts = [start for start, _end in code_ranges]
@@ -1127,7 +1285,8 @@ def _unwrap_inline_links(text: str) -> str:
                     scanned = _scan_link_target(text, close_bracket + 2, limit=n)
                     if scanned is not None:
                         _raw_target, end_pos = scanned
-                        out.append(_unwrap_inline_links(text[open_bracket + 1:close_bracket]))
+                        label = text[open_bracket + 1:close_bracket]
+                        out.append(stash_label(label) if stash_label is not None else _unwrap_inline_links(label))
                         i = end_pos
                         continue
                 elif text[close_bracket + 1] == "[":
@@ -1146,7 +1305,8 @@ def _unwrap_inline_links(text: str) -> str:
                     if close_ref >= 0:
                         ref_body = text[close_bracket + 2:close_ref]
                         if ref_body == "" or ref_body.strip():
-                            out.append(_unwrap_inline_links(text[open_bracket + 1:close_bracket]))
+                            label = text[open_bracket + 1:close_bracket]
+                            out.append(stash_label(label) if stash_label is not None else _unwrap_inline_links(label))
                             i = close_ref + 1
                             continue
         out.append(text[i])
@@ -1223,11 +1383,9 @@ def _strip_underscore_emphasis(text: str) -> str:
 
 def heading_text(markdown: str) -> str:
     """The text of a heading as it renders: images and links to their text, HTML tags, code ticks and emphasis marks dropped."""
-    text = _unwrap_inline_links(markdown)
-    code_ranges = _scan_inline_code_in_span(text, 0, len(text))
     placeholders: List[str] = []
     sentinel = "\x00"
-    while sentinel in text:
+    while sentinel in markdown:
         sentinel += "\x00"
 
     def stash(literal: str) -> str:
@@ -1235,6 +1393,8 @@ def heading_text(markdown: str) -> str:
         placeholders.append(literal)
         return f"{sentinel}{idx}{sentinel}"
 
+    text = _unwrap_inline_links(markdown, stash_label=lambda label: stash(heading_text(label)))
+    code_ranges = _scan_inline_code_in_span(text, 0, len(text))
     if code_ranges:
         parts: List[str] = []
         pos = 0
@@ -1251,13 +1411,17 @@ def heading_text(markdown: str) -> str:
             if len(token) == 2 and token[1] in _ASCII_PUNCTUATION:
                 return stash(token[1])
             return token
-        return ""
+        return stash("")
 
     text = _HTML_TAG_OR_ESCAPE_RE.sub(_replace_html_or_escape, text)
-    text = text.replace("`", "").replace("*", "").replace("~~", "")
     text = _strip_underscore_emphasis(text)
-    for idx, content in enumerate(placeholders):
-        text = text.replace(f"{sentinel}{idx}{sentinel}", content)
+    text = text.replace("`", "").replace("*", "").replace("~~", "")
+    if placeholders:
+        text = re.sub(
+            rf"{re.escape(sentinel)}(\d+){re.escape(sentinel)}",
+            lambda m: placeholders[int(m.group(1))],
+            text,
+        )
     return text
 
 
@@ -1268,21 +1432,48 @@ def slugify(markdown: str) -> str:
     return "".join(kept).replace(" ", "-")
 
 
+def _atx_heading_content(tail: str) -> str:
+    m = re.match(r"^ {0,3}#{1,6}(?:[ \t]+(.*?))?[ \t]*$", tail)
+    if not m or not m.group(1):
+        return ""
+    body = m.group(1)
+    if re.fullmatch(r"#+", body):
+        return ""
+    return re.sub(r"[ \t]+#+$", "", body).rstrip(" \t")
+
+
+def _extract_html_anchors(piece: str) -> List[str]:
+    found: List[str] = []
+    for tag_m in _HTML_OPEN_TAG_RE.finditer(piece):
+        tag = tag_m.group(0)
+        name_end = 1
+        while name_end < len(tag) and (tag[name_end].isalnum() or tag[name_end] == "-"):
+            name_end += 1
+        attr_body = tag[name_end:-2] if tag.endswith("/>") else tag[name_end:-1]
+        for attr_m in _HTML_TAG_ATTR_ITER_RE.finditer(attr_body):
+            if attr_m.group(1).lower() in ("id", "name"):
+                val = attr_m.group(2) if attr_m.group(2) is not None else (
+                    attr_m.group(3) if attr_m.group(3) is not None else attr_m.group(4)
+                )
+                if val:
+                    found.append(val)
+    return found
+
+
 def anchors_in(text: str) -> Set[str]:
     """Every anchor a Markdown document offers: its ATX headings' slugs (a repeated one numbered -1, -2, ...) and raw-HTML ids."""
-    _spans, fenced_lines, indented_lines, parsed_lines = _parse_blocks(text)
-    excluded = fenced_lines | indented_lines
-    scan = "".join(
-        eol if idx in excluded else content + eol
-        for idx, (_start, _end, _raw_end, content, eol) in enumerate(parsed_lines)
-    )
-    anchors: Set[str] = set(HTML_ANCHOR_RE.findall(scan))
+    doc = _parse_markdown(text)
+    code_ranges, ignored_html_ranges = _scan_inline_protected(text, doc.spans)
+    excluded = doc.fenced_lines | doc.indented_lines | doc.raw_html_lines
+    anchors: Set[str] = set()
+    for piece in _mask_lines_and_ranges(text, doc.parsed_lines, excluded, code_ranges + ignored_html_ranges):
+        anchors.update(_extract_html_anchors(piece))
     seen: Dict[str, int] = {}
-    for line in scan.splitlines():
-        match = ATX_HEADING_RE.match(line)
-        if not match or not match.group(2).strip():
+    for tail in doc.atx_headings:
+        content = _atx_heading_content(tail)
+        if not content:
             continue
-        base = slugify(match.group(2))
+        base = slugify(content)
         slug, n = base, 0
         while slug in anchors or slug in seen:
             n += 1
@@ -1331,12 +1522,14 @@ def check_links(md_files: List[Path], root: Path) -> Tuple[List[Dict[str, Any]],
     for p in md_files:
         rel = p.relative_to(root).as_posix()
         raw_text = read_text(p)
-        spans, fenced_lines, indented_lines, parsed_lines = _parse_blocks(raw_text)
-        code_ranges = _inline_code_ranges_from_spans(raw_text, spans)
-        code_starts = [start for start, _end in code_ranges]
+        doc = _parse_markdown(raw_text)
+        code_ranges, ignored_html_ranges = _scan_inline_protected(raw_text, doc.spans)
+        protected_ranges = sorted(code_ranges + ignored_html_ranges)
+        protected_starts = [start for start, _end in protected_ranges]
+        excluded = doc.fenced_lines | doc.indented_lines | doc.raw_html_lines
         links: List[Tuple[int, str]] = []
-        for seg_start, seg_end in _iter_non_code_segments(len(raw_text), parsed_lines, fenced_lines | indented_lines):
-            links.extend(_iter_inline_links_range(raw_text, seg_start, seg_end, code_ranges, code_starts))
+        for seg_start, seg_end in _iter_non_code_segments(len(raw_text), doc.parsed_lines, excluded):
+            links.extend(_iter_inline_links_range(raw_text, seg_start, seg_end, protected_ranges, protected_starts))
         for _start, raw in links:
             raw_target = raw.strip()
             dest = _link_destination(raw_target)
@@ -1401,8 +1594,20 @@ def self_test() -> int:
         ("(__bold__)", "bold"),
         (r"foo \_bar\_ baz", "foo-_bar_-baz"),
         (r"foo \\_bar_ baz", "foo-bar-baz"),
+        ("a*_b_*c", "abc"),
+        ("a**_b_**c", "abc"),
+        ("a~~_b_~~c", "abc"),
+        ("a<span>_b_</span>c", "abc"),
+        ("a[_b_](b.md)c", "abc"),
+        ("a_[b](b.md)_c", "a_b_c"),
+        ("_[a](b.md)_", "a"),
+        ('<a id="foo_bar">_baz_</a>', "baz"),
+        ("if a<b + c>d", "if-ab--cd"),
+        ("if a<b && c>d", "if-ab--cd"),
     ]
     failures += [f"slug of {text!r}: {slugify(text)!r}, expected {want!r}" for text, want in slugs if slugify(text) != want]
+    if heading_text("if a<b + c>d") != "if a<b + c>d":
+        failures.append(f"heading_text('if a<b + c>d')={heading_text('if a<b + c>d')!r}, expected 'if a<b + c>d'")
     if heading_text("See [X](foo_(1).md)") != "See X":
         failures.append(f"heading_text('See [X](foo_(1).md)')={heading_text('See [X](foo_(1).md)')!r}, expected 'See X'")
     if heading_text(r"foo \_bar\_ baz") != "foo _bar_ baz":
@@ -1422,9 +1627,28 @@ def self_test() -> int:
         "- > ```\n  > # Not a heading\n  > ```\n",
         "10. ```\n    # Not a heading\n    ```\n",
         "    <a id=\"indented-id\"></a>\n",
+        "<!--\n# Fake Heading\n<a id=\"fake-id\"></a>\n-->\n",
+        "<!-- <a id=\"inline-comment-id\"></a> -->\n",
+        "Prose <!-- <a id=\"inline-comment-id\"></a> --> text\n",
+        "<pre>\n# Pre Heading\n<a id=\"pre-id\"></a>\n</pre>\n",
+        "<script>\n# Script Heading\n<a id=\"script-id\"></a>\n</script>\n",
+        "Use `<a id=\"code-id\"></a>` here.\n",
+        "<div>\n`<a id=\"div-code-id\"></a>`\n</div>\n",
+        "<a title=\"not id='fake'\"></a>\n",
     ):
         if anchors_in(non_heading_doc) != set():
             failures.append(f"anchors_in({non_heading_doc!r})={sorted(anchors_in(non_heading_doc))}, expected []")
+    container_heading_cases = [
+        ("> # Quoted Heading\n", {"quoted-heading"}),
+        ("- # List Heading\n", {"list-heading"}),
+        ("10. item\n\n    # Sub Heading\n", {"sub-heading"}),
+        ("- > ## Nested Container Heading\n", {"nested-container-heading"}),
+        ("<div>\n<a id=\"real-div-id\"></a>\n</div>\n", {"real-div-id"}),
+        ("<a id=\"multi-1\" name=\"multi-2\"></a>\n", {"multi-1", "multi-2"}),
+    ]
+    for c_doc, c_want in container_heading_cases:
+        if anchors_in(c_doc) != c_want:
+            failures.append(f"anchors_in({c_doc!r})={sorted(anchors_in(c_doc))}, expected {sorted(c_want)}")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "a.md").write_text(
@@ -1601,6 +1825,17 @@ def self_test() -> int:
             ("list blockquote html block", "- > <div>\n  > foo\n- `inline [not-a-link](missing.md)`\n"),
             ("list html comment dedent", "- <!--\n  comment\n\nreal `inline [not-a-link](missing.md)`\n"),
             ("list blockquote html dedent to list", "- > <div>\n  > foo\n  `inline [not-a-link](missing.md)`\n"),
+            ("multiline html comment", "<!--\n[not-a-link](missing.md)\n-->\n"),
+            ("singleline html comment", "<!-- [not-a-link](missing.md) -->\n"),
+            ("inline html comment", "Prose <!-- [not-a-link](missing.md) --> end\n"),
+            ("pre html block", "<pre>\n[not-a-link](missing.md)\n</pre>\n"),
+            ("script html block", "<script>\n[not-a-link](missing.md)\n</script>\n"),
+            ("style html block", "<style>\n[not-a-link](missing.md)\n</style>\n"),
+            ("textarea html block", "<textarea>\n[not-a-link](missing.md)\n</textarea>\n"),
+            ("div inline code", "<div>\n`inline [not-a-link](missing.md)`\n</div>\n"),
+            ("details summary inline code", "<details>\n<summary>`[not-a-link](missing.md)`</summary>\n</details>\n"),
+            ("div nested comment", "<div>\n<!--\n[not-a-link](missing.md)\n-->\n</div>\n"),
+            ("div nested pre", "<div>\n<pre>\n[not-a-link](missing.md)\n</pre>\n</div>\n"),
         ]
         for label, content in nested_block_cases:
             case_file = root / f"nested_{label.replace(' ', '_')}.md"
@@ -1608,6 +1843,32 @@ def self_test() -> int:
             nb_broken, nb_total, _nb_skipped = check_links([case_file], root)
             if nb_broken or nb_total != 0:
                 failures.append(f"nested block {label}: broken={nb_broken}, total={nb_total}, expected [] and 0")
+        # Inline code takes precedence over HTML comments; links after comments/raw blocks and container anchors still work.
+        html_live = root / "html_live.md"
+        html_live.write_text(
+            "> # Quoted Heading\n\n- # List Heading\n\n10. item\n\n    # Sub Heading\n\n"
+            "<!--\n# Fake Heading\n<a id=\"fake-id\"></a>\n-->\n\n"
+            "<pre>\n# Pre Heading\n<a id=\"pre-id\"></a>\n</pre>\n\n"
+            "Use `<a id=\"code-id\"></a>` here.\n\n"
+            "[ok-q](#quoted-heading) [ok-l](#list-heading) [ok-s](#sub-heading) "
+            "[bad-fh](#fake-heading) [bad-fi](#fake-id) [bad-ph](#pre-heading) [bad-pi](#pre-id) [bad-ci](#code-id) "
+            "`<!--` [code-before-comment](missing-after-code-comment.md) `-->`\n"
+            "<div>\n<!-- odd ` tick -->\n[real-in-div](missing-after-div-comment.md) and ` tick\n</div>\n",
+            encoding="utf-8",
+        )
+        hl_broken, hl_total, _hl_skipped = check_links([html_live], root)
+        hl_got = sorted((item["target"], item["kind"]) for item in hl_broken)
+        hl_want = sorted([
+            ("#fake-heading", "anchor"),
+            ("#fake-id", "anchor"),
+            ("#pre-heading", "anchor"),
+            ("#pre-id", "anchor"),
+            ("#code-id", "anchor"),
+            ("missing-after-code-comment.md", "path"),
+            ("missing-after-div-comment.md", "path"),
+        ])
+        if hl_got != hl_want or hl_total != 10:
+            failures.append(f"html_live: broken={hl_got}, total={hl_total}, expected {hl_want} and 10")
         # Emphasized and backslash-escaped-underscore headings must resolve their anchors.
         emph_heading = root / "emph_headings.md"
         emph_heading.write_text(

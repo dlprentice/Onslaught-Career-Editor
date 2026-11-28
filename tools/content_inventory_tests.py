@@ -148,7 +148,14 @@ def authored(game: Path) -> None:
         "data/default physics.dat": physics_script(),
         "data/language/english.dat": catalog_fixtures.authored_language(),
         "data/sounds/english/MessageBox/line.ogg": media_fixtures.ogg_file(),
+        "data/sounds/english/MessageBox/truncated.ogg": (
+            b"OggS\x00\x02" + struct.pack("<qIII", 0, 9, 0, 0) + bytes([1, 30])
+            + media_fixtures.identification(1, 44100)
+        ),
         "data/video/intro.vid": media_fixtures.bink_file([([b"\x10" * 8], b"\x20" * 30), ([b"\x11" * 4], b"\x21" * 50)]),
+        "data/video/briefings/PC_999_truncated.vid": (
+            b"BIKi" + struct.pack("<10I", 44, 75, 4, 0, 201, 149, 25, 1, 0, 0)
+        ),
         "data/textures/splash.tga": media_fixtures.tga_file(),
         "data/Dial.raw": bytes(256) + bytes([4]) * 256 + bytes([4]) * 256,
         "Manuals/English/English.htm": b'<html><img src="English_files/image001.png"></html>\r\n',
@@ -329,10 +336,10 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(part_classes(video)["bink/audio-track-descriptors"], {inv.REFERENCED})
         self.assertEqual((part_classes(video)["bink/header"], part_classes(video)["bink/frame-index"]),
                          ({inv.DECODED}, {inv.DECODED}))
-        self.assertEqual((self.coverage["proofs"]["oggFilesWalked"], self.coverage["proofs"]["oggCodebooksRead"]), (2, 4))
+        self.assertEqual((self.coverage["proofs"]["oggFilesWalked"], self.coverage["proofs"]["oggCodebooksRead"]), (3, 6))
 
     def test_a_file_its_reader_refuses_is_referenced_with_the_reason(self):
-        row = self.rows["data/sounds/english/MessageBox/hello.ogg"]  # the catalogue's header-only fixture
+        row = self.rows["data/sounds/english/MessageBox/truncated.ogg"]  # explicit header-only truncated fixture
         self.assertEqual(row["class"], inv.REFERENCED)
         self.assertTrue(row["problems"])
         self.assertEqual(self.rows["BEA.exe"]["class"], inv.REFERENCED)
@@ -1044,7 +1051,7 @@ class MetadataGateTests(unittest.TestCase):
         self.assertEqual(counts["metadata rows whose every field equals the gate's reading"]
                          + counts["unplaced metadata rows whose fields follow their details"]
                          + counts["rows neither the gate nor the row can read"], len(self.rows))
-        self.assertEqual(counts["rows neither the gate nor the row can read"], 2)  # header-only hello.ogg and PC_100_exact.vid
+        self.assertEqual(counts["rows neither the gate nor the row can read"], 2)  # header-only truncated.ogg and PC_999_truncated.vid
         forms = {row["form"] for row in self.rows}
         self.assertLessEqual({"dds-file", "descriptor-text", "png", "tga", "jpeg", "byte-sprite", "pe-icon", "voice",
                               "music", "bank-sample", "video", "animation", "loose-mesh", "terrain-heightfield",
@@ -2035,11 +2042,11 @@ class BoundaryTests(unittest.TestCase):
             files_by_path = {row["path"].casefold(): row for row in inventory["files"]}
 
             # Rejected/unparsed Ogg and Bink rows must clear upscale notes alongside fields and details.
-            hello = by_id["audio:data/sounds/english/messagebox/hello.ogg"]
-            self.assertEqual(hello["details"]["audioStatus"], "unparsed")
-            self.assertIsNone(hello["channels"])
-            self.assertIsNone(hello["sampleRate"])
-            self.assertIsNone(hello["upscale"])
+            truncated_ogg = by_id["audio:data/sounds/english/messagebox/truncated.ogg"]
+            self.assertEqual(truncated_ogg["details"]["audioStatus"], "unparsed")
+            self.assertIsNone(truncated_ogg["channels"])
+            self.assertIsNone(truncated_ogg["sampleRate"])
+            self.assertIsNone(truncated_ogg["upscale"])
 
             for bad_name in ("all_neg1", "non_final_eos"):
                 rel_path = f"data/sounds/english/messagebox/{bad_name}.ogg"
@@ -2053,12 +2060,12 @@ class BoundaryTests(unittest.TestCase):
                 self.assertIsNone(bad_row["sampleRate"], bad_name)
                 self.assertIsNone(bad_row["upscale"], bad_name)
 
-            briefing = by_id["video:data/video/briefings/pc_100_exact.vid"]
-            self.assertEqual(briefing["details"]["videoStatus"], "unparsed")
-            self.assertIsNone(briefing["width"])
-            self.assertIsNone(briefing["height"])
-            self.assertIsNone(briefing["details"]["fps"])
-            self.assertIsNone(briefing["upscale"])
+            truncated_vid = by_id["video:data/video/briefings/pc_999_truncated.vid"]
+            self.assertEqual(truncated_vid["details"]["videoStatus"], "unparsed")
+            self.assertIsNone(truncated_vid["width"])
+            self.assertIsNone(truncated_vid["height"])
+            self.assertIsNone(truncated_vid["details"]["fps"])
+            self.assertIsNone(truncated_vid["upscale"])
 
             # Both valid RFC 3533 edge-case Ogg streams must parse cleanly and pass the gate with zero row failures.
             out = root / "out"
@@ -2079,14 +2086,14 @@ class BoundaryTests(unittest.TestCase):
             # Tampering unvalidated upscale back onto an unparsed audio/video row must fail the gate.
             tampered_rows = [json.loads(line) for line in (out / "asset-metadata.jsonl").read_text(encoding="utf-8").splitlines()]
             for row in tampered_rows:
-                if row["id"] == hello["id"]:
+                if row["id"] == truncated_ogg["id"]:
                     row["upscale"] = {"channels": 1, "sourceSampleRate": 44100}
-                elif row["id"] == briefing["id"]:
+                elif row["id"] == truncated_vid["id"]:
                     row["upscale"] = {"sourceResolution": [201, 149], "fps": 25.0}
             (out / "asset-metadata.jsonl").write_text("".join(json.dumps(r) + "\n" for r in tampered_rows), encoding="utf-8")
             tampered_failures = gate.run(game, out, compose=False).failures
-            self.assertIn(f"{hello['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
-            self.assertIn(f"{briefing['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
+            self.assertIn(f"{truncated_ogg['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
+            self.assertIn(f"{truncated_vid['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
 
 
 if __name__ == "__main__":

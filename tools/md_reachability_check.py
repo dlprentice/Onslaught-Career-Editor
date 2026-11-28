@@ -269,19 +269,17 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
     except UnicodeDecodeError:
         text = md_path.read_text(encoding="latin-1")
 
-    spans, fenced_lines, indented_lines, parsed_lines = _parse_blocks(text)
-    code_ranges = _inline_code_ranges_from_spans(text, spans)
-    code_starts = [start for start, _end in code_ranges]
-    excluded = fenced_lines | indented_lines
+    doc = _md_parser._parse_markdown(text)
+    code_ranges, ignored_html_ranges = _md_parser._scan_inline_protected(text, doc.spans)
+    protected_ranges = sorted(code_ranges + ignored_html_ranges)
+    protected_starts = [start for start, _end in protected_ranges]
+    excluded = doc.fenced_lines | doc.indented_lines | doc.raw_html_lines
     raw_targets: List[str] = []
-    for seg_start, seg_end in _iter_non_code_segments(len(text), parsed_lines, excluded):
-        raw_targets.extend(_iter_inline_links_range(text, seg_start, seg_end, code_ranges, code_starts))
+    for seg_start, seg_end in _iter_non_code_segments(len(text), doc.parsed_lines, excluded):
+        raw_targets.extend(_iter_inline_links_range(text, seg_start, seg_end, protected_ranges, protected_starts))
     if follow_backticks:
-        body = "".join(
-            eol if idx in excluded else content + eol
-            for idx, (_start, _end, _raw_end, content, eol) in enumerate(parsed_lines)
-        )
-        raw_targets.extend(m.group(1) for m in BACKTICK_PATH_RE.finditer(body))
+        for piece in _md_parser._mask_lines_and_ranges(text, doc.parsed_lines, excluded, ignored_html_ranges):
+            raw_targets.extend(m.group(1) for m in BACKTICK_PATH_RE.finditer(piece))
 
     index_names = {base.lower() for base in INDEX_BASENAMES}
     out: Set[Path] = set()
@@ -414,6 +412,17 @@ def self_test() -> int:
                 ("list blockquote html block", "- > <div>\n  > foo\n- `inline [not-a-link](orphan.md)`\n"),
                 ("list html comment dedent", "- <!--\n  comment\n\nreal `inline [not-a-link](orphan.md)`\n"),
                 ("list blockquote html dedent to list", "- > <div>\n  > foo\n  `inline [not-a-link](orphan.md)`\n"),
+                ("multiline html comment", "<!--\n[not-a-link](orphan.md)\n-->\n"),
+                ("singleline html comment", "<!-- [not-a-link](orphan.md) -->\n"),
+                ("inline html comment", "Prose <!-- [not-a-link](orphan.md) --> text\n"),
+                ("pre html block", "<pre>\n[not-a-link](orphan.md)\n</pre>\n"),
+                ("script html block", "<script>\n[not-a-link](orphan.md)\n</script>\n"),
+                ("style html block", "<style>\n[not-a-link](orphan.md)\n</style>\n"),
+                ("textarea html block", "<textarea>\n[not-a-link](orphan.md)\n</textarea>\n"),
+                ("div inline code", "<div>\n`inline [not-a-link](orphan.md)`\n</div>\n"),
+                ("details summary inline code", "<details>\n<summary>`[not-a-link](orphan.md)`</summary>\n</details>\n"),
+                ("div nested comment", "<div>\n<!--\n[not-a-link](orphan.md)\n-->\n</div>\n"),
+                ("div nested pre", "<div>\n<pre>\n[not-a-link](orphan.md)\n</pre>\n</div>\n"),
             ]
             for label, content in nested_ignore_cases:
                 case_md = root / f"nested_{label.replace(' ', '_')}.md"
@@ -421,6 +430,28 @@ def self_test() -> int:
                 got = {rel(p) for p in outgoing_markdown_targets(case_md, False)}
                 if got != set():
                     failures.append(f"nested_ignore {label}: outgoing={got}, expected set()")
+            # Under follow_backticks=True, HTML comments, raw HTML blocks, and indented code must not leak reachability,
+            # while genuine inline backtick paths in prose and HTML containers still resolve.
+            bt_ignore_cases = [
+                ("comment backtick multiline", "<!--\n`orphan.md`\n-->\n"),
+                ("comment backtick singleline", "<!-- `orphan.md` -->\n"),
+                ("inline comment backtick", "Prose <!-- `orphan.md` --> text\n"),
+                ("pre backtick", "<pre>\n`orphan.md`\n</pre>\n"),
+                ("script backtick", "<script>\n`orphan.md`\n</script>\n"),
+                ("div nested comment backtick", "<div>\n<!-- `orphan.md` -->\n</div>\n"),
+                ("indented code backtick", "    `orphan.md`\n"),
+            ]
+            for label, content in bt_ignore_cases:
+                case_md = root / f"bt_ignore_{label.replace(' ', '_')}.md"
+                case_md.write_text(content, encoding="utf-8")
+                got = {rel(p) for p in outgoing_markdown_targets(case_md, True)}
+                if got != set():
+                    failures.append(f"bt_ignore {label}: outgoing={got}, expected set()")
+            bt_live = root / "bt_live.md"
+            bt_live.write_text("See `target.md` and\n\n<div>\n`titled.md`\n</div>\n", encoding="utf-8")
+            got_bt_live = {rel(p) for p in outgoing_markdown_targets(bt_live, True)}
+            if got_bt_live != {"target.md", "titled.md"}:
+                failures.append(f"bt_live: outgoing={got_bt_live}, expected {{'target.md', 'titled.md'}}")
     finally:
         REPO_ROOT = saved_root
     print("md_reachability_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))

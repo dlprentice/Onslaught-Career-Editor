@@ -955,12 +955,13 @@ def catalog_mesh(stream: bytes, *, asset_id: str, name: str, container: str, con
         rec["relationships"].extend(relation("has-animation", a["id"], "resolved",
                                              [evidence("data", container, "CAMD record in this CMSH stream")])
                                     for a in animations)
-    rec["upscale"] = {"sourceVertices": rec["mesh"]["vertices"], "sourceTriangles": rec["mesh"]["triangles"],
-                      "preserve": ["part names and hierarchy (animation and emitters bind by part)",
-                                   "texture slot order and names", "LOD chain"],
-                      "suggestedTreatment": ["retopologise or subdivide per part; keep pivots and part transforms",
-                                             "rebake to the upscaled textures using the recorded UV ranges"],
-                      "treatmentBasis": "rule-derived from structure; no visual review"}
+    if rec["mesh"]["status"] in ("parsed", "partial"):
+        rec["upscale"] = {"sourceVertices": rec["mesh"]["vertices"], "sourceTriangles": rec["mesh"]["triangles"],
+                          "preserve": ["part names and hierarchy (animation and emitters bind by part)",
+                                       "texture slot order and names", "LOD chain"],
+                          "suggestedTreatment": ["retopologise or subdivide per part; keep pivots and part transforms",
+                                                 "rebake to the upscaled textures using the recorded UV ranges"],
+                          "treatmentBasis": "rule-derived from structure; no visual review"}
     return rec, animations, slot_uv
 
 
@@ -1113,81 +1114,13 @@ SAMPLE_BANK_RE = re.compile(r"^data/sounds/sounds_(?P<lang>english|french|german
 
 
 def ogg_metadata(data: bytes) -> dict:
-    """Ogg page framing and the Vorbis identification header (public container specification)."""
-    if data[:4] != b"OggS" or len(data) < 27:
-        raise ValueError("not an Ogg stream (version 0)")
-    position, pages, serial, open_packet = 0, 0, None, False
-    expected_sequence, granule, last_flags = 0, None, 0
-    first_packet = bytearray()
-    got_first_packet = False
-    while position < len(data):
-        if data[position:position + 4] != b"OggS" or position + 27 > len(data):
-            raise ValueError("truncated or misaligned Ogg page")
-        if data[position + 4] != 0:
-            raise ValueError("not an Ogg stream (version 0)")
-        flags = data[position + 5]
-        if flags & ~7:
-            raise ValueError("reserved Ogg page flag set")
-        page_granule, page_serial, sequence, _crc = struct.unpack_from("<qIII", data, position + 6)
-        segments = data[position + 26]
-        body = position + 27 + segments
-        if body > len(data):
-            raise ValueError("truncated Ogg segment table")
-        lacing = data[position + 27:body]
-        end = body + sum(lacing)
-        if end > len(data):
-            raise ValueError("truncated Ogg page body")
-        if pages == 0:
-            if not (flags & 2):
-                raise ValueError("first Ogg page lacks beginning-of-stream flag")
-            serial = page_serial
-        else:
-            if last_flags & 4:
-                raise ValueError("end-of-stream flag before the last Ogg page")
-            if flags & 2:
-                raise ValueError("beginning-of-stream flag after first Ogg page")
-        if page_serial != serial:
-            raise ValueError("Ogg page belongs to another logical stream")
-        if sequence != expected_sequence:
-            raise ValueError("Ogg page sequence is not contiguous")
-        if bool(flags & 1) != open_packet:
-            raise ValueError("Ogg continuation flag disagrees with open packet")
-        expected_sequence += 1
-        pos = body
-        for value in lacing:
-            if not got_first_packet:
-                first_packet += data[pos:pos + value]
-            pos += value
-            if value < 255:
-                open_packet = False
-                if not got_first_packet:
-                    got_first_packet = True
-            else:
-                open_packet = True
-        if page_granule < -1:
-            raise ValueError("negative Ogg granule position")
-        if page_granule != -1:
-            granule = page_granule
-        last_flags = flags
-        pages += 1
-        position = end
-    if open_packet:
-        raise ValueError("Ogg stream ends inside a packet")
-    if not (last_flags & 4):
-        raise ValueError("last Ogg page lacks end-of-stream flag")
-    if not got_first_packet or first_packet[:7] != b"\x01vorbis" or len(first_packet) != 30:
-        raise ValueError("first packet is not a Vorbis identification header")
-    version, channels, rate = struct.unpack_from("<IBI", first_packet, 7)
-    nominal = struct.unpack_from("<i", first_packet, 20)[0]
-    if version != 0 or channels == 0 or rate == 0 or not (first_packet[29] & 1):
-        raise ValueError("invalid Vorbis identification header")
-    small, large = first_packet[28] & 15, first_packet[28] >> 4
-    if not 6 <= small <= large <= 13:
-        raise ValueError("Vorbis block sizes out of range")
-    if granule is None:
-        raise ValueError("no Ogg page holds a non-negative granule position")
-    return {"codec": "vorbis", "channels": channels, "sampleRate": rate, "nominalBitrate": nominal,
-            "samples": granule, "seconds": round(granule / rate, 3)}
+    """Ogg page framing, CRC-32, and all three Vorbis headers via tools/media_readers.py:walk_ogg."""
+    facts = media_readers.walk_ogg(data).facts
+    rate = facts["sampleRate"]
+    samples = facts["samples"]
+    return {"codec": "vorbis", "channels": facts["channels"], "sampleRate": rate,
+            "nominalBitrate": facts["nominalBitrate"], "samples": samples,
+            "seconds": round(samples / rate, 3)}
 
 
 def catalog_audio(game: Path, files: list[dict]) -> list[dict]:
@@ -1246,16 +1179,13 @@ BRIEFING_RE = re.compile(r"^pc_(?P<level>[0-9]{3})(?:_exact|_25)?\.vid$", re.IGN
 
 
 def bink_metadata(data: bytes) -> dict:
-    if data[:3] != b"BIK" or len(data) < 44:
-        raise ValueError("not a Bink file")
-    frames = struct.unpack_from("<I", data, 8)[0]
-    width, height, num, den = struct.unpack_from("<4I", data, 0x14)
-    flags, tracks = struct.unpack_from("<2I", data, 0x24)
-    if not (frames and width and height and num and den):
-        raise ValueError("Bink header has a zero field")
-    return {"codec": "bink-" + data[:4].decode("latin-1"), "frames": frames, "width": width, "height": height,
-            "fps": round(num / den, 3), "fpsRational": [num, den], "seconds": round(frames * den / num, 3),
-            "audioTracks": tracks, "flags": flags}
+    """Bink 1 header, frame index, and per-frame audio packet framing via tools/media_readers.py:walk_bink."""
+    facts = media_readers.walk_bink(data).facts
+    frames = facts["frames"]
+    num, den = facts["fps"]
+    return {"codec": "bink-BIK" + facts["version"], "frames": frames, "width": facts["width"],
+            "height": facts["height"], "fps": round(num / den, 3), "fpsRational": [num, den],
+            "seconds": round(frames * den / num, 3), "audioTracks": facts["audioTracks"], "flags": facts["flags"]}
 
 
 def catalog_video(game: Path, files: list[dict]) -> list[dict]:
@@ -3901,13 +3831,46 @@ def run_self_test() -> int:
     check(fields["name"] == "hud\\a.tga" and fields["width"] == 64 and fields["height"] == 32, "text geometry")
     check(fields["texFormat"] == 1 and fields["requestedFormat"] == 1 and fields["levels"] == -1
           and fields["compressible"] == 1 and fields["mipLevelsPerFrame"] == [7], "text fields")
-    # Ogg/Vorbis and Bink headers on synthetic bytes.
-    ident = b"\x01vorbis" + struct.pack("<IBIiii", 0, 2, 44100, 0, 128000, 0) + b"\xb8\x01"
-    page1 = b"OggS\x00\x02" + struct.pack("<qIII", 0, 1, 0, 0) + bytes([1, len(ident)]) + ident
-    page2 = b"OggS\x00\x04" + struct.pack("<qIII", 88200, 1, 1, 0) + bytes([1, 3]) + b"abc"
-    ogg = ogg_metadata(page1 + page2)
-    check(ogg["channels"] == 2 and ogg["sampleRate"] == 44100 and ogg["seconds"] == 2.0, "ogg header")
-    bik = b"BIKi" + struct.pack("<9I", 0, 50, 0, 0, 640, 480, 25, 1, 0) + struct.pack("<I", 1) + bytes(8)
+    # Structurally valid Ogg/Vorbis (CRC-32 + all three headers) and Bink 1 (index + frames) synthetic bytes.
+    def _ogg_page(flags: int, granule: int, seq: int, packets: list[bytes]) -> bytes:
+        lacing, body = bytearray(), bytearray()
+        for pkt in packets:
+            rem = len(pkt)
+            while rem >= 255:
+                lacing.append(255)
+                rem -= 255
+            lacing.append(rem)
+            body += pkt
+        raw = b"OggS" + bytes([0, flags]) + struct.pack("<qIII", granule, 1, seq, 0) + bytes([len(lacing)]) + bytes(lacing) + bytes(body)
+        return raw[:22] + struct.pack("<I", media_readers.ogg_crc(raw)) + raw[26:]
+
+    bits_val, bits_cnt = 0, 0
+    for val, width in (
+        (1, 8),                                                   # 2 codebooks
+        (0x564342, 24), (1, 16), (2, 24), (0, 1), (0, 1), (0, 5), (0, 5), (0, 4),  # book 0 (scalar)
+        (0x564342, 24), (2, 16), (4, 24), (0, 1), (0, 1), (1, 5), (1, 5), (1, 5), (1, 5),
+        (1, 4), (0, 32), (0, 32), (3, 4), (0, 1), (0, 8),         # book 1 (vq lookup type 1)
+        (0, 6), (0, 16),                                          # 1 time domain (type 0)
+        (0, 6), (1, 16), (1, 5), (0, 4), (0, 3), (0, 2), (1, 8), (1, 2), (6, 4), (32, 6),  # 1 floor 1
+        (0, 6), (1, 16), (0, 24), (128, 24), (15, 24), (0, 6), (0, 8), (1, 3), (0, 1), (1, 8),  # 1 residue
+        (0, 6), (0, 16), (0, 1), (1, 1), (0, 8), (0, 1), (1, 1), (0, 2), (0, 8), (0, 8), (0, 8),  # 1 stereo mapping
+        (0, 6), (0, 1), (0, 16), (0, 16), (0, 8),                 # 1 mode
+        (1, 1),                                                   # framing bit
+    ):
+        bits_val |= val << bits_cnt
+        bits_cnt += width
+    ident = b"\x01vorbis" + struct.pack("<IBIiiiBB", 0, 2, 44100, 0, 128000, 0, 0xB8, 1)
+    comment = b"\x03vorbis" + struct.pack("<II", 0, 0) + b"\x01"
+    setup = b"\x05vorbis" + bits_val.to_bytes((bits_cnt + 7) // 8, "little")
+    ogg = ogg_metadata(_ogg_page(2, 0, 0, [ident]) + _ogg_page(0, 0, 1, [comment, setup]) + _ogg_page(4, 88200, 2, [b"\x01\x02\x03"]))
+    check(ogg["channels"] == 2 and ogg["sampleRate"] == 44100 and ogg["nominalBitrate"] == 128000 and ogg["seconds"] == 2.0, "ogg header")
+    frame_body = struct.pack("<I", 4) + b"\x10" * 4 + b"\x20" * 8
+    table_end = 44 + 12 + 4 * 51
+    offsets = [table_end + k * len(frame_body) for k in range(51)]
+    offsets[0] |= 1
+    total_size = table_end + 50 * len(frame_body)
+    bik = (b"BIKi" + struct.pack("<10I", total_size - 8, 50, len(frame_body), 50, 640, 480, 25, 1, 0, 1)
+           + bytes(12) + struct.pack("<51I", *offsets) + frame_body * 50)
     meta = bink_metadata(bik)
     check(meta["frames"] == 50 and meta["width"] == 640 and meta["seconds"] == 2.0 and meta["audioTracks"] == 1,
           "bink header")

@@ -392,6 +392,7 @@ def walk_ogg(data: bytes) -> Walk:
     if setup[:7] != b"\x05vorbis":
         raise FormatError("third packet is not a Vorbis setup header")
     (version, channels, rate) = struct.unpack_from("<IBI", identification, 7)
+    (nominal,) = struct.unpack_from("<i", identification, 20)
     if version != 0 or channels == 0 or rate == 0 or not identification[29] & 1:
         raise FormatError("invalid Vorbis identification header")
     small, large = identification[28] & 15, identification[28] >> 4  # the block sizes' powers of two
@@ -402,8 +403,8 @@ def walk_ogg(data: bytes) -> Walk:
     if granule is None:
         raise FormatError("no Ogg page holds a non-negative granule position")
     walk.facts = {"pages": pages, "packets": packets, "audioPackets": packets - 3, "channels": channels,
-                  "sampleRate": rate, "samples": granule, "blockSizes": [1 << small, 1 << large],
-                  **comment_facts, **setup_facts}
+                  "sampleRate": rate, "nominalBitrate": nominal, "samples": granule,
+                  "blockSizes": [1 << small, 1 << large], **comment_facts, **setup_facts}
     return walk
 
 

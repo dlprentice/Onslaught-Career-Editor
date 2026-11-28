@@ -244,10 +244,11 @@ except ImportError:
 
 
 strip_fences = _md_parser.strip_fenced_code
+strip_non_prose = _md_parser.strip_code_blocks_and_html_comments
 
 
 def makes_byte_claim(text: str) -> bool:
-    for match in RETAIL_VA_RE.finditer(strip_fences(text)):
+    for match in RETAIL_VA_RE.finditer(strip_non_prose(text)):
         value = int(match.group(0), 16)
         if RETAIL_VA_LO <= value <= RETAIL_VA_HI:
             return True
@@ -1180,6 +1181,46 @@ def _self_test() -> int:
                 "- ```\n  0x004DD6B0\n  ```\n\n10. > ```\n    > 0x004DD6B0\n    > ```",
             ).replace("`0x004DD6B0`", "the dispatch"),
             [],
+        ),
+        (
+            "addresses inside indented code blocks do not trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "    0x004DD6B0\n\n\t0x004DD6B0\n\n-     0x004DD6B0\n\n>     0x004DD6B0\n\n10. item\n\n        0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            [],
+        ),
+        (
+            "addresses inside HTML comments and pre blocks do not trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "<!--\n0x004DD6B0\n-->\n\n<!-- 0x004DD6B0 -->\n\nProse <!-- 0x004DD6B0 --> text.\n\n<pre>\n0x004DD6B0\n</pre>",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            [],
+        ),
+        (
+            "addresses in list continuation paragraph still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "10. item\n\n    0x004DD6B0",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
+        ),
+        (
+            "addresses after inline-code comment delimiter still trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "Note `<!--` 0x004DD6B0 `-->`.",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            ["Specimen"],
         ),
         (
             "function note with impossible Last updated date fails",

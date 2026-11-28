@@ -25,6 +25,7 @@ import content_catalog_gate as gate
 from dds_census_tests import dds as authored_dds
 from dds_metadata_tests import rgb_dds as authored_rgb_dds
 import game_tables_decode_tests as tables
+import media_readers_tests as media_fixtures
 import mission_script_inspect as inspector
 import named_things_tests as named
 import world_resources_encode as worldenc
@@ -232,6 +233,7 @@ class MeshChainCatalogTests(unittest.TestCase):
                                              envelope="aya-zlib-members(cmsh)", offset=0, chunk_path=[])
         mesh = record["mesh"]
         self.assertEqual("unparsed", mesh["status"])
+        self.assertIsNone(record["upscale"])
         for key in ("parts", "vertices", "stripPrimitives", "triangles", "skinnedParts", "boneParts",
                     "referenceParts", "partTypes", "lodChildren", "emitters"):
             with self.subTest(key=key):
@@ -296,14 +298,27 @@ class MeshChainCatalogTests(unittest.TestCase):
 
 
 def ogg_file() -> bytes:
-    ident = b"\x01vorbis" + struct.pack("<IBIiii", 0, 1, 44100, 0, 64000, 0) + b"\xb8\x01"
-    page1 = b"OggS\x00\x02" + struct.pack("<qIII", 0, 9, 0, 0) + bytes([1, len(ident)]) + ident
-    page2 = b"OggS\x00\x04" + struct.pack("<qIII", 44100, 9, 1, 0) + bytes([1, 2]) + b"xy"
-    return page1 + page2
+    ident = media_fixtures.identification(channels=1, rate=44100)
+    return (
+        media_fixtures.page(2, 0, 0, [ident], serial=9)
+        + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header(channels=1)], serial=9)
+        + media_fixtures.page(4, 44100, 2, [b"\x01" * 16], serial=9)
+    )
 
 
 def bink_file() -> bytes:
-    return b"BIKi" + struct.pack("<9I", 0, 75, 0, 0, 201, 149, 25, 1, 0) + struct.pack("<I", 0) + bytes(8)
+    frame_body = b"\x20" * 4
+    frames = 75
+    table_end = 44 + 4 * (frames + 1)
+    offsets = [table_end + k * len(frame_body) for k in range(frames + 1)]
+    offsets[0] |= 1
+    total_size = table_end + frames * len(frame_body)
+    return (
+        b"BIKi"
+        + struct.pack("<10I", total_size - 8, frames, len(frame_body), frames, 201, 149, 25, 1, 0, 0)
+        + struct.pack(f"<{len(offsets)}I", *offsets)
+        + frame_body * frames
+    )
 
 
 # ------------------------------------------------------------------ phase 3: authored world body, ERES, SURF, SSHD
@@ -2718,29 +2733,67 @@ class FullAuditRegressionTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             catalog.ogg_metadata(all_neg_one)
-        # Unparsed audio and video files must leave rec['upscale'] as None (no fabricated codec advice).
+        # Unparsed audio and video files (including structurally invalid Ogg/Bink with valid headers) must stay unparsed
+        # with rec['upscale'] == None, matching media_readers.walk_ogg()/walk_bink() and content_inventory_gate.
+        good_bink = media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16), ([b"\x11" * 4], b"\x21" * 20)], tracks=1)
+        bad_ogg_zero_crc_one_pkt = (
+            b"OggS\x00\x06" + struct.pack("<qIII", 1000, 1, 0, 0) + bytes([1, len(ident)]) + ident
+        )
+        bad_oggs = [
+            ("zero CRC missing comment/setup", bad_ogg_zero_crc_one_pkt),
+            ("CRC bit flip", eos_neg_one[:30] + bytes([eos_neg_one[30] ^ 1]) + eos_neg_one[31:]),
+            ("missing setup header", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment()])),
+            ("bad comment framing bit", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment()[:-1] + b"\x00", media_fixtures.setup_header()])),
+            ("corrupt setup header", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), b"\x05vorbis\x00\x00\x00"])),
+            ("trailing byte after setup framing bit", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), media_fixtures.setup_header() + b"\x00"])),
+        ]
+        for label, bad_ogg in bad_oggs:
+            with self.subTest(ogg=label):
+                with self.assertRaises(ValueError):
+                    catalog.ogg_metadata(bad_ogg)
+        bad_binks = [
+            ("truncated 44-byte header only", b"BIKi" + struct.pack("<10I", 44, 25, 4, 0, 320, 240, 25, 1, 0, 0)),
+            ("inconsistent size_field and tracks", b"BIKi" + struct.pack("<10I", 999999, 10, 999, 0, 64, 64, 30, 1, 0, 5)),
+            ("size_field mismatch", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], size_delta=1)),
+            ("tracks over MAX_BINK_TRACKS", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], tracks=300)),
+            ("first frame offset wrong", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], first=100)),
+            ("last frame offset wrong", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], last=10)),
+            ("backwards frame index", media_fixtures.bink_index_backwards()),
+            ("audio packet size past frame", media_fixtures.bink_file([([b"\x10\x10"], b"")], tracks=2)),
+            ("audio packet past frame", media_fixtures.bink_overlong_audio()),
+            ("largest frame disagrees", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], largest=1)),
+        ]
+        for label, bad_bink in bad_binks:
+            with self.subTest(bink=label):
+                with self.assertRaises(ValueError):
+                    catalog.bink_metadata(bad_bink)
         with tempfile.TemporaryDirectory() as media_tmp:
             mgame = Path(media_tmp)
             (mgame / "data/sounds/english").mkdir(parents=True)
             (mgame / "data/video").mkdir(parents=True)
             (mgame / "data/sounds/english/bad.ogg").write_bytes(b"not ogg")
+            (mgame / "data/sounds/english/bad_crc.ogg").write_bytes(bad_ogg_zero_crc_one_pkt)
             (mgame / "data/sounds/english/good.ogg").write_bytes(eos_neg_one)
             (mgame / "data/video/bad.vid").write_bytes(b"not bink")
-            (mgame / "data/video/good.vid").write_bytes(
+            (mgame / "data/video/trunc.vid").write_bytes(
                 b"BIKi" + struct.pack("<10I", 44, 25, 4, 0, 320, 240, 25, 1, 0, 0)
             )
+            (mgame / "data/video/good.vid").write_bytes(good_bink)
             audio_recs = {
                 r["id"]: r
                 for r in catalog.catalog_audio(
                     mgame,
                     [
                         {"path": "data/sounds/english/bad.ogg", "family": "ogg-voice"},
+                        {"path": "data/sounds/english/bad_crc.ogg", "family": "ogg-voice"},
                         {"path": "data/sounds/english/good.ogg", "family": "ogg-voice"},
                     ],
                 )
             }
             self.assertEqual(audio_recs["audio:data/sounds/english/bad.ogg"]["audio"]["status"], "unparsed")
             self.assertIsNone(audio_recs["audio:data/sounds/english/bad.ogg"]["upscale"])
+            self.assertEqual(audio_recs["audio:data/sounds/english/bad_crc.ogg"]["audio"]["status"], "unparsed")
+            self.assertIsNone(audio_recs["audio:data/sounds/english/bad_crc.ogg"]["upscale"])
             self.assertEqual(audio_recs["audio:data/sounds/english/good.ogg"]["audio"]["status"], "parsed")
             self.assertIsNotNone(audio_recs["audio:data/sounds/english/good.ogg"]["upscale"])
             video_recs = {
@@ -2749,12 +2802,15 @@ class FullAuditRegressionTests(unittest.TestCase):
                     mgame,
                     [
                         {"path": "data/video/bad.vid", "family": "bink-video"},
+                        {"path": "data/video/trunc.vid", "family": "bink-video"},
                         {"path": "data/video/good.vid", "family": "bink-video"},
                     ],
                 )
             }
             self.assertEqual(video_recs["video:data/video/bad.vid"]["video"]["status"], "unparsed")
             self.assertIsNone(video_recs["video:data/video/bad.vid"]["upscale"])
+            self.assertEqual(video_recs["video:data/video/trunc.vid"]["video"]["status"], "unparsed")
+            self.assertIsNone(video_recs["video:data/video/trunc.vid"]["upscale"])
             self.assertEqual(video_recs["video:data/video/good.vid"]["video"]["status"], "parsed")
             self.assertIsNotNone(video_recs["video:data/video/good.vid"]["upscale"])
         nan_tex = bytearray(text_record("meshtex\\nan.tga")[8:])
