@@ -242,6 +242,15 @@ class SelectedArchiveTests(unittest.TestCase):
         self.assertEqual(report["archive"]["worldHeader"]["status"], "unparsed")
         self.assertIsNone(report["archive"]["worldHeader"]["realLevel"])
 
+        # Oversized WDAT (> 8 bytes) must also be unparsed, matching content_catalog and content_inventory.
+        oversized_wdat = (123).to_bytes(4, "little", signed=True) + (456).to_bytes(4, "little", signed=True) + bytes(4)
+        self.archive.write_bytes(sample_archive(wdat=oversized_wdat))
+        oversized_report = xref.report_for(self.archive, [])
+        self.assertEqual(
+            oversized_report["archive"]["worldHeader"],
+            {"status": "unparsed", "baseLevel": None, "realLevel": None},
+        )
+
     def test_uncomparable_and_embedded_mesh_names_have_unknown_candidates(self) -> None:
         unknown = [fixtures.named_mesh_record("dir/authored.msh"),
                    fixtures.named_mesh_record("authored\x7f.msh"),

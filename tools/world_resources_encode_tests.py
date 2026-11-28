@@ -237,6 +237,20 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(enc.EncodeError, "WDAT is shorter"):
             enc.level_worlds(raw)
 
+        oversized_wdat = chunk(b"WDAT", struct.pack("<iii", -1, 200, 0))
+        oversized_raw = chunk(b"WRES", chunk(b"WRLD", oversized_wdat + fake_following_chunk))
+        with self.assertRaisesRegex(enc.EncodeError, "expected 8"):
+            enc.level_worlds(oversized_raw)
+
+        good_wdat = chunk(b"WDAT", struct.pack("<ii", -1, 200))
+        dup_wdat_raw = chunk(b"WRES", chunk(b"WRLD", good_wdat + good_wdat + fake_following_chunk))
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate WDAT"):
+            enc.level_worlds(dup_wdat_raw)
+
+        dup_rlwd_raw = chunk(b"WRES", chunk(b"WRLD", good_wdat + fake_following_chunk + fake_following_chunk))
+        with self.assertRaisesRegex(enc.EncodeError, "duplicate RLWD"):
+            enc.level_worlds(dup_rlwd_raw)
+
     def test_shadow_archive_changes_only_the_real_world_level(self) -> None:
         source = game_sized_world_archive()
         raw = b"".join(enc.inflate(enc.read_members(source)))

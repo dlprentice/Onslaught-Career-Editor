@@ -401,6 +401,7 @@ class GateTests(unittest.TestCase):
             "unexpected base body": wdat_no_base + base + real,
             "base and real bodies reversed": wdat_base + real + base,
             "duplicate real body": wdat_no_base + real + real,
+            "oversized WDAT": chunk(b"WDAT", struct.pack("<iii", -1, 201, 0)) + real,
         }
         for label, world in malformed.items():
             with self.subTest(label=label):

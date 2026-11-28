@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Authored POSIX descriptor-relative publication controls; no game inputs or native Windows claims."""
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import hashlib
 import json
+import ntpath
 import os
+import stat
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import safe_generated_output as output
@@ -384,6 +387,223 @@ class DescriptorPublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, msg):
                     held_file._open_windows()
                 self.assertEqual([42], fake_kernel.closed)
+
+    def test_posix_unlink_published_unlinks_regular_and_refuses_unsafe_or_swapped(self):
+        with output.SecuredOutputRoot(self.destination_root) as secured:
+            nested = self.destination_root / "sub" / "preview.obj"
+            nested.parent.mkdir()
+            nested.write_bytes(b"v 0 0 0\n")
+            secured.unlink_published(nested)
+            self.assertFalse(nested.exists())
+            # Unlinking an already-absent file is a clean no-op.
+            secured.unlink_published(nested)
+
+            symlink = self.destination_root / "alias.obj"
+            symlink.symlink_to(self.original)
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "unsafe"):
+                secured.unlink_published(symlink)
+            self.assertTrue(symlink.is_symlink())
+
+            hardlink = self.destination_root / "hard.obj"
+            os.link(self.original, hardlink)
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "unsafe"):
+                secured.unlink_published(hardlink)
+            self.assertEqual(b"original source", self.original.read_bytes())
+
+            target = self.destination_root / "published.obj"
+            secured.atomic_write_bytes(target, b"ok")
+            self.swap()
+            with self.assertRaises(output.UnsafeGeneratedOutputError):
+                secured.unlink_published(target)
+            self.assertEqual(b"original source", self.original.read_bytes())
+
+
+class MockedWindowsControlTests(unittest.TestCase):
+    """Mocked-Windows validation for component names and unlink_published without mutating global os."""
+
+    @staticmethod
+    def _make_fake_windows_env(
+        *,
+        existing_dirs: set[str],
+        stat_map: dict[str, SimpleNamespace],
+        unlinked: list[str],
+    ):
+        class _FakeWindowsPath(PureWindowsPath):
+            def is_dir(self) -> bool:
+                return ntpath.normcase(ntpath.abspath(os.fspath(self))) in existing_dirs
+
+        def _fake_lstat(path):
+            key = ntpath.normcase(ntpath.abspath(os.fspath(path)))
+            if key not in stat_map:
+                raise FileNotFoundError(key)
+            return stat_map[key]
+
+        def _fake_unlink(path):
+            key = ntpath.normcase(ntpath.abspath(os.fspath(path)))
+            if key not in stat_map:
+                raise FileNotFoundError(key)
+            del stat_map[key]
+            unlinked.append(key)
+
+        def _fake_mkdir(path):
+            key = ntpath.normcase(ntpath.abspath(os.fspath(path)))
+            existing_dirs.add(key)
+            stat_map[key] = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_file_attributes=0x10)
+
+        fake_ntpath = SimpleNamespace(
+            abspath=ntpath.abspath,
+            normcase=ntpath.normcase,
+            commonpath=ntpath.commonpath,
+            lexists=lambda p: ntpath.normcase(ntpath.abspath(os.fspath(p))) in stat_map,
+        )
+        fake_os = SimpleNamespace(
+            name="nt",
+            path=fake_ntpath,
+            fspath=os.fspath,
+            lstat=_fake_lstat,
+            unlink=_fake_unlink,
+            mkdir=_fake_mkdir,
+        )
+        return _FakeWindowsPath, fake_os
+
+    def test_windows_reserved_device_names_reject_spaces_before_dot_and_full_device_set(self):
+        fake_os = SimpleNamespace(name="nt", path=ntpath, fspath=os.fspath)
+        reserved = [
+            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            *(f"COM{i}" for i in range(10)),
+            *(f"LPT{i}" for i in range(10)),
+            "con.txt", "CON .txt", "COM1 .obj", "COM0 .obj", "LPT0.dat",
+            "conin$  .json", "CONOUT$ .log", "nul .", "CON   ", "AUX..txt",
+        ]
+        allowed = ["CONSOLE.txt", "COM10.obj", "LPT10.obj", "CONIN.txt", "CONOUT.txt", "normal .txt", "preview.obj"]
+        with patch.object(output, "os", fake_os), patch.object(output, "Path", PureWindowsPath):
+            for name in reserved:
+                with self.subTest(reserved=name), self.assertRaisesRegex(
+                    output.UnsafeGeneratedOutputError, "reserved Windows"
+                ):
+                    output._validate_component_name(name)
+                with self.subTest(path_reserved=name), self.assertRaisesRegex(
+                    output.UnsafeGeneratedOutputError, "reserved Windows"
+                ):
+                    output.validate_local_absolute_path(PureWindowsPath(f"C:\\work\\out\\{name}"), label="output")
+            for name in allowed:
+                with self.subTest(allowed=name):
+                    output._validate_component_name(name)
+                    output.validate_local_absolute_path(PureWindowsPath(f"C:\\work\\out\\{name}"), label="output")
+
+    def test_windows_unlink_published_succeeds_for_held_and_unheld_subdirs_and_refuses_moved_or_unsafe(self):
+        dir_stat = lambda: SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_file_attributes=0x10)
+        file_stat = lambda nlink=1, attrs=0x80: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644, st_nlink=nlink, st_file_attributes=attrs
+        )
+
+        root_str = r"C:\Work\Out"
+        sub_str = r"C:\Work\Out\Sub"
+        file_a = r"C:\Work\Out\candidate-0000.obj"
+        file_b = r"C:\Work\Out\Sub\candidate-0001.obj"
+        file_reparse = r"C:\Work\Out\reparse.obj"
+        file_hardlink = r"C:\Work\Out\hardlink.obj"
+        file_missing = r"C:\Work\Out\absent.obj"
+
+        existing_dirs = {
+            ntpath.normcase(r"C:\Work"),
+            ntpath.normcase(root_str),
+            ntpath.normcase(sub_str),
+        }
+        stat_map = {
+            ntpath.normcase(r"C:\Work"): dir_stat(),
+            ntpath.normcase(root_str): dir_stat(),
+            ntpath.normcase(sub_str): dir_stat(),
+            ntpath.normcase(file_a): file_stat(),
+            ntpath.normcase(file_b): file_stat(),
+            ntpath.normcase(file_reparse): file_stat(attrs=0x80 | output._FILE_ATTRIBUTE_REPARSE_POINT),
+            ntpath.normcase(file_hardlink): file_stat(nlink=2),
+        }
+        unlinked: list[str] = []
+        FakePath, fake_os = self._make_fake_windows_env(
+            existing_dirs=existing_dirs, stat_map=stat_map, unlinked=unlinked
+        )
+
+        handle_targets: dict[int, PureWindowsPath] = {
+            10: FakePath(r"C:\Work"),
+            20: FakePath(root_str),
+        }
+        next_handle = [30]
+
+        def fake_held_init(self_held, path, *, guard_mutation=False, parent_fd=None):
+            self_held.path = path
+            self_held._fd = None
+            self_held._sentinel_handle = None
+            handle = next_handle[0]
+            next_handle[0] += 1
+            self_held._handle = handle
+            handle_targets[handle] = FakePath(os.fspath(path))
+
+        def make_held(path_str: str, handle: int):
+            held = object.__new__(output._HeldDirectory)
+            held.path = FakePath(path_str)
+            held._handle = handle
+            held._sentinel_handle = None
+            held._fd = None
+            return held
+
+        secured = object.__new__(output.SecuredOutputRoot)
+        secured.root = FakePath(root_str)
+        secured._closed = False
+        secured._held_source_directories = {}
+        secured._held_source_files = []
+        secured._held_directories = {
+            ntpath.normcase(r"C:\Work"): make_held(r"C:\Work", 10),
+            ntpath.normcase(root_str): make_held(root_str, 20),
+        }
+
+        with patch.object(output, "os", fake_os), \
+                patch.object(output, "Path", FakePath), \
+                patch.object(output, "_windows_final_handle_path", side_effect=lambda h: handle_targets[h]), \
+                patch.object(output._HeldDirectory, "__init__", fake_held_init):
+            # (1) Already-held parent succeeds when _windows_final_handle_path returns a Path matching parent_key.
+            secured.unlink_published(FakePath(file_a))
+            self.assertEqual([ntpath.normcase(file_a)], unlinked)
+            self.assertNotIn(ntpath.normcase(file_a), stat_map)
+
+            # (2) Unheld existing subdirectory under root is secured and unlinked (matching POSIX ensure_directory).
+            secured.unlink_published(FakePath(file_b))
+            self.assertIn(ntpath.normcase(sub_str), secured._held_directories)
+            self.assertEqual([ntpath.normcase(file_a), ntpath.normcase(file_b)], unlinked)
+
+            # (3) Absent file is a clean no-op.
+            secured.unlink_published(FakePath(file_missing))
+            self.assertEqual(2, len(unlinked))
+
+            # (4) Reparse point and hardlinked files are refused without unlinking.
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "unsafe"):
+                secured.unlink_published(FakePath(file_reparse))
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "unsafe"):
+                secured.unlink_published(FakePath(file_hardlink))
+            self.assertIn(ntpath.normcase(file_reparse), stat_map)
+            self.assertIn(ntpath.normcase(file_hardlink), stat_map)
+
+            # (5) Moved held parent directory is refused without unlinking.
+            file_moved = r"C:\Work\Out\moved-victim.obj"
+            stat_map[ntpath.normcase(file_moved)] = file_stat()
+            handle_targets[20] = FakePath(r"C:\Work\Redirected")
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "held output directory changed"):
+                secured.unlink_published(FakePath(file_moved))
+            self.assertIn(ntpath.normcase(file_moved), stat_map)
+
+            # (6) Direct post-ensure_directory move check also refuses when handle changes right before unlink.
+            handle_targets[20] = FakePath(root_str)
+            real_ensure = secured.ensure_directory
+
+            def move_after_ensure(directory):
+                result = real_ensure(directory)
+                handle_targets[20] = FakePath(r"C:\Work\MovedAfterEnsure")
+                return result
+
+            with patch.object(secured, "ensure_directory", side_effect=move_after_ensure), \
+                    self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "changed before unlink"):
+                secured.unlink_published(FakePath(file_moved))
+            self.assertIn(ntpath.normcase(file_moved), stat_map)
 
 
 if __name__ == "__main__":

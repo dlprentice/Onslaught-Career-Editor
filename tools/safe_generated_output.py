@@ -27,14 +27,18 @@ from typing import IO, Iterator, Sequence
 
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_WINDOWS_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-}
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{index}" for index in range(10)),
+        *(f"LPT{index}" for index in range(10)),
+    }
+)
 
 
 class UnsafeGeneratedOutputError(RuntimeError):
@@ -290,11 +294,14 @@ def _lexists(path: Path) -> bool:
     return os.path.lexists(os.fspath(path))
 
 
-def _has_reparse_point(path: Path) -> bool:
-    metadata = os.lstat(path)
+def _metadata_is_reparse_point(metadata: os.stat_result) -> bool:
     return stat.S_ISLNK(metadata.st_mode) or bool(
         getattr(metadata, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def _has_reparse_point(path: Path) -> bool:
+    return _metadata_is_reparse_point(os.lstat(path))
 
 
 def _validate_component_name(name: str) -> None:
@@ -303,7 +310,7 @@ def _validate_component_name(name: str) -> None:
     if os.name == "nt":
         if ":" in name:
             raise UnsafeGeneratedOutputError(f"alternate data streams are not allowed: {name}")
-        base_name = name.rstrip(" .").split(".", 1)[0].upper()
+        base_name = name.split(".", 1)[0].rstrip(" ").upper()
         if base_name in _WINDOWS_RESERVED_NAMES:
             raise UnsafeGeneratedOutputError(f"reserved Windows path component: {name}")
 
@@ -898,6 +905,9 @@ class SecuredOutputRoot:
             current /= component
             key = _normalized(current)
             if key in self._held_directories:
+                held = self._held_directories[key]
+                if held._handle is None or _normalized(_windows_final_handle_path(held._handle)) != key:
+                    raise UnsafeGeneratedOutputError(f"held output directory changed: {current}")
                 continue
             if _lexists(current):
                 if _has_reparse_point(current):
@@ -939,10 +949,11 @@ class SecuredOutputRoot:
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                 raise UnsafeGeneratedOutputError(f"unsafe generated-output file: {path}")
             return
-        if not _lexists(path):
+        try:
+            metadata = os.lstat(path)
+        except FileNotFoundError:
             return
-        metadata = os.lstat(path)
-        if _has_reparse_point(path) or not stat.S_ISREG(metadata.st_mode):
+        if _metadata_is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
             raise UnsafeGeneratedOutputError(f"unsafe generated-output file: {path}")
         if metadata.st_nlink != 1:
             raise UnsafeGeneratedOutputError(f"hardlinked generated-output file is not allowed: {path}")
@@ -974,16 +985,18 @@ class SecuredOutputRoot:
                 raise UnsafeGeneratedOutputError(f"refusing to unlink unsafe generated-output file: {path}")
             os.unlink(path.name, dir_fd=parent._fd)
             return
+        self.ensure_directory(path.parent)
         parent_key = _normalized(path.parent)
         held_parent = self._held_directories.get(parent_key)
         if held_parent is None or held_parent._handle is None:
             raise UnsafeGeneratedOutputError(f"parent directory is not held: {path.parent}")
-        if _windows_final_handle_path(held_parent._handle) != parent_key:
+        if _normalized(_windows_final_handle_path(held_parent._handle)) != parent_key:
             raise UnsafeGeneratedOutputError(f"held output directory changed before unlink: {path.parent}")
-        if not _lexists(path):
+        try:
+            metadata = os.lstat(path)
+        except FileNotFoundError:
             return
-        metadata = os.lstat(path)
-        if _has_reparse_point(path) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        if _metadata_is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise UnsafeGeneratedOutputError(f"refusing to unlink unsafe generated-output file: {path}")
         os.unlink(path)
 

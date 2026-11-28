@@ -109,7 +109,7 @@ def world_header(raw: bytes, chunks: list[Any]) -> dict[str, Any]:
         if len(wdat) != 1:
             return {"status": "absent" if not wdat else "ambiguous", "baseLevel": None, "realLevel": None}
         _tag, offset, length = wdat[0]
-        if length < 8:
+        if length != 8:
             return {"status": "unparsed", "baseLevel": None, "realLevel": None}
         base, real = struct.unpack_from("<ii", raw, offset)
         return {"status": "parsed", "baseLevel": base, "realLevel": real, "payloadOffset": offset}
