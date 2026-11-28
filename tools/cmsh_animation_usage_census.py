@@ -536,8 +536,9 @@ def _mesh_record(
     path: Path, *, source_root: Path | None = None,
     source_universe_id: str | None = None, platform: str | None = "pc",
     source_context: str | None = None,
+    source_bytes: bytes | None = None,
 ) -> tuple[dict[str, object], Any | None]:
-    source = read_held_archive(path)
+    source = read_held_archive(path) if source_bytes is None else source_bytes
     logical = path.relative_to(source_root).as_posix() if source_root is not None else path.name
     archive_sha = hashlib.sha256(source).hexdigest()
     try:
@@ -603,13 +604,23 @@ def _parsed_mesh_record(mesh: Any) -> dict[str, object]:
     }
 
 
-def _animation_calls(script_root: Path) -> dict[str, object]:
+def _animation_calls(
+    script_root: Path,
+    held_bytes: dict[Path, bytes] | None = None,
+    script_paths: list[Path] | None = None,
+) -> dict[str, object]:
     rows: list[dict[str, object]] = []
-    for path in sorted(
-        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-        key=lambda item: item.as_posix().casefold(),
-    ):
-        text = read_held_archive(path).decode("utf-8")
+    targets = (
+        script_paths
+        if script_paths is not None
+        else sorted(
+            (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+            key=lambda item: item.as_posix().casefold(),
+        )
+    )
+    for path in targets:
+        raw = held_bytes[path] if held_bytes is not None and path in held_bytes else read_held_archive(path)
+        text = raw.decode("utf-8")
         for line_number, line in enumerate(text.splitlines(), 1):
             active = line.split("//", 1)[0]
             for match in ANIMATION_CALL.finditer(active):
@@ -699,7 +710,7 @@ def _physics_mesh_definitions(data: bytes) -> dict[str, object]:
                 parent_name, consumed = _take_c_string(value, 0, f"physics basedOn for {name!r}")
                 if consumed != len(value):
                     raise ValueError(f"physics basedOn for {name!r} has trailing bytes")
-                if parent_name in unit_behavior_by_name:
+                if parent_name in unit_behavior_by_name and not seen_explicit_behavior:
                     behavior_serialized_type = unit_behavior_by_name[parent_name]
             if record_type == 1 and field_id == 8:
                 if seen_explicit_behavior:
@@ -1019,9 +1030,17 @@ def _world_instance_join(
     meshes: list[tuple[dict[str, object], Any]],
     membership: dict[str, object],
     animation_calls: dict[str, object],
+    held_bytes: dict[Path, bytes] | None = None,
+    archive_paths: list[Path] | None = None,
+    script_paths: list[Path] | None = None,
 ) -> dict[str, object]:
     resource_root, mesh_root, script_root, physics_path = _resolve_data_root_layout(data_root)
-    physics = _physics_mesh_definitions(read_held_archive(physics_path))
+    physics_raw = (
+        held_bytes[physics_path]
+        if held_bytes is not None and physics_path in held_bytes
+        else read_held_archive(physics_path)
+    )
+    physics = _physics_mesh_definitions(physics_raw)
     definitions = physics["definitions"]
     loose_lookup: dict[str, str] = {}
     mesh_metadata: dict[str, dict[str, object]] = {}
@@ -1037,7 +1056,13 @@ def _world_instance_join(
             "motionClass": record["motionClass"],
             "movingParts": len(record["movingParts"]),
         }
-        loose_stream = inflate_aya_bytes(read_held_archive(mesh_root / file_name))
+        mesh_path = mesh_root / file_name
+        mesh_raw = (
+            held_bytes[mesh_path]
+            if held_bytes is not None and mesh_path in held_bytes
+            else read_held_archive(mesh_path)
+        )
+        loose_stream = inflate_aya_bytes(mesh_raw)
         loose_core_lookup[_normalized_cmsh_core_sha256(loose_stream)].append(file_name)
 
     membership_lookup: dict[tuple[str, str], list[dict[str, object]]] = collections.defaultdict(list)
@@ -1047,10 +1072,15 @@ def _world_instance_join(
             membership_lookup[(str(row["level"]), _normalized_mesh_identity(display_name))].append(row)
 
     script_files: dict[str, str] = {}
-    for path in sorted(
-        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-        key=lambda item: item.as_posix().casefold(),
-    ):
+    script_list = (
+        script_paths
+        if script_paths is not None
+        else sorted(
+            (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+            key=lambda item: item.as_posix().casefold(),
+        )
+    )
+    for path in script_list:
         coordinate = path.relative_to(data_root).as_posix()
         key = coordinate.casefold()
         if key in script_files:
@@ -1065,17 +1095,22 @@ def _world_instance_join(
     anonymous_rows: list[dict[str, object]] = []
     marker_candidates = 0
     rejected_candidates = 0
-    archives = sorted(
-        (
-            path
-            for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-            if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
-        ),
-        key=lambda item: item.name.casefold(),
+    archives = (
+        archive_paths
+        if archive_paths is not None
+        else sorted(
+            (
+                path
+                for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
+                if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
+            ),
+            key=lambda item: item.name.casefold(),
+        )
     )
     for path in archives:
         level = path.name.split("_", 1)[0]
-        raw = inflate_aya_bytes(read_held_archive(path))
+        arc_raw = held_bytes[path] if held_bytes is not None and path in held_bytes else read_held_archive(path)
+        raw = inflate_aya_bytes(arc_raw)
         wres = _chunk_payload(raw, "WRES", f"level {level}")
         wrld = _chunk_payload(wres, "WRLD", f"level {level} WRES")
         for world_chunk in parse_top_level_chunks(wrld):
@@ -1357,6 +1392,8 @@ def _world_instance_join(
 def _level_mesh_membership(
     resource_root: Path,
     meshes: list[tuple[dict[str, object], Any]],
+    held_bytes: dict[Path, bytes] | None = None,
+    archive_paths: list[Path] | None = None,
 ) -> dict[str, object]:
     loose_lookup: dict[str, str] = {}
     for record, _mesh in meshes:
@@ -1369,14 +1406,22 @@ def _level_mesh_membership(
     rows: list[dict[str, object]] = []
     occurrence_counts: collections.Counter[str] = collections.Counter()
     unresolved: collections.Counter[str] = collections.Counter()
-    archives = [
-        path
-        for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-        if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
-    ]
-    for path in sorted(archives, key=lambda item: item.name.casefold()):
+    archives = (
+        archive_paths
+        if archive_paths is not None
+        else sorted(
+            (
+                path
+                for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
+                if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
+            ),
+            key=lambda item: item.name.casefold(),
+        )
+    )
+    for path in archives:
         level = path.name.split("_", 1)[0]
-        raw = inflate_aya_bytes(read_held_archive(path))
+        arc_raw = held_bytes[path] if held_bytes is not None and path in held_bytes else read_held_archive(path)
+        raw = inflate_aya_bytes(arc_raw)
         for chunk in parse_top_level_chunks(raw):
             if chunk.tag != "MESH":
                 continue
@@ -1425,27 +1470,38 @@ def _verify_index(
     data_root: Path,
     index_path: Path,
     selected_paths: list[Path],
+    held_bytes: dict[Path, bytes] | None = None,
 ) -> dict[str, object]:
     index_raw = read_held_archive(index_path)
     lines = index_raw.decode("utf-8").splitlines()
     if not lines:
         raise ValueError("mirror index is empty")
     header = json.loads(lines[0])
+    if not isinstance(header, dict):
+        raise ValueError("mirror index header must be a JSON object")
     rows = [json.loads(line) for line in lines[1:] if line.strip()]
     if header.get("schema") != INDEX_SCHEMA:
         raise ValueError(f"unsupported mirror index schema: {header.get('schema')!r}")
     by_path: dict[str, dict[str, object]] = {}
     for row in rows:
-        key = str(row["sourcePath"]).replace("\\", "/").casefold()
+        if not isinstance(row, dict):
+            raise ValueError("mirror index row must be a JSON object")
+        source_path = row.get("sourcePath")
+        if not isinstance(source_path, str):
+            raise ValueError("mirror index row missing string sourcePath")
+        key = source_path.replace("\\", "/").casefold()
         if key in by_path:
-            raise ValueError(f"mirror index repeats a source path: {row['sourcePath']}")
+            raise ValueError(f"mirror index repeats a source path: {source_path}")
         by_path[key] = row
     for path in selected_paths:
         relative = path.relative_to(data_root).as_posix()
         row = by_path.get(relative.casefold())
         if row is None:
             raise ValueError(f"input is absent from mirror index: {relative}")
-        actual = _sha256(path)
+        if held_bytes is not None and path in held_bytes:
+            actual = hashlib.sha256(held_bytes[path]).hexdigest()
+        else:
+            actual = _sha256(path)
         if actual != row.get("sourceSha256"):
             raise ValueError(f"input hash disagrees with mirror index: {relative}")
     return {
@@ -1484,13 +1540,6 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
         (p for p in mesh_root.glob("*.msh.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
         key=lambda item: item.name.casefold(),
     )
-    outcomes = [_mesh_record(path, source_root=data_root, source_context="loose-mesh") for path in mesh_paths]
-    mesh_records = [record for record, _mesh in outcomes]
-    parsed = [(record, mesh) for record, mesh in outcomes if mesh is not None]
-    parsed_records = [record for record, _mesh in parsed]
-    membership = _level_mesh_membership(resource_root, parsed)
-    calls = _animation_calls(script_root)
-    world_instances = _world_instance_join(data_root, parsed, membership, calls)
     scripts = sorted(
         (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
         key=lambda item: item.as_posix().casefold(),
@@ -1503,14 +1552,36 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
         ),
         key=lambda item: item.name.casefold(),
     )
+    selected_paths = [*mesh_paths, *numeric_archives, *scripts, physics_path]
+    # Read every input once via no-follow held descriptor and verify against mirror_index before parsing.
+    held_bytes = {path: read_held_archive(path) for path in selected_paths}
     verification = (
         _verify_index(
             data_root,
             mirror_index,
-            [*mesh_paths, *numeric_archives, *scripts, physics_path],
+            selected_paths,
+            held_bytes=held_bytes,
         )
         if mirror_index is not None
         else None
+    )
+    outcomes = [
+        _mesh_record(path, source_root=data_root, source_context="loose-mesh", source_bytes=held_bytes[path])
+        for path in mesh_paths
+    ]
+    mesh_records = [record for record, _mesh in outcomes]
+    parsed = [(record, mesh) for record, mesh in outcomes if mesh is not None]
+    parsed_records = [record for record, _mesh in parsed]
+    membership = _level_mesh_membership(resource_root, parsed, held_bytes=held_bytes, archive_paths=numeric_archives)
+    calls = _animation_calls(script_root, held_bytes=held_bytes, script_paths=scripts)
+    world_instances = _world_instance_join(
+        data_root,
+        parsed,
+        membership,
+        calls,
+        held_bytes=held_bytes,
+        archive_paths=numeric_archives,
+        script_paths=scripts,
     )
     a_frames = collections.Counter(
         str(part.anim_frames) for _record, mesh in parsed for part in mesh.file_parts()

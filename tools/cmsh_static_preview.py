@@ -1637,6 +1637,8 @@ def emit_mtl(mesh: ParsedMesh) -> bytes:
                     append_line(f"# texr {position} {semantic} sentinel")
                     continue
                 texture_name = mesh.textures[raw_u32].name
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in texture_name):
+                    raise CmshProfileError("OBJ rejection", 0, "TEXB texture name contains control characters")
                 append_line(f"# texr {position} {semantic} {texture_name}")
                 if position == 0:
                     base_name = texture_name
@@ -1932,20 +1934,31 @@ def build_rigid_transform_tracks(mesh: ParsedMesh) -> dict[str, object]:
     for frame in range(virtual_frames):
         for index in range(len(mesh.parts)):
             rows, position = composed[frame][index]
+            if not (
+                all(math.isfinite(rows[i][j]) for i in range(3) for j in range(3))
+                and all(math.isfinite(coord) for coord in position)
+            ):
+                raise CmshProfileError("OBJ rejection", 0, "composed rigid transform is non-finite")
             stored_positions = cached_positions[index]
             stored_orientations = cached_orientations[index]
             if stored_positions:
                 stored = stored_positions[min(frame, len(stored_positions) - 1)]
-                worst_position = max(
-                    worst_position, max(abs(a - b) for a, b in zip(position, stored))
-                )
+                pos_deltas = [abs(a - b) for a, b in zip(position, stored)]
+                if not all(math.isfinite(delta) for delta in pos_deltas):
+                    raise CmshProfileError("OBJ rejection", 0, "CPOS/CORI cache disagrees with the composed track")
+                worst_position = max(worst_position, max(pos_deltas))
             if stored_orientations:
                 stored_rows = stored_orientations[min(frame, len(stored_orientations) - 1)]
-                worst_orientation = max(
-                    worst_orientation,
-                    max(abs(rows[i][j] - stored_rows[i][j]) for i in range(3) for j in range(3)),
-                )
-    if worst_orientation > MAX_CACHED_ORIENTATION_DELTA or worst_position > MAX_CACHED_POSITION_DELTA:
+                ori_deltas = [abs(rows[i][j] - stored_rows[i][j]) for i in range(3) for j in range(3)]
+                if not all(math.isfinite(delta) for delta in ori_deltas):
+                    raise CmshProfileError("OBJ rejection", 0, "CPOS/CORI cache disagrees with the composed track")
+                worst_orientation = max(worst_orientation, max(ori_deltas))
+    if (
+        not math.isfinite(worst_orientation)
+        or not math.isfinite(worst_position)
+        or worst_orientation > MAX_CACHED_ORIENTATION_DELTA
+        or worst_position > MAX_CACHED_POSITION_DELTA
+    ):
         raise CmshProfileError("OBJ rejection", 0, "CPOS/CORI cache disagrees with the composed track")
 
     # The emitted OBJ places every part by its CMSP base transform, so the rest
@@ -1954,11 +1967,13 @@ def build_rigid_transform_tracks(mesh: ParsedMesh) -> dict[str, object]:
     # frame does not, and must not reach here.
     for index, part in enumerate(mesh.parts):
         rows, position = composed[0][index]
+        ori_deltas = [abs(rows[i][j] - part.transform.rows[i][j]) for i in range(3) for j in range(3)]
+        pos_deltas = [abs(a - b) for a, b in zip(position, part.transform.position)]
         if (
-            max(abs(rows[i][j] - part.transform.rows[i][j]) for i in range(3) for j in range(3))
-            > MAX_CACHED_ORIENTATION_DELTA
-            or max(abs(a - b) for a, b in zip(position, part.transform.position))
-            > MAX_CACHED_POSITION_DELTA
+            not all(math.isfinite(delta) for delta in ori_deltas)
+            or not all(math.isfinite(delta) for delta in pos_deltas)
+            or max(ori_deltas) > MAX_CACHED_ORIENTATION_DELTA
+            or max(pos_deltas) > MAX_CACHED_POSITION_DELTA
         ):
             raise CmshProfileError("OBJ rejection", 0, "rest pose is not virtual frame 0")
 
@@ -2247,6 +2262,7 @@ def publish_anonymous_previews(
         if len(candidates) > 256:
             raise CmshProfileError("limit exceeded", 0, "candidate count")
         aggregate_bytes = 0
+        preflight_metadata: dict[Path, os.stat_result] = {}
         for source in candidates:
             metadata = os.lstat(source)
             if _has_reparse_point(source) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -2256,6 +2272,7 @@ def publish_anonymous_previews(
             aggregate_bytes += metadata.st_size
             if aggregate_bytes > MAX_AGGREGATE_SOURCE:
                 raise CmshProfileError("limit exceeded", 0, "aggregate candidate source bytes")
+            preflight_metadata[source] = metadata
     except OSError as error:
         raise CmshProfileError("invalid framing", 0, "local preflight") from error
 
@@ -2269,44 +2286,53 @@ def publish_anonymous_previews(
     published: list[Path] = []
     try:
         with SecuredOutputRoot(output_directory, protected_sources=[input_directory, *candidates]) as secured:
-            for ordinal, source in enumerate(candidates, 1):
-                metadata = os.lstat(source)
-                if _has_reparse_point(source) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                    raise CmshProfileError("invalid framing", 0, "held candidate file")
-                data = _read_candidate_bounded_nofollow(source, metadata)
-                anonymous = f"candidate-{ordinal:04d}"
-                try:
-                    obj = convert_aya_bytes(
-                        data,
-                        include_vertex_attributes=include_vertex_attributes,
-                        include_material_layer_groups=include_material_layer_groups,
-                        hierarchy_frame=hierarchy_frame,
-                    )
-                except CmshProfileError as error:
-                    failures += 1
-                    categories[error.category] += 1
-                    continue
-                with secured.atomic_binary_writer(output_directory / f"{anonymous}.obj") as writer:
-                    writer.write(obj)
-                published.append(output_directory / f"{anonymous}.obj")
-                matches += 1
-            summary = {
-                "schemaVersion": "onslaught-cmsh-static-preview-summary.v0",
-                "matched": matches,
-                "rejected": failures,
-                "categories": dict(sorted(categories.items())),
-            }
-            with secured.atomic_text_writer(output_directory / "summary.json") as writer:
-                json.dump(summary, writer, sort_keys=True, separators=(",", ":"))
-                writer.write("\n")
-    except (CmshProfileError, OSError, UnsafeGeneratedOutputError) as error:
-        for path in published:
             try:
-                metadata = os.lstat(path)
-                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1 and not _has_reparse_point(path):
-                    path.unlink()
-            except OSError:
-                pass
+                for ordinal, source in enumerate(candidates, 1):
+                    metadata = os.lstat(source)
+                    if _has_reparse_point(source) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        raise CmshProfileError("invalid framing", 0, "held candidate file")
+                    pre = preflight_metadata[source]
+                    if (
+                        metadata.st_dev != pre.st_dev
+                        or metadata.st_ino != pre.st_ino
+                        or metadata.st_size != pre.st_size
+                        or metadata.st_mtime_ns != pre.st_mtime_ns
+                    ):
+                        raise CmshProfileError("invalid framing", 0, "candidate changed during bounded read")
+                    data = _read_candidate_bounded_nofollow(source, metadata)
+                    anonymous = f"candidate-{ordinal:04d}"
+                    try:
+                        obj = convert_aya_bytes(
+                            data,
+                            include_vertex_attributes=include_vertex_attributes,
+                            include_material_layer_groups=include_material_layer_groups,
+                            hierarchy_frame=hierarchy_frame,
+                        )
+                    except CmshProfileError as error:
+                        failures += 1
+                        categories[error.category] += 1
+                        continue
+                    with secured.atomic_binary_writer(output_directory / f"{anonymous}.obj") as writer:
+                        writer.write(obj)
+                    published.append(output_directory / f"{anonymous}.obj")
+                    matches += 1
+                summary = {
+                    "schemaVersion": "onslaught-cmsh-static-preview-summary.v0",
+                    "matched": matches,
+                    "rejected": failures,
+                    "categories": dict(sorted(categories.items())),
+                }
+                with secured.atomic_text_writer(output_directory / "summary.json") as writer:
+                    json.dump(summary, writer, sort_keys=True, separators=(",", ":"))
+                    writer.write("\n")
+            except (CmshProfileError, OSError, UnsafeGeneratedOutputError):
+                for path in published:
+                    try:
+                        secured.unlink_published(path)
+                    except (OSError, UnsafeGeneratedOutputError):
+                        pass
+                raise
+    except (CmshProfileError, OSError, UnsafeGeneratedOutputError) as error:
         if isinstance(error, CmshProfileError):
             raise
         raise CmshProfileError("invalid framing", 0, "guarded local publication") from error

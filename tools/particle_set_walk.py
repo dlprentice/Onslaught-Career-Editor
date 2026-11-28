@@ -270,7 +270,7 @@ def _walk(data: bytes, *, collect_descriptors: bool = False) -> tuple[dict, list
         timeline = collections.Counter()
         texture_size = 2
         blend_mode: int | None = None
-        textures: list[dict] = []
+        texture_paths: list[str] = []
         meshes: list[str] = []
         refs: list[dict] = []
         float_refs: list[dict] = []
@@ -314,36 +314,42 @@ def _walk(data: bytes, *, collect_descriptors: bool = False) -> tuple[dict, list
                     raise ParticleSetError(f"{token}: a name a {type_name} does not read")
                 if collect_descriptors:
                     if token == "Texture":
-                        # CPDSimpleSprite/CPDTrail/CPDPMesh constructors initialize mBlendMode = 0
-                        # (onslaught-decomp src/ParticleDescriptor.h, src/ParticleDescriptor.cpp).
-                        textures.append({"path": sval, "blendMode": 0 if blend_mode is None else blend_mode,
-                                         "blendModeExplicit": blend_mode is not None})
+                        texture_paths.append(sval)
                     elif token == "Mesh":
                         meshes.append(sval)
             else:
                 if token in REFERENCE:
                     target_name = line.name()
                     names.append(target_name)
-                    if collect_descriptors and target_name and target_name != "NONE":
-                        refs.append({"token": token, "target": target_name})
                 else:
                     word, rest = line.float_and_name()
                     fval = scan_f(word)
                     names.append(rest)
-                    if collect_descriptors and rest and rest != "NONE":
-                        float_refs.append({"token": token, "value": fval, "target": rest})
                 ival = len(names) - 1
                 if len(names) > WORKSPACE:
                     raise ParticleSetError("more name slots than the reader's workspace")
-                if token in takes:
-                    fixups[ival] = f"{type_name}.{token}"
-                    if type_name == "Timeline" and token in TIMELINE_COUNTED:
-                        timeline[token] += 1
-                        if timeline[token] > TIMELINE_ENTRIES:
-                            raise ParticleSetError(f"{token}: more than a timeline's entries")
+                if token not in takes:
+                    raise ParticleSetError("a name slot no field takes (the reader would write through an unset pointer)")
+                if collect_descriptors:
+                    if token in REFERENCE and target_name and target_name != "NONE":
+                        refs.append({"token": token, "target": target_name})
+                    elif token not in REFERENCE and rest and rest != "NONE":
+                        float_refs.append({"token": token, "value": fval, "target": rest})
+                fixups[ival] = f"{type_name}.{token}"
+                if type_name == "Timeline" and token in TIMELINE_COUNTED:
+                    timeline[token] += 1
+                    if timeline[token] > TIMELINE_ENTRIES:
+                        raise ParticleSetError(f"{token}: more than a timeline's entries")
         if type_name == "SimpleSprite" and texture_size not in SPRITE_TEXTURE_SIZES:
             raise ParticleSetError("a sprite texture size SetUV does not take")
         if collect_descriptors:
+            # Resolve Blend_Mode after reading the full descriptor so Texture before Blend_Mode
+            # stays consistent with descriptor["blendMode"]; constructor default is 0.
+            textures = [
+                {"path": path, "blendMode": 0 if blend_mode is None else blend_mode,
+                 "blendModeExplicit": blend_mode is not None}
+                for path in texture_paths
+            ]
             descriptor_rows.append({
                 "ordinal": number, "offset": type_line.start, "length": desc_end - type_line.start,
                 "type": kind, "typeName": type_name, "name": name, "blendMode": blend_mode,

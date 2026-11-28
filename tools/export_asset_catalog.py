@@ -237,10 +237,13 @@ def _source_metadata(
             if packed_mips_remaining <= 0:
                 return {**status, "status": "notAttempted", "reason": {
                     "category": "selection packed-text mip budget exhausted"}}, None
-            metadata = packed.serialized_texture_metadata(
-                source, platform=str(inspection["platform"]), source_path=logical,
-                archive_sha256=hashlib.sha256(source).hexdigest(),
-                limits=packed.TextureDescriptorLimits(max_total_mips=min(1024, packed_mips_remaining)))
+            try:
+                metadata = packed.serialized_texture_metadata(
+                    source, platform=str(inspection["platform"]), source_path=logical,
+                    archive_sha256=hashlib.sha256(source).hexdigest(),
+                    limits=packed.TextureDescriptorLimits(max_total_mips=min(1024, packed_mips_remaining)))
+            except ValueError as error:
+                raise SourceInspectionError("rejected", str(error)) from error
             # These API coordinates describe an archive only when its caller has
             # verified that envelope. Here the held input is a standalone payload:
             # publish its measured variant, not synthetic archive/frame identities.
@@ -586,35 +589,48 @@ def repo_rel(path: Path, repo_root: Path) -> str:
         return str(path).replace("/", "\\")
 
 
-def protect_catalog_source_locations(out_dir: Path, manifests: tuple[list[dict[str, object]], ...], repo_root: Path) -> None:
-    """Protect declared originals even when optional source inspection is disabled.
+def protect_catalog_source_locations(
+    out_dir: Path,
+    manifests: tuple[list[dict[str, object]], ...],
+    repo_root: Path,
+    *,
+    extra_roots: tuple[Path, ...] = (),
+) -> None:
+    """Protect declared originals and source roots before creating or writing to out_dir.
 
     A dangling/unreadable source is still a catalog disposition, not a reason to
     follow it or fail the whole selection. Compare lexical locations first, then
     any resolvable physical location. Publication itself stays descriptor-bound.
     """
     output = Path(os.path.abspath(out_dir))
-    physical_output = output.resolve(strict=True)
+    output_targets = [output]
+    try:
+        output_targets.append(output.resolve(strict=False))
+    except (OSError, RuntimeError):
+        pass
+    raw_sources: list[Path] = list(extra_roots)
     for manifest in manifests:
         for declaration in manifest:
             raw_source = Path(declaration["input"])
             if not raw_source.is_absolute():
                 raw_source = repo_root / raw_source
-            source = Path(os.path.abspath(raw_source))
-            locations = [source]
-            for candidate in (raw_source, source):
+            raw_sources.append(raw_source)
+    for raw_source in raw_sources:
+        source = Path(os.path.abspath(raw_source))
+        locations = [source]
+        for candidate in (raw_source, source):
+            try:
+                locations.append(candidate.resolve(strict=False))
+            except (OSError, RuntimeError):
+                pass  # The inspection reader owns this unavailable/rejected row.
+        for location in locations:
+            for target in output_targets:
                 try:
-                    locations.append(candidate.resolve(strict=False))
-                except (OSError, RuntimeError):
-                    pass  # The inspection reader owns this unavailable/rejected row.
-            for location in locations:
-                for target in (output, physical_output):
-                    try:
-                        common = os.path.commonpath((os.path.normcase(location), os.path.normcase(target)))
-                    except ValueError:
-                        continue
-                    if common in (os.path.normcase(location), os.path.normcase(target)):
-                        raise UnsafeGeneratedOutputError("output root must not overlap protected source")
+                    common = os.path.commonpath((os.path.normcase(location), os.path.normcase(target)))
+                except ValueError:
+                    continue
+                if common in (os.path.normcase(location), os.path.normcase(target)):
+                    raise UnsafeGeneratedOutputError("output root must not overlap protected source")
 
 
 def bundle_rel(path: Path, bundle_root: Path, label: str) -> str:
@@ -1399,27 +1415,59 @@ def main() -> int:
     if missing_inputs:
         raise SystemExit(f"catalog input does not exist: {missing_inputs[0]}")
 
-    with SecuredOutputRoot(args.out_dir, protected_sources=input_paths) as output:
-        packed_manifest = read_json(input_paths[0])
-        texture_manifest = read_json(input_paths[1])
-        loose_mesh_manifest = read_json(input_paths[2])
-        embedded_mesh_manifest = read_json(input_paths[3])
-        video_manifest = read_json(input_paths[4])
-        language_matrix = read_json(input_paths[5])
+    packed_manifest = read_json(input_paths[0])
+    texture_manifest = read_json(input_paths[1])
+    loose_mesh_manifest = read_json(input_paths[2])
+    embedded_mesh_manifest = read_json(input_paths[3])
+    video_manifest = read_json(input_paths[4])
+    language_matrix = read_json(input_paths[5])
 
-        protect_catalog_source_locations(args.out_dir,
-            (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest,
-             [{"input": str(raw_archive_source if raw_archive_source.is_absolute() else raw_archive_root / raw_archive_source)}]
-             if raw_archive_source is not None and raw_archive_root is not None else []), raw_repo_root)
+    extra_roots: list[Path] = []
+    norm_repo_root = os.path.normcase(os.path.abspath(raw_repo_root))
+    if args.inspect_source_root is not None:
+        insp_root = _absolutize_preserving_traversal(args.inspect_source_root)
+        # Broad --repo-root inspection explicitly permits disjoint bundle output below --repo-root,
+        # while any dedicated source root must stay completely disjoint from --out-dir.
+        if os.path.normcase(os.path.abspath(insp_root)) != norm_repo_root:
+            extra_roots.append(insp_root)
+        elif os.path.normcase(os.path.abspath(args.out_dir)) == norm_repo_root:
+            raise UnsafeGeneratedOutputError("output root must not overlap protected source")
+    if raw_archive_root is not None:
+        arch_root = _absolutize_preserving_traversal(raw_archive_root)
+        if os.path.normcase(os.path.abspath(arch_root)) != norm_repo_root:
+            extra_roots.append(arch_root)
+        elif os.path.normcase(os.path.abspath(args.out_dir)) == norm_repo_root:
+            raise UnsafeGeneratedOutputError("output root must not overlap protected source")
 
-        if archive_source is not None and args.inspect_source_root is not None:
-            for manifest in (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest):
-                for declaration in manifest:
-                    declared = Path(declaration["input"])
-                    if not declared.is_absolute():
-                        declared = raw_repo_root / declared
-                    if Path(os.path.abspath(declared)) == archive_source:
-                        raise SystemExit("the selected archive cannot also be a manifest source inspection")
+    protect_catalog_source_locations(
+        args.out_dir,
+        (
+            texture_manifest,
+            loose_mesh_manifest,
+            embedded_mesh_manifest,
+            [{"input": str(raw_archive_source if raw_archive_source.is_absolute() else raw_archive_root / raw_archive_source)}]
+            if raw_archive_source is not None and raw_archive_root is not None
+            else [],
+        ),
+        raw_repo_root,
+        extra_roots=tuple(extra_roots),
+    )
+
+    if archive_source is not None and args.inspect_source_root is not None:
+        for manifest in (texture_manifest, loose_mesh_manifest, embedded_mesh_manifest):
+            for declaration in manifest:
+                declared = Path(declaration["input"])
+                if not declared.is_absolute():
+                    declared = raw_repo_root / declared
+                if Path(os.path.abspath(declared)) == archive_source:
+                    raise SystemExit("the selected archive cannot also be a manifest source inspection")
+
+    protected_for_root: list[Path] = list(input_paths)
+    for root_dir in extra_roots:
+        if ".." not in root_dir.parts and root_dir.is_dir() and not root_dir.is_symlink():
+            protected_for_root.append(root_dir)
+
+    with SecuredOutputRoot(args.out_dir, protected_sources=tuple(protected_for_root)) as output:
 
         textures = build_texture_catalog(texture_manifest, packed_manifest, repo_root, bundle_root)
         loose_meshes = build_loose_mesh_catalog(loose_mesh_manifest, packed_manifest, repo_root, bundle_root)

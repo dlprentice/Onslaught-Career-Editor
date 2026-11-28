@@ -1219,6 +1219,30 @@ class CatalogSourceInspectionTests(unittest.TestCase):
             with self.subTest(bad_json=bad_json), self.assertRaises(SystemExit):
                 catalog.read_json(bad_json)
 
+    def test_posix_colon_path_records_rejected_and_out_dir_not_created_on_source_overlap(self):
+        # A POSIX path containing ':' passed to serialized_texture_metadata must record 'rejected', not crash.
+        colon_source = self.source("textures/tex:01.bin", b"not-a-dxtx")
+        row = self.row(colon_source)
+        row["source_inspection"] = {"profile": "packed-text", "platform": "PC"}
+        tex_rows = catalog.build_texture_catalog([row], self.packed, self.repo, self.bundle)
+        result = catalog.inspect_catalog_sources(
+            tex_rows, [], [], source_root=self.sources, source_manifests=([row], [], []), repo_root=self.repo
+        )
+        self.assertEqual({"rejected": 1}, result["status_counts"])
+
+        # Output inside a dedicated --inspect-source-root or overlapping a declared source must refuse
+        # BEFORE creating --out-dir.
+        good = self.source("textures/ok.dds", dds(4, 4))
+        nested_bundle = self.sources / "nested_bundle"
+        nested_out = nested_bundle / "asset_catalog"
+        args = self._inspection_cli(good, self.sources)
+        args[args.index("--bundle-root") + 1] = str(nested_bundle)
+        args[args.index("--out-dir") + 1] = str(nested_out)
+        with patch("sys.argv", args), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(UnsafeGeneratedOutputError, "overlap protected source"):
+            catalog.main()
+        self.assertFalse(nested_out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

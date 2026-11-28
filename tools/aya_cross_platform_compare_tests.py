@@ -177,6 +177,32 @@ class AyaCrossPlatformCompareTests(unittest.TestCase):
             self.assertFalse((real_parent / "out-via-sym").exists())
             self.assertFalse((root / "out-via-traversal").exists())
 
+    def test_backslash_zip_name_manifest_parity_empty_pms2_and_held_zip_hash(self) -> None:
+        # 16-byte PMSH(8)/PMS2(0) must raise ValueError instead of being misclassified as named mesh 'PMS2'.
+        empty_pms2 = b"PMSH" + struct.pack("<I", 8) + b"PMS2" + struct.pack("<I", 0)
+        with self.assertRaisesRegex(ValueError, "PMS2"):
+            cross.logical_key("MESH", empty_pms2)
+
+        # Backslash ZIP member paths must yield the exact same canonicalMemberManifestSha256 as forward-slash paths,
+        # and build() must hash/stat the held ZIP stream without calling sha256_file() after closing.
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="aya-cross-bs-") as tmp:
+            root = Path(tmp)
+            pc_dir, zip_fwd = _build_fixture_corpus(root / "fwd")
+            with zipfile.ZipFile(zip_fwd, "r") as zf:
+                xbox_raw = zf.read("data/resources/100_res_XBOX.aya")
+            zip_bs = root / "bs.zip"
+            with zipfile.ZipFile(zip_bs, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("data\\resources\\100_res_XBOX.aya", xbox_raw)
+            with patch.object(cross, "sha256_file", side_effect=AssertionError("should hash held stream")):
+                res_fwd, _d1 = cross.build(pc_dir, zip_fwd)
+                res_bs, _d2 = cross.build(pc_dir, zip_bs)
+            self.assertEqual(
+                res_fwd["sources"]["xbox"]["canonicalMemberManifestSha256"],
+                res_bs["sources"]["xbox"]["canonicalMemberManifestSha256"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -182,9 +182,11 @@ def logical_key(tag: str, payload: bytes) -> tuple[str, str, str]:
             raise ValueError("MESH does not carry the validated PMSH prefix")
         if u32(payload, 4) != len(payload) - 8:
             raise ValueError("MESH PMSH wrapper does not cover its payload")
-        if len(payload) >= 17 and payload[8:12] == b"PMS2":
+        if len(payload) >= 16 and payload[8:12] == b"PMS2":
             if u32(payload, 12) != len(payload) - 16:
                 raise ValueError("MESH PMS2 wrapper does not cover its payload")
+            if len(payload) < 17:
+                raise ValueError("MESH PMS2 payload is empty")
             offset = 16
             method = "PMSH/PMS2:name@0x10"
         else:
@@ -553,126 +555,143 @@ def build(
     xbox_manifest_rows: list[str] = []
     xbox_only_records: list[dict[str, object]] = []
 
-    with _open_regular_nofollow(xbox_zip) as zip_stream, ZipFile(zip_stream) as archive:
-        xbox: dict[str, ZipInfo] = {}
-        for info in archive.infolist():
-            if not info.filename.casefold().endswith("_res_xbox.aya"):
-                continue
-            key = resource_id(info.filename, "_res_xbox.aya")
-            if key in xbox:
-                raise ValueError("duplicate Xbox resource id")
-            xbox[key] = info
+    with _open_regular_nofollow(xbox_zip) as zip_stream:
+        zip_stat_before = os.fstat(zip_stream.fileno())
+        zip_digest = hashlib.sha256()
+        zip_stream.seek(0)
+        for block in iter(lambda: zip_stream.read(4 * 1024 * 1024), b""):
+            zip_digest.update(block)
+        zip_sha256 = zip_digest.hexdigest()
+        zip_length = zip_stat_before.st_size
+        zip_stream.seek(0)
+        with ZipFile(zip_stream) as archive:
+            xbox: dict[str, ZipInfo] = {}
+            for info in archive.infolist():
+                if not info.filename.casefold().endswith("_res_xbox.aya"):
+                    continue
+                key = resource_id(info.filename, "_res_xbox.aya")
+                if key in xbox:
+                    raise ValueError("duplicate Xbox resource id")
+                xbox[key] = info
 
-        # The v3 output has an explicit Xbox-only record surface but no
-        # symmetric PC-only record surface. Refuse that unsupported shape
-        # instead of publishing an incomplete PC manifest or byte total.
-        if set(pc) - set(xbox):
-            raise ValueError("PC-only resources are not supported by census v3")
+            # The v3 output has an explicit Xbox-only record surface but no
+            # symmetric PC-only record surface. Refuse that unsupported shape
+            # instead of publishing an incomplete PC manifest or byte total.
+            if set(pc) - set(xbox):
+                raise ValueError("PC-only resources are not supported by census v3")
 
-        shared = sorted(set(pc) & set(xbox))
-        for key in shared:
-            pc_source = aya.read_held_archive(pc[key])
-            pc_archive, _pc_raw, pc_chunks = inspect_archive(
-                source=pc_source,
-                envelope="pc-chunked-zlib",
-                stored_length=len(pc_source),
-                stored_sha256=sha256_bytes(pc_source),
-            )
-            xbox_source = read_zip_member(archive, xbox[key])
-            xbox_archive, _xbox_raw, xbox_chunks = inspect_archive(
-                source=xbox_source,
-                envelope="raw-tag-stream",
-                stored_length=len(xbox_source),
-                stored_sha256=sha256_bytes(xbox_source),
-            )
-            xbox_archive["zipCrc32"] = f"{xbox[key].CRC:08x}"
-            xbox_archive["zipCompressionMethod"] = xbox[key].compress_type
-            xbox_archive["zipCompressedLength"] = xbox[key].compress_size
-            pair, rows, tag_rows = compare_pair(
-                key, pc_archive, pc_chunks, xbox_archive, xbox_chunks
-            )
-            pairs.append(pair)
-            geometry.extend(rows)
-            for tag, counts in tag_rows.items():
-                aggregate[tag].update(counts)
-            pc_manifest_rows.append(
-                "\t".join(
-                    (
-                        key,
-                        pc[key].name.casefold(),
-                        str(pc_archive["storedLength"]),
-                        str(pc_archive["storedSha256"]),
-                        str(pc_archive["rawLength"]),
-                        str(pc_archive["rawSha256"]),
-                        str(pc_archive["memberCount"]),
-                        str(pc_archive["chunkCount"]),
-                        str(pc_archive["geometrySha256"]),
+            shared = sorted(set(pc) & set(xbox))
+            for key in shared:
+                pc_source = aya.read_held_archive(pc[key])
+                pc_archive, _pc_raw, pc_chunks = inspect_archive(
+                    source=pc_source,
+                    envelope="pc-chunked-zlib",
+                    stored_length=len(pc_source),
+                    stored_sha256=sha256_bytes(pc_source),
+                )
+                xbox_source = read_zip_member(archive, xbox[key])
+                xbox_archive, _xbox_raw, xbox_chunks = inspect_archive(
+                    source=xbox_source,
+                    envelope="raw-tag-stream",
+                    stored_length=len(xbox_source),
+                    stored_sha256=sha256_bytes(xbox_source),
+                )
+                xbox_archive["zipCrc32"] = f"{xbox[key].CRC:08x}"
+                xbox_archive["zipCompressionMethod"] = xbox[key].compress_type
+                xbox_archive["zipCompressedLength"] = xbox[key].compress_size
+                pair, rows, tag_rows = compare_pair(
+                    key, pc_archive, pc_chunks, xbox_archive, xbox_chunks
+                )
+                pairs.append(pair)
+                geometry.extend(rows)
+                for tag, counts in tag_rows.items():
+                    aggregate[tag].update(counts)
+                pc_manifest_rows.append(
+                    "\t".join(
+                        (
+                            key,
+                            pc[key].name.casefold(),
+                            str(pc_archive["storedLength"]),
+                            str(pc_archive["storedSha256"]),
+                            str(pc_archive["rawLength"]),
+                            str(pc_archive["rawSha256"]),
+                            str(pc_archive["memberCount"]),
+                            str(pc_archive["chunkCount"]),
+                            str(pc_archive["geometrySha256"]),
+                        )
                     )
                 )
-            )
-            # The Xbox manifest intentionally binds central-directory compressed
-            # length and CRC plus raw identity/geometry.  The whole-ZIP hash and
-            # method histogram below bind the surrounding container separately.
-            xbox_manifest_rows.append(
-                "\t".join(
-                    (
-                        key,
-                        Path(xbox[key].filename).name.casefold(),
-                        str(xbox_archive["zipCompressedLength"]),
-                        str(xbox_archive["rawLength"]),
-                        str(xbox_archive["rawSha256"]),
-                        str(xbox_archive["zipCrc32"]),
-                        str(xbox_archive["chunkCount"]),
-                        str(xbox_archive["geometrySha256"]),
-                    )
-                )
-            )
-
-        for key in sorted(set(xbox) - set(pc)):
-            source = read_zip_member(archive, xbox[key])
-            record, _raw, chunks = inspect_archive(
-                source=source,
-                envelope="raw-tag-stream",
-                stored_length=len(source),
-                stored_sha256=sha256_bytes(source),
-            )
-            record["resourceId"] = key
-            record["zipCrc32"] = f"{xbox[key].CRC:08x}"
-            record["zipCompressionMethod"] = xbox[key].compress_type
-            record["zipCompressedLength"] = xbox[key].compress_size
-            xbox_only_records.append(record)
-            xbox_manifest_rows.append(
-                "\t".join(
-                    (
-                        key,
-                        Path(xbox[key].filename).name.casefold(),
-                        str(record["zipCompressedLength"]),
-                        str(record["rawLength"]),
-                        str(record["rawSha256"]),
-                        str(record["zipCrc32"]),
-                        str(record["chunkCount"]),
-                        str(record["geometrySha256"]),
-                    )
-                )
-            )
-            for chunk in chunks:
-                geometry.append(
-                    geometry_join_row(
-                        key,
-                        "XBOX",
-                        record,
-                        chunk,
-                        None,
-                        "xbox-only-resource",
-                        False,
-                        False,
+                # The Xbox manifest intentionally binds central-directory compressed
+                # length and CRC plus raw identity/geometry.  The whole-ZIP hash and
+                # method histogram below bind the surrounding container separately.
+                xbox_manifest_rows.append(
+                    "\t".join(
+                        (
+                            key,
+                            xbox[key].filename.replace("\\", "/").rsplit("/", 1)[-1].casefold(),
+                            str(xbox_archive["zipCompressedLength"]),
+                            str(xbox_archive["rawLength"]),
+                            str(xbox_archive["rawSha256"]),
+                            str(xbox_archive["zipCrc32"]),
+                            str(xbox_archive["chunkCount"]),
+                            str(xbox_archive["geometrySha256"]),
+                        )
                     )
                 )
 
-        zip_method_counts = dict(
-            sorted(Counter(str(info.compress_type) for info in xbox.values()).items())
-        )
-        zip_compressed_resource_bytes = sum(info.compress_size for info in xbox.values())
+            for key in sorted(set(xbox) - set(pc)):
+                source = read_zip_member(archive, xbox[key])
+                record, _raw, chunks = inspect_archive(
+                    source=source,
+                    envelope="raw-tag-stream",
+                    stored_length=len(source),
+                    stored_sha256=sha256_bytes(source),
+                )
+                record["resourceId"] = key
+                record["zipCrc32"] = f"{xbox[key].CRC:08x}"
+                record["zipCompressionMethod"] = xbox[key].compress_type
+                record["zipCompressedLength"] = xbox[key].compress_size
+                xbox_only_records.append(record)
+                xbox_manifest_rows.append(
+                    "\t".join(
+                        (
+                            key,
+                            xbox[key].filename.replace("\\", "/").rsplit("/", 1)[-1].casefold(),
+                            str(record["zipCompressedLength"]),
+                            str(record["rawLength"]),
+                            str(record["rawSha256"]),
+                            str(record["zipCrc32"]),
+                            str(record["chunkCount"]),
+                            str(record["geometrySha256"]),
+                        )
+                    )
+                )
+                for chunk in chunks:
+                    geometry.append(
+                        geometry_join_row(
+                            key,
+                            "XBOX",
+                            record,
+                            chunk,
+                            None,
+                            "xbox-only-resource",
+                            False,
+                            False,
+                        )
+                    )
+
+            zip_method_counts = dict(
+                sorted(Counter(str(info.compress_type) for info in xbox.values()).items())
+            )
+            zip_compressed_resource_bytes = sum(info.compress_size for info in xbox.values())
+        zip_stat_after = os.fstat(zip_stream.fileno())
+        if (
+            zip_stat_before.st_dev != zip_stat_after.st_dev
+            or zip_stat_before.st_ino != zip_stat_after.st_ino
+            or zip_stat_before.st_size != zip_stat_after.st_size
+            or zip_stat_before.st_mtime_ns != zip_stat_after.st_mtime_ns
+        ):
+            raise ValueError("Xbox ZIP changed while reading")
 
     divergent = [pair for pair in pairs if not pair["comparison"]["tagSequenceEqual"]]
     tag_equal_text_mesh_different = [
@@ -734,8 +753,8 @@ def build(
             "xbox": {
                 "archiveCount": len(xbox_manifest_rows),
                 "envelope": "raw-tag-stream",
-                "zipLength": xbox_zip.stat().st_size,
-                "zipSha256": sha256_file(xbox_zip),
+                "zipLength": zip_length,
+                "zipSha256": zip_sha256,
                 "canonicalMemberManifestSha256": canonical_sha256(
                     sorted(xbox_manifest_rows)
                 ),

@@ -275,6 +275,31 @@ class TablesTests(unittest.TestCase):
         self.assertEqual(psw.LINE_BUFFER, 999)
         self.assertEqual(psw.WORKSPACE, 10_000)
 
+    def test_texture_before_blend_mode_and_disallowed_ref_with_emitter_stale_slot(self):
+        # Texture appearing before Blend_Mode must resolve to the descriptor's final Blend_Mode.
+        tex_first = (1, "OrderTest", [r"Texture C:\dev\Onslaught2\data\textures\spark.tga", "Blend_Mode 2"])
+        res = psw.walk_descriptors(particle_set(tex_first))
+        desc = res["descriptors"][0]
+        self.assertEqual(desc["blendMode"], 2)
+        self.assertEqual(desc["textures"], [{
+            "path": r"C:\dev\Onslaught2\data\textures\spark.tga",
+            "blendMode": 2,
+            "blendModeExplicit": True,
+        }])
+        # Disallowed FLOAT_REFERENCE/REFERENCE on descriptor 1 must NOT be masked by Emitter.Velocity_Randomness on descriptor 2.
+        bad_pair = particle_set(
+            (1, "SpriteBad", ["Emit_Per_Turn 2.0 EvilFunc"]),
+            (2, "MaskEmitter", ["Velocity_Randomness 0.1"]),
+        )
+        with self.assertRaisesRegex(psw.ParticleSetError, "a name slot no field takes"):
+            psw.walk_descriptors(bad_pair)
+        bad_ref_pair = particle_set(
+            (1, "SpriteBadRef", ["Impact_Spawnee EvilTarget"]),
+            (2, "MaskEmitter", ["Velocity_Randomness 0.1"]),
+        )
+        with self.assertRaisesRegex(psw.ParticleSetError, "a name slot no field takes"):
+            psw.walk_descriptors(bad_ref_pair)
+
 
 if __name__ == "__main__":
     unittest.main()

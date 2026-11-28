@@ -154,9 +154,13 @@ class WalkTests(unittest.TestCase):
     def test_stream_skip_oob_and_parent_cycle_are_refused(self):
         slots = collections.defaultdict(collections.Counter)
         overlong = walker.Stream(b"TEST" + struct.pack("<I", 99), slots)
-        overlong.header("test")
         with self.assertRaises(walker.GrammarError):
-            overlong.skip()
+            overlong.header("test")
+        skip_stream = walker.Stream(b"TEST" + struct.pack("<I", 0), slots)
+        skip_stream.header("test")
+        skip_stream.size = 99
+        with self.assertRaises(walker.GrammarError):
+            skip_stream.skip()
         with self.assertRaises(walker.GrammarError):
             walker.Stream(b"abc", slots).take(-1)
         cycle_parts = [
@@ -215,6 +219,35 @@ class WalkTests(unittest.TestCase):
                 err = io.StringIO()
                 with self.subTest(bad_game=bad_game), contextlib.redirect_stderr(err):
                     self.assertEqual(2, walker.main(["--game", str(bad_game)]))
+
+    def test_corrupt_leaf_and_container_chunk_sizes_are_refused(self):
+        base = mesh()
+        # Overwriting CMSH size to 0xFFFFFFFF must be refused.
+        bad_cmsh = bytearray(base)
+        struct.pack_into("<I", bad_cmsh, 4, 0xFFFFFFFF)
+        with self.assertRaises(walker.GrammarError):
+            self.walk(bytes(bad_cmsh))
+        # Overwriting CMST size to 0xFFFFFFFF must be refused.
+        cmst_off = base.index(b"CMST")
+        bad_cmst = bytearray(base)
+        struct.pack_into("<I", bad_cmst, cmst_off + 4, 0xFFFFFFFF)
+        with self.assertRaises(walker.GrammarError):
+            self.walk(bytes(bad_cmst))
+        # Overwriting MESP container size to 0 must be refused.
+        mesp_off = base.index(b"MESP")
+        bad_mesp = bytearray(base)
+        struct.pack_into("<I", bad_mesp, mesp_off + 4, 0)
+        with self.assertRaises(walker.GrammarError):
+            self.walk(bytes(bad_mesp))
+        # Unconsumed trailing bytes inside a leaf chunk (e.g. CMST with extra 4 bytes) must be refused.
+        extra_cmst = (
+            chunk("CMSH", record(walker.MESH_RECORD, {0x15C: 1}))
+            + chunk("CMST", b"\x00\x00\x00\x00")
+            + part()
+            + box()
+        )
+        with self.assertRaisesRegex(walker.GrammarError, "consumed 0 of 4"):
+            self.walk(extra_cmst)
 
 
 if __name__ == "__main__":

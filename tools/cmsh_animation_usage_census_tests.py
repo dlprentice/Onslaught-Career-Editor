@@ -1279,5 +1279,74 @@ class ShippedAnimationUsageCensusTests(unittest.TestCase):
         )
 
 
+class CensusSecurityAndPhysicsRegressionTests(unittest.TestCase):
+    def test_based_on_after_explicit_behaviour_does_not_overwrite(self) -> None:
+        def stmt(kind: int, name: str, fields: list[tuple[int, bytes]]) -> bytes:
+            body = bytearray(name.encode("ascii") + b"\0")
+            for idx, (fid, val) in enumerate(fields):
+                body += struct.pack("<II", fid, len(val)) + val
+                body += struct.pack("<i", -1 if idx + 1 == len(fields) else 0)
+            return struct.pack("<II", kind, len(body)) + bytes(body)
+
+        data = (
+            struct.pack("<H", 18)
+            + stmt(1, "ParentUnit", [(8, struct.pack("<I", 2)), (9, b"parent.msh\0")])
+            # Explicit behaviour 5 BEFORE basedOn(39) "ParentUnit": explicit behaviour must win!
+            + stmt(1, "ChildUnit", [(8, struct.pack("<I", 5)), (39, b"ParentUnit\0"), (9, b"child.msh\0")])
+            + struct.pack("<i", -1)
+        )
+        parsed = census._physics_mesh_definitions(data)
+        by_def = {row["definition"]: row for row in parsed["unitDefinitions"]}
+        self.assertEqual(by_def["ParentUnit"]["behaviorSerializedType"], 2)
+        self.assertEqual(by_def["ChildUnit"]["behaviorSerializedType"], 5)
+
+    def test_verify_index_rejects_non_object_json_lines_and_build_census_reads_once(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            (data_root / "resources" / "meshes").mkdir(parents=True)
+            (data_root / "MissionScripts").mkdir(parents=True)
+            physics_bytes = struct.pack("<H", 18) + struct.pack("<i", -1)
+            phys = data_root / "default physics.dat"
+            phys.write_bytes(physics_bytes)
+            script = data_root / "MissionScripts" / "test.msl"
+            script.write_text("// empty\n", encoding="utf-8")
+
+            # Non-object header and non-object row must raise ValueError cleanly (never AttributeError/TypeError).
+            for bad_name, content in (
+                ("bad_header.jsonl", "[1, 2, 3]\n"),
+                ("bad_row.jsonl", json.dumps({"schema": census.INDEX_SCHEMA}) + "\n123\n"),
+                ("bad_path.jsonl", json.dumps({"schema": census.INDEX_SCHEMA}) + "\n" + json.dumps({"sourcePath": 42}) + "\n"),
+            ):
+                idx = root / bad_name
+                idx.write_text(content, encoding="utf-8")
+                with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
+                    census._verify_index(data_root, idx, [phys])
+
+            # Valid mirror index: build_census must read each input file ONCE and verify BEFORE parsing.
+            good_idx = root / "good.jsonl"
+            lines = [
+                json.dumps({"schema": census.INDEX_SCHEMA}),
+                json.dumps({"sourcePath": "default physics.dat", "sourceSha256": hashlib.sha256(physics_bytes).hexdigest()}),
+                json.dumps({"sourcePath": "MissionScripts/test.msl", "sourceSha256": hashlib.sha256(script.read_bytes()).hexdigest()}),
+            ]
+            good_idx.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            orig_read = census.read_held_archive
+            read_counts: collections.Counter[Path] = collections.Counter()
+
+            def spy_read(path: Path) -> bytes:
+                read_counts[Path(path)] += 1
+                return orig_read(path)
+
+            with patch.object(census, "read_held_archive", side_effect=spy_read):
+                report = census.build_census(data_root, mirror_index=good_idx)
+            self.assertEqual(report["inputVerification"]["verifiedFiles"], 2)
+            self.assertEqual(read_counts[phys], 1)
+            self.assertEqual(read_counts[script], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

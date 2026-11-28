@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import hashlib
 import os
 import stat
@@ -66,20 +67,58 @@ class Stream:
 
     def __init__(self, data: bytes, slots: dict[str, collections.Counter]):
         self.data, self.pos, self.size, self.used, self.slots = data, 0, 0, 0, slots
+        self.ends: list[int] = [len(data)]
         self.meshes: list[list[dict]] = []  # each mesh's parts' animation lanes, in part order
 
-    def header(self, slot: str) -> str:
-        if self.pos + 8 > len(self.data):
+    def finish_leaf(self) -> None:
+        if self.used != self.size:
+            raise GrammarError(f"leaf chunk consumed {self.used} of {self.size} declared bytes at offset {self.pos}")
+
+    def _read_header(self, slot: str) -> tuple[str, int]:
+        self.finish_leaf()
+        limit = self.ends[-1]
+        if self.pos + 8 > limit:
             raise GrammarError(f"stream ends before the {slot} header")
         tag = self.data[self.pos:self.pos + 4].decode("latin-1")
-        (self.size,) = struct.unpack_from("<I", self.data, self.pos + 4)
+        (size,) = struct.unpack_from("<I", self.data, self.pos + 4)
         self.pos += 8
-        self.used = 0
+        if self.pos + size > limit:
+            raise GrammarError(f"{slot} chunk size {size} runs past enclosing bound {limit} at offset {self.pos - 8}")
         self.slots[slot][tag] += 1
+        return tag, size
+
+    def header(self, slot: str) -> str:
+        tag, size = self._read_header(slot)
+        self.size = size
+        self.used = 0
         return tag
 
+    @contextlib.contextmanager
+    def container(self, slot: str):
+        tag, size = self._read_header(slot)
+        end = self.pos + size
+        self.size = 0
+        self.used = 0
+        self.ends.append(end)
+        try:
+            yield tag
+            self.finish_leaf()
+            if self.pos != end:
+                raise GrammarError(f"{slot} container ends at byte {self.pos}, declared end is {end}")
+        finally:
+            self.ends.pop()
+
+    def take_prefix(self, count: int) -> bytes:
+        self.finish_leaf()
+        limit = self.ends[-1]
+        if count < 0 or self.pos + count > limit:
+            raise GrammarError(f"read of {count} prefix bytes runs past container bound {limit} at offset {self.pos}")
+        chunk = self.data[self.pos:self.pos + count]
+        self.pos += count
+        return chunk
+
     def take(self, count: int) -> bytes:
-        if count < 0 or self.used + count > self.size or self.pos + count > len(self.data):
+        if count < 0 or self.used + count > self.size or self.pos + count > self.ends[-1]:
             raise GrammarError(f"read of {count} bytes runs past the chunk at offset {self.pos}")
         self.used += count
         chunk = self.data[self.pos:self.pos + count]
@@ -88,7 +127,7 @@ class Stream:
 
     def skip(self) -> None:
         remaining = self.size - self.used
-        if remaining < 0 or self.pos + remaining > len(self.data):
+        if remaining < 0 or self.pos + remaining > self.ends[-1]:
             raise GrammarError(f"skip of {remaining} bytes runs past the stream at offset {self.pos}")
         self.pos += remaining
         self.used = self.size
@@ -121,18 +160,26 @@ def walk_mesh(s: Stream, depth: int = 0) -> None:
         frames = i32(records, 36 * t + 8)
         if frames < 0:
             raise GrammarError(f"negative texture frame count {frames}")
-        s.header("texture wrapper")
-        s.header("texture lanes")
-        s.take(4 * 5 * frames + 128)
+        with s.container("texture wrapper"):
+            s.header("texture lanes")
+            s.take(4 * 5 * frames + 128)
     for _ in range(parts):
         walk_part(s)
     if sequences > 0:
-        s.header("sequences")
-        table = s.take(12 * sequences)
-        for q in range(sequences):
-            if i32(table, 12 * q):
+        with s.container("sequences"):
+            table = s.take_prefix(12 * sequences)
+            cameras = sum(1 for q in range(sequences) if i32(table, 12 * q))
+            if s.pos == s.ends[-1]:
+                # Camera chunks follow the sequences chunk as siblings.
+                inside_cameras = 0
+            else:
+                inside_cameras = cameras
+            for _ in range(inside_cameras):
                 s.header("sequence camera")
                 s.take(4)
+        for _ in range(cameras - inside_cameras):
+            s.header("sequence camera")
+            s.take(4)
     if modes > 0:
         s.header("animation modes")
         s.take(36 * modes)
@@ -148,149 +195,153 @@ def walk_mesh(s: Stream, depth: int = 0) -> None:
     if chained:
         # A loose mesh's next-in-chain is a direct PMS2 child; a mesh carried inside a resource archive wraps it as the
         # resource record does, PMSH holding PMS2 with the 309-byte reference header in front of the mesh.
-        if s.header("chained mesh") == "PMSH":
-            s.header("chained reference")
-            if b"\0" not in s.take(MESH_REFERENCE)[:MESH_NAME]:
-                raise GrammarError("the chained reference's name has no terminator")
-        walk_mesh(s, depth + 1)
+        with s.container("chained mesh") as chain_tag:
+            if chain_tag == "PMSH":
+                with s.container("chained reference"):
+                    if b"\0" not in s.take_prefix(MESH_REFERENCE)[:MESH_NAME]:
+                        raise GrammarError("the chained reference's name has no terminator")
+                    walk_mesh(s, depth + 1)
+            else:
+                walk_mesh(s, depth + 1)
 
 
 def walk_box(s: Stream, owner: str) -> None:
-    s.header(f"{owner} box wrapper")
-    s.header(f"{owner} box")
-    s.take(40)
+    with s.container(f"{owner} box wrapper"):
+        s.header(f"{owner} box")
+        s.take(40)
 
 
 def walk_part(s: Stream) -> None:
-    s.header("part wrapper")
-    s.header("part")
-    part = s.take(s.size)
-    if len(part) < PART_RECORD:
-        raise GrammarError(f"part record of {len(part)} bytes")
-    f = lambda offset: i32(part, offset)
-    dvertices, pvertices, triangles, aframes, vframes, hframes, bones = (f(o) for o in range(0xA8, 0xC4, 4))
-    lanes = {"vframes": vframes, "cached": f(0x118), "parent": None}
-    s.meshes[-1].append(lanes)
-    if dvertices > 0:
-        s.header("dvertices")
-        s.take(i32(s.take(4), 0) * dvertices)
-    if triangles > 0:
-        s.header("triangles")
-        s.take(12 * triangles)
-    if pvertices > 0:
-        s.header("pvertices")
-        s.take(16 * pvertices * aframes)
-    if f(0x90) > 0:
-        s.header("children")
-        s.take(4 * f(0x90))
-    if f(0x98):
-        s.header("parent")
-        lanes["parent"] = i32(s.take(4), 0)
-    if f(0x9C):
-        s.header("chain next")
-        s.take(4)
-    walk_box(s, "part")
-    if vframes > 0:
-        s.header("virtual frame map")
-        lanes["map"] = s.take(vframes)
-    if hframes > 0:
-        if f(0x10C):
-            if s.header("frame orientations") != "HORI":
-                raise GrammarError("the frame-orientation slot is not HORI")
-            lanes["orientations"] = floats(s.take(48 * hframes))
-        if f(0xC8):
-            s.header("frame positions")
-            lanes["positions"] = floats(s.take(16 * hframes))
-        if f(0xCC):
-            s.header("frame fields of view")
-            s.take(4 * hframes)
-    if bones > 0:
-        s.header("bones")
-        s.take(4 * bones)
-        if f(0xD4):
-            s.header("bone weights")
-            s.take(4 * bones * pvertices)
-        if f(0xD8):
-            s.header("bone slots")
-            s.take(12 * pvertices)
-    if f(0x100):
-        walk_grid(s)
-    if f(0x104):
-        s.header("cached positions")
-        lanes["cached positions"] = floats(s.take(16 * f(0x118)))
-    if f(0x108):
-        if s.header("cached orientations") != "CORI":
-            raise GrammarError("the cached-orientation slot is not CORI")
-        lanes["cached orientations"] = floats(s.take(48 * f(0x118)))
-    if f(0x124):
-        s.header("reference")
-        s.take(4)
-    walk_vertex_buffer(s)
+    with s.container("part wrapper"):
+        s.header("part")
+        part = s.take(s.size)
+        if len(part) < PART_RECORD:
+            raise GrammarError(f"part record of {len(part)} bytes")
+        f = lambda offset: i32(part, offset)
+        dvertices, pvertices, triangles, aframes, vframes, hframes, bones = (f(o) for o in range(0xA8, 0xC4, 4))
+        lanes = {"vframes": vframes, "cached": f(0x118), "parent": None}
+        s.meshes[-1].append(lanes)
+        if dvertices > 0:
+            s.header("dvertices")
+            s.take(i32(s.take(4), 0) * dvertices)
+        if triangles > 0:
+            s.header("triangles")
+            s.take(12 * triangles)
+        if pvertices > 0:
+            s.header("pvertices")
+            s.take(16 * pvertices * aframes)
+        if f(0x90) > 0:
+            s.header("children")
+            s.take(4 * f(0x90))
+        if f(0x98):
+            s.header("parent")
+            lanes["parent"] = i32(s.take(4), 0)
+        if f(0x9C):
+            s.header("chain next")
+            s.take(4)
+        walk_box(s, "part")
+        if vframes > 0:
+            s.header("virtual frame map")
+            lanes["map"] = s.take(vframes)
+        if hframes > 0:
+            if f(0x10C):
+                if s.header("frame orientations") != "HORI":
+                    raise GrammarError("the frame-orientation slot is not HORI")
+                lanes["orientations"] = floats(s.take(48 * hframes))
+            if f(0xC8):
+                s.header("frame positions")
+                lanes["positions"] = floats(s.take(16 * hframes))
+            if f(0xCC):
+                s.header("frame fields of view")
+                s.take(4 * hframes)
+        if bones > 0:
+            s.header("bones")
+            s.take(4 * bones)
+            if f(0xD4):
+                s.header("bone weights")
+                s.take(4 * bones * pvertices)
+            if f(0xD8):
+                s.header("bone slots")
+                s.take(12 * pvertices)
+        if f(0x100):
+            walk_grid(s)
+        if f(0x104):
+            s.header("cached positions")
+            lanes["cached positions"] = floats(s.take(16 * f(0x118)))
+        if f(0x108):
+            if s.header("cached orientations") != "CORI":
+                raise GrammarError("the cached-orientation slot is not CORI")
+            lanes["cached orientations"] = floats(s.take(48 * f(0x118)))
+        if f(0x124):
+            s.header("reference")
+            s.take(4)
+        walk_vertex_buffer(s)
 
 
 def walk_grid(s: Stream) -> None:
-    s.header("grid wrapper")
-    s.header("grid")
-    grid = s.take(s.size)
-    if len(grid) < 0x70:
-        raise GrammarError(f"grid record of {len(grid)} bytes")
-    width, height = i32(grid, 0x68), i32(grid, 0x6C)
-    if width < 0 or height < 0 or width * height > MAX_GRID_CELLS:
-        raise GrammarError(f"implausible grid dimensions {width}x{height}")
-    s.header("grid sizes")
-    s.take(8)
-    for _ in range(width * height):
-        s.header("grid cell")
-        if i32(s.take(4), 0) == 1:
-            s.header("grid list wrapper")
-            s.header("grid list")
-            list_len = i32(s.take(4), 0)
-            if list_len < 0:
-                raise GrammarError(f"negative grid list count {list_len}")
-            s.take(2 * list_len)
-    s.header("grid triangle count")
-    triangles = i32(s.take(4), 0)
-    if triangles < 0:
-        raise GrammarError(f"negative grid triangle count {triangles}")
-    s.header("grid triangles")
-    for _ in range(triangles):
-        s.header("grid triangle")
-        s.take(12)
-    s.header("grid vertex count")
-    vertices = i32(s.take(4), 0)
-    if vertices < 0:
-        raise GrammarError(f"negative grid vertex count {vertices}")
-    for _ in range(vertices):
-        s.header("grid vertex")
-        s.take(6)
+    with s.container("grid wrapper"):
+        s.header("grid")
+        grid = s.take(s.size)
+        if len(grid) < 0x70:
+            raise GrammarError(f"grid record of {len(grid)} bytes")
+        width, height = i32(grid, 0x68), i32(grid, 0x6C)
+        if width < 0 or height < 0 or width * height > MAX_GRID_CELLS:
+            raise GrammarError(f"implausible grid dimensions {width}x{height}")
+        s.header("grid sizes")
+        s.take(8)
+        for _ in range(width * height):
+            with s.container("grid cell"):
+                if i32(s.take_prefix(4), 0) == 1:
+                    with s.container("grid list wrapper"):
+                        s.header("grid list")
+                        list_len = i32(s.take(4), 0)
+                        if list_len < 0:
+                            raise GrammarError(f"negative grid list count {list_len}")
+                        s.take(2 * list_len)
+        s.header("grid triangle count")
+        triangles = i32(s.take(4), 0)
+        if triangles < 0:
+            raise GrammarError(f"negative grid triangle count {triangles}")
+        with s.container("grid triangles"):
+            for _ in range(triangles):
+                s.header("grid triangle")
+                s.take(12)
+        s.header("grid vertex count")
+        vertices = i32(s.take(4), 0)
+        if vertices < 0:
+            raise GrammarError(f"negative grid vertex count {vertices}")
+        for _ in range(vertices):
+            s.header("grid vertex")
+            s.take(6)
 
 
 def walk_vertex_buffer(s: Stream) -> None:
-    s.header("vertex buffer wrapper")
-    s.header("vertex buffer")
-    vb = s.take(VB_RECORD)
-    pieces, stride = i32(vb, 0x108), i32(vb, 0x114)
-    if pieces < 0 or (pieces > 0 and stride < 0):
-        raise GrammarError(f"negative vertex buffer pieces ({pieces}) or stride ({stride})")
-    for piece in range(pieces):
-        s.header("piece counts")
-        counts = struct.unpack("<6i", s.take(24))
-        if counts[2] < 0 or counts[3] < 0:
-            raise GrammarError("negative vertex buffer piece count")
-        s.header("piece indices")
-        s.take(2 * counts[2])
-        s.header("piece vertices")
-        if piece == 0:
-            s.take(stride * counts[3])
-        else:
-            s.skip()
-        s.header("piece textures")
-        s.take(24)
+    with s.container("vertex buffer wrapper"):
+        s.header("vertex buffer")
+        vb = s.take(VB_RECORD)
+        pieces, stride = i32(vb, 0x108), i32(vb, 0x114)
+        if pieces < 0 or (pieces > 0 and stride < 0):
+            raise GrammarError(f"negative vertex buffer pieces ({pieces}) or stride ({stride})")
+        for piece in range(pieces):
+            s.header("piece counts")
+            counts = struct.unpack("<6i", s.take(24))
+            if counts[2] < 0 or counts[3] < 0:
+                raise GrammarError("negative vertex buffer piece count")
+            s.header("piece indices")
+            s.take(2 * counts[2])
+            s.header("piece vertices")
+            if piece == 0:
+                s.take(stride * counts[3])
+            else:
+                s.skip()
+            s.header("piece textures")
+            s.take(24)
 
 
 def walk_stream(data: bytes, slots: dict[str, collections.Counter]) -> list[list[dict]]:
     s = Stream(data, slots)
     walk_mesh(s)
+    s.finish_leaf()
     if s.pos != len(data):
         raise GrammarError(f"the grammar ends at byte {s.pos} of {len(data)}")
     return s.meshes

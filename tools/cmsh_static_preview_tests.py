@@ -2577,6 +2577,86 @@ class CandidateReadFallbackTests(unittest.TestCase):
                 if real_o_nofollow is not None:
                     setattr(os, "O_NOFOLLOW", real_o_nofollow)
 
+    def test_emit_mtl_rejects_control_characters_in_texb_name(self) -> None:
+        raw = build_material_fixture_stream(
+            texture_names=("ok.dds\nmap_Ka evil.png",),
+            texrs=((0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)),
+        )
+        mesh = preview.parse_cmsh_stream(raw)
+        with self.assertRaisesRegex(preview.CmshProfileError, "control characters"):
+            preview.emit_mtl(mesh)
+
+    def test_build_rigid_transform_tracks_rejects_nan_overflow(self) -> None:
+        # Parent and child huge finite transforms whose composition overflows to Inf/NaN
+        # must fail closed instead of bypassing max(0.0, nan) == 0.0.
+        big_ori = ((1e200, -1e200, 0.0), (1e200, 1e200, 0.0), (0.0, 0.0, 1.0))
+        parent_tf = preview._Transform(rows=big_ori, position=(1e200, 1e200, 0.0))
+        child_tf = preview._Transform(rows=big_ori, position=(1e200, 1e200, 0.0))
+        bbox = preview._BoundingBox(center=(0.0, 0.0, 0.0), half_extents=(1.0, 1.0, 1.0), valid=1, radius=1.0)
+        parent_track = preview._RigidTrack(
+            frame_map=(0,),
+            hierarchy=(parent_tf,),
+            cached_position_bytes=struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            cached_orientation_bytes=struct.pack("<12f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0),
+        )
+        child_track = preview._RigidTrack(
+            frame_map=(0,),
+            hierarchy=(child_tf,),
+            cached_position_bytes=struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            cached_orientation_bytes=struct.pack("<12f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0),
+        )
+        p0 = preview._Part(
+            name="root", part_type=0, transform=parent_tf, bounding_box=bbox,
+            vertices=(), groups=(), children=(1,), parent=None, reference=None, track=parent_track,
+        )
+        p1 = preview._Part(
+            name="child", part_type=0, transform=child_tf, bounding_box=bbox,
+            vertices=(), groups=(), children=(), parent=0, reference=None, track=child_track,
+        )
+        mesh = preview.ParsedMesh(parts=(p0, p1), textures=(), non_finite_uv_count=0)
+        with self.assertRaisesRegex(preview.CmshProfileError, "non-finite"):
+            preview.build_rigid_transform_tracks(mesh)
+
+    def test_rollback_does_not_follow_swapped_output_directory_symlink(self) -> None:
+        checkout = Path(__file__).resolve().parents[1]
+        input_parent = checkout / "local-lab" / "rebuild-godot" / "input"
+        output_parent = checkout / "local-lab" / "rebuild-godot" / "generated"
+        input_parent.mkdir(parents=True, exist_ok=True)
+        output_parent.mkdir(parents=True, exist_ok=True)
+        fixture = build_fixture_aya()
+        with tempfile.TemporaryDirectory(dir=input_parent) as input_temp, \
+                tempfile.TemporaryDirectory(dir=output_parent) as output_temp, \
+                tempfile.TemporaryDirectory(dir=output_parent) as victim_temp:
+            input_root, output_root, victim_root = Path(input_temp), Path(output_temp), Path(victim_temp)
+            (input_root / "a.aya").write_bytes(fixture)
+            (input_root / "b.aya").write_bytes(fixture)
+            victim_file = victim_root / "candidate-0001.obj"
+            victim_file.write_bytes(b"precious victim data")
+            relocated = output_root.parent / (output_root.name + "-moved")
+            orig_convert = preview.convert_aya_bytes
+            calls = 0
+
+            def swap_on_second(data: bytes, **kwargs: object) -> bytes:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    output_root.rename(relocated)
+                    output_root.symlink_to(victim_root, target_is_directory=True)
+                    raise preview.CmshProfileError("invalid framing", 0, "forced failure after swap")
+                return orig_convert(data, **kwargs)
+
+            try:
+                with mock.patch.object(preview, "convert_aya_bytes", side_effect=swap_on_second):
+                    with self.assertRaises(preview.CmshProfileError):
+                        preview.publish_anonymous_previews(checkout, input_root, output_root)
+                self.assertTrue(victim_file.exists())
+                self.assertEqual(b"precious victim data", victim_file.read_bytes())
+            finally:
+                if output_root.is_symlink():
+                    output_root.unlink()
+                if relocated.exists():
+                    relocated.rename(output_root)
+
 
 if __name__ == "__main__":
     unittest.main()

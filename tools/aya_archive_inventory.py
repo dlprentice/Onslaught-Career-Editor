@@ -495,10 +495,14 @@ def _decode_tag(tag_bytes: bytes) -> str:
 
 
 def _ascii_preview(data: bytes, limit: int) -> str:
+    if limit < 0:
+        raise ValueError("preview_bytes must be non-negative")
     return "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in data[:limit])
 
 
 def _hex_preview(data: bytes, limit: int) -> str:
+    if limit < 0:
+        raise ValueError("preview_bytes must be non-negative")
     return data[:limit].hex()
 
 
@@ -799,10 +803,10 @@ def _probe_importer_mesh_body(body: bytes, *, profile: str = "pc") -> dict[str, 
             raise ValueError("truncated CMST header")
         cmst_size = _u32(body, 384)
         expected_cmst_size = num_textures * 36
-        if profile == "ps2" and cmst_size != expected_cmst_size:
+        if cmst_size != expected_cmst_size:
             raise ValueError(
                 f"CMST payload is {cmst_size} bytes; expected {expected_cmst_size} "
-                f"for {num_textures} PS2 binding records"
+                f"for {num_textures} {profile.upper()} binding records"
             )
         cmst_end = 388 + expected_cmst_size
         if cmst_end > len(body):
@@ -961,16 +965,48 @@ def _path_has_reparse(path: Path) -> bool:
     return False
 
 
-def _open_held_archive(path: Path):
-    """Open ``path`` for one bounded read without blocking on a special file.
-
-    The caller has just seen a regular file at this name, but the name can be replaced before the open, and a plain
-    open() of a FIFO then waits for a writer that never comes. O_NONBLOCK makes that open return at once so the
-    caller's fstat can refuse it before anything is read; a regular file ignores the flag. O_NOFOLLOW refuses a
-    symlink swapped in at the final component. Flags a platform lacks are 0.
-    """
+def _open_fd_nofollow_walk(path: Path) -> int:
+    """Walk every path component from anchor with O_DIRECTORY | O_NOFOLLOW when available."""
+    parts = path.parts
+    if len(parts) < 2:
+        raise ArchiveObservationError("not_regular_input")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            descriptor = current_fd
+            current_fd = None
+            return descriptor
+        except BaseException:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    descriptor = os.open(path, flags)
+    return os.open(path, flags)
+
+
+def _open_held_archive(path: Path):
+    """Open ``path`` for one bounded read without following symlinks on any component."""
+    descriptor = _open_fd_nofollow_walk(path)
     try:
         return os.fdopen(descriptor, "rb")
     except BaseException:
@@ -1007,19 +1043,25 @@ def read_held_archive(path: Path) -> bytes:
 
         if _path_has_reparse(path):
             raise ArchiveObservationError("reparse_input")
-        after_path = os.lstat(path)
+        after_lstat = os.lstat(path)
+        verify_fd = _open_fd_nofollow_walk(path)
+        try:
+            after_path = os.fstat(verify_fd)
+        finally:
+            os.close(verify_fd)
         if len(source) > MAX_COMPRESSED_BYTES:
             raise ArchiveObservationError("compressed_limit")
         if (
             _stat_identity(before_handle) != _stat_identity(after_handle)
             or _stat_identity(after_handle) != _stat_identity(after_path)
+            or _stat_identity(after_handle) != _stat_identity(after_lstat)
         ):
             raise ArchiveObservationError("changed_held_input")
         return source
     except ArchiveObservationError:
         raise
     except OSError as error:
-        if error.errno == errno.ELOOP:      # O_NOFOLLOW refused a symlink that replaced the file after the path check
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
             raise ArchiveObservationError("reparse_input") from error
         raise ArchiveObservationError("unavailable_input") from error
 
@@ -1744,11 +1786,16 @@ def render_observation_records(report: dict[str, object]) -> bytes:
 def iter_archive_paths(inputs: Iterable[Path], glob_pattern: str) -> list[Path]:
     out: list[Path] = []
     for item in inputs:
-        if item.is_file():
+        if item.is_symlink() or item.is_file():
             out.append(item)
             continue
         if item.is_dir():
-            out.extend(sorted(p for p in item.glob(glob_pattern, case_sensitive=False) if p.is_file()))
+            out.extend(
+                sorted(
+                    p for p in item.glob(glob_pattern, case_sensitive=False)
+                    if p.is_symlink() or p.is_file()
+                )
+            )
             continue
         raise FileNotFoundError(str(item))
     return sorted(dict.fromkeys(out))
@@ -2141,6 +2188,13 @@ def main(argv: list[str]) -> int:
         print(f"[ERR] {exc}", file=sys.stderr)
         return 1
 
+    if args.preview_bytes < 0:
+        print("[ERR] --preview-bytes must be non-negative", file=sys.stderr)
+        return 1
+    if args.limit < 0 or args.show_chunks < 0 or args.dump_limit_per_tag < 0:
+        print("[ERR] count flags (--limit, --show-chunks, --dump-limit-per-tag) must be non-negative", file=sys.stderr)
+        return 1
+
     if args.dump_dir is not None and not dump_tags and not dump_indices:
         print("[ERR] --dump-dir requires at least one --dump-tag or --dump-index selector", file=sys.stderr)
         return 1
@@ -2160,33 +2214,101 @@ def main(argv: list[str]) -> int:
         paths = paths[: args.limit]
 
     paths = [_absolutize_preserving_traversal(path) for path in paths]
-    protected_sources = tuple(paths)
-    try:
-        with contextlib.ExitStack() as output_stack:
-            dump_output = None
-            json_output = None
-            asset_manifest_output = None
-            observation_output = None
-            if args.dump_dir is not None:
-                args.dump_dir = _absolutize_preserving_traversal(args.dump_dir)
-                dump_output = output_stack.enter_context(
-                    SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
-                )
-            if args.json_out is not None:
-                args.json_out = _absolutize_preserving_traversal(args.json_out)
-                json_output = output_stack.enter_context(
-                    SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
-                )
-            if args.asset_manifest_out is not None:
-                args.asset_manifest_out = _absolutize_preserving_traversal(args.asset_manifest_out)
-                asset_manifest_output = output_stack.enter_context(
-                    SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
-                )
+
+    def _paths_overlap_lexical(a: Path, b: Path) -> bool:
+        try:
+            a_norm = os.path.normcase(os.path.abspath(a))
+            b_norm = os.path.normcase(os.path.abspath(b))
+            common = os.path.commonpath((a_norm, b_norm))
+        except ValueError:
+            return False
+        return common in (a_norm, b_norm)
+
+    # Protect directory CLI inputs as directories (1 FD for an entire 301-archive folder)
+    # and individual file inputs as files (preserving sibling output dirs in temp fixtures).
+    # For --observation-records-out, defer reparse/symlink inputs so they are recorded as
+    # reparse_input instead of aborting startup, while still rejecting overlapping output dirs.
+    protected_list: list[Path] = []
+    seen_protected: set[str] = set()
+    deferred_reparse_inputs: list[Path] = []
+    raw_inputs = [_absolutize_preserving_traversal(item) for item in args.inputs]
+    for item in raw_inputs:
+        has_bad = ".." in item.parts
+        if not has_bad:
+            try:
+                has_bad = _path_has_reparse(item)
+            except OSError:
+                has_bad = True
+        if has_bad:
             if args.observation_records_out is not None:
-                args.observation_records_out = _absolutize_preserving_traversal(args.observation_records_out)
-                observation_output = output_stack.enter_context(
-                    SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
-                )
+                deferred_reparse_inputs.append(item)
+            else:
+                key = os.path.normcase(str(item))
+                if key not in seen_protected:
+                    seen_protected.add(key)
+                    protected_list.append(item)
+        else:
+            key = os.path.normcase(os.path.abspath(item))
+            if key not in seen_protected:
+                seen_protected.add(key)
+                protected_list.append(item)
+    for path in paths:
+        if ".." in path.parts:
+            if args.observation_records_out is not None:
+                deferred_reparse_inputs.append(path)
+            else:
+                key = os.path.normcase(str(path))
+                if key not in seen_protected:
+                    seen_protected.add(key)
+                    protected_list.append(path)
+            continue
+        try:
+            is_reparse = _path_has_reparse(path)
+        except OSError:
+            is_reparse = True
+        if is_reparse and args.observation_records_out is not None:
+            deferred_reparse_inputs.append(path)
+    protected_sources = tuple(protected_list)
+    output_targets: list[Path] = []
+    if args.dump_dir is not None:
+        args.dump_dir = _absolutize_preserving_traversal(args.dump_dir)
+        output_targets.append(args.dump_dir)
+    if args.json_out is not None:
+        args.json_out = _absolutize_preserving_traversal(args.json_out)
+        output_targets.append(args.json_out.parent)
+    if args.asset_manifest_out is not None:
+        args.asset_manifest_out = _absolutize_preserving_traversal(args.asset_manifest_out)
+        output_targets.append(args.asset_manifest_out.parent)
+    if args.observation_records_out is not None:
+        args.observation_records_out = _absolutize_preserving_traversal(args.observation_records_out)
+        output_targets.append(args.observation_records_out.parent)
+
+    try:
+        for out_dir in output_targets:
+            for bad_path in deferred_reparse_inputs:
+                if _paths_overlap_lexical(out_dir, bad_path):
+                    raise UnsafeGeneratedOutputError(f"output root overlaps input path: {bad_path}")
+        with contextlib.ExitStack() as output_stack:
+            secured_roots: dict[str, SecuredOutputRoot] = {}
+
+            def _get_secured_root(root_dir: Path) -> SecuredOutputRoot:
+                key = os.path.normcase(os.path.abspath(root_dir))
+                if key not in secured_roots:
+                    secured_roots[key] = output_stack.enter_context(
+                        SecuredOutputRoot(root_dir, protected_sources=protected_sources)
+                    )
+                return secured_roots[key]
+
+            dump_output = _get_secured_root(args.dump_dir) if args.dump_dir is not None else None
+            json_output = _get_secured_root(args.json_out.parent) if args.json_out is not None else None
+            asset_manifest_output = (
+                _get_secured_root(args.asset_manifest_out.parent) if args.asset_manifest_out is not None else None
+            )
+            observation_output = (
+                _get_secured_root(args.observation_records_out.parent)
+                if args.observation_records_out is not None
+                else None
+            )
 
             manifest: list[dict[str, object]] = []
             archive_cache: list[tuple[Path, bytes, list[ChunkEntry]]] = []

@@ -1579,6 +1579,64 @@ class AyaCrossPlatformComparatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PMS2 wrapper"):
             _cross_archive(malformed_mesh, "raw-tag-stream")
 
+    def test_negative_preview_bytes_bogus_pc_cmst_size_and_observation_shelf_scale(self) -> None:
+        with self.assertRaises(ValueError):
+            inventory._ascii_preview(b"hello", -1)
+        with self.assertRaises(ValueError):
+            inventory._hex_preview(b"hello", -1)
+
+        # Bogus CMST size on PC mesh body must be rejected by _probe_importer_mesh_body.
+        pc_mesh = bytearray(
+            _cmsh_body(
+                binding_records=(bytes(36),),
+                texb_payloads=(bytes(20) + b"tex.tga".ljust(128, b"\0"),),
+            )
+        )
+        cmst_pos = pc_mesh.index(b"CMST")
+        struct.pack_into("<I", pc_mesh, cmst_pos + 4, 0xDEADBEEF)
+        bad_probe = inventory._probe_importer_mesh_body(bytes(pc_mesh), profile="pc")
+        self.assertFalse(bad_probe["plausible"])
+
+        # Negative --preview-bytes is rejected by CLI.
+        fixture = _archive(_chunk(b"AYAD", b"payload"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shelf = root / "shelf"
+            shelf.mkdir()
+            sample = shelf / "001_res_PC.aya"
+            sample.write_bytes(fixture)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = inventory.main([str(sample), "--preview-bytes", "-1"])
+            self.assertEqual(1, rc)
+            self.assertIn("--preview-bytes", err.getvalue())
+
+            # Symlinked archive inside shelf is recorded as reparse_input in --observation-records-out
+            # instead of aborting startup, and 4 output flags on a directory shelf do not exhaust FDs.
+            ext = root / "ext.aya"
+            ext.write_bytes(fixture)
+            (shelf / "002_res_PC.aya").symlink_to(ext)
+            out_dir = root / "out"
+            obs_path = out_dir / "obs.json"
+            json_path = out_dir / "inv.json"
+            manifest_path = out_dir / "assets.json"
+            dump_dir = out_dir / "dump"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_obs = inventory.main(
+                    [
+                        str(shelf),
+                        "--dump-dir", str(dump_dir),
+                        "--dump-tag", "AYAD",
+                        "--json-out", str(json_path),
+                        "--asset-manifest-out", str(manifest_path),
+                        "--observation-records-out", str(obs_path),
+                    ]
+                )
+            self.assertEqual(1, rc_obs)
+            obs = json.loads(obs_path.read_text(encoding="utf-8"))
+            statuses = {(r["observationStatus"], r["rejectionCategory"]) for r in obs["archiveRecords"]}
+            self.assertEqual({("observed", None), ("rejected", "reparse_input")}, statuses)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
