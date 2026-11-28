@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
+import errno
 import hashlib
 import io
 import json
@@ -173,6 +174,48 @@ def spans_cover(spans: list, start: int, end: int) -> bool:
     return any(a < end and start < b for a, b in spans)
 
 
+def _open_regular_nofollow(path: Path) -> int:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise OSError(errno.EINVAL, "parent directory traversal is not allowed", os.fspath(path))
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except OSError:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise
+    if _has_traversal_or_reparse(abs_path):
+        raise OSError(errno.ELOOP, "symlink or reparse component in path", os.fspath(path))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    return os.open(abs_path, flags)
+
+
 def check_files(game: Path, rows: list[dict], walked: tuple[dict[str, int], list[str]], report: "Report") -> None:
     found, irregular = walked
     listed = {row["path"]: row["storedBytes"] for row in rows}
@@ -189,9 +232,8 @@ def check_files(game: Path, rows: list[dict], walked: tuple[dict[str, int], list
         if rel not in found:
             continue
         path = game / rel
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
-            fd = os.open(path, flags)
+            fd = _open_regular_nofollow(path)
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     report.fail(f"{rel}: a link or special file, which no account holds")
@@ -656,6 +698,16 @@ def jpeg_fields(data: bytes) -> dict:
             if seg_len < 8:
                 raise Unreadable("truncated JPEG frame header")
             precision, height, width, components = struct.unpack_from(">BHHB", data, at + 2)
+            if not width or not height or not components or seg_len != 8 + 3 * components:
+                raise Unreadable("malformed JPEG frame header")
+            body = data[at + 2:at + seg_len]
+            identifiers = [body[6 + 3 * index] for index in range(components)]
+            for index in range(components):
+                sampling, table = body[7 + 3 * index], body[8 + 3 * index]
+                if not 1 <= sampling >> 4 <= 4 or not 1 <= sampling & 15 <= 4 or table > 3:
+                    raise Unreadable("malformed JPEG frame component specification")
+            if len(set(identifiers)) != components:
+                raise Unreadable("duplicate JPEG frame component identifiers")
             return expect({"precision": precision, "process": JPEG_PROCESS_NAMES.get(marker, "other")},
                           format="jpeg", width=width, height=height, alpha="none", channels=components)
         at += seg_len
@@ -1077,6 +1129,10 @@ class Report:
 
 def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
     report = Report()
+    if _has_traversal_or_reparse(inventory) or not inventory.is_dir():
+        report.fail("the selected inventory folder is a link or is not a directory")
+        return report
+    inventory = Path(os.path.abspath(inventory))
     coverage = json.loads((inventory / "coverage.json").read_text(encoding="utf-8"))
     rows = [json.loads(line) for line in (inventory / "files.jsonl").read_text(encoding="utf-8").splitlines()]
     items = [json.loads(line) for line in (inventory / "items.jsonl").read_text(encoding="utf-8").splitlines()]

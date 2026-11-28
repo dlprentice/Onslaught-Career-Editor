@@ -19,6 +19,7 @@ import csv
 import hashlib
 import json
 import os
+import stat
 import struct
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Iterable
 from zipfile import ZipFile, ZipInfo
 
 import aya_archive_inventory as aya
-from safe_generated_output import SecuredOutputRoot
+from safe_generated_output import SecuredOutputRoot, validate_disjoint_output_root
 
 
 SCHEMA = "bea.pc-xbox-aya-logical-census.v3"
@@ -39,9 +40,87 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _validate_input_path(path: Path, *, expect_dir: bool) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    info = os.lstat(current)
+    for component in abs_path.parts[1:]:
+        current /= component
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError(f"symlink or reparse path component is not allowed: {current}")
+    if expect_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise FileNotFoundError(abs_path)
+    elif not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"input is not a regular file: {abs_path}")
+    return abs_path
+
+
+def _open_regular_nofollow(path: Path):
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ValueError(f"input is not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise
+    else:
+        _validate_input_path(abs_path, expect_dir=False)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(abs_path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"input is not a regular file: {path}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with _open_regular_nofollow(path) as stream:
         for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -458,12 +537,8 @@ def build(
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Build a deterministic comparison from one PC root and one Xbox ZIP."""
 
-    pc_root = Path(os.path.abspath(pc_root))
-    if not pc_root.is_dir():
-        raise FileNotFoundError(pc_root)
-    xbox_zip = Path(os.path.abspath(xbox_zip))
-    if not xbox_zip.is_file():
-        raise FileNotFoundError(xbox_zip)
+    pc_root = _validate_input_path(pc_root, expect_dir=True)
+    xbox_zip = _validate_input_path(xbox_zip, expect_dir=False)
     pc: dict[str, Path] = {}
     for path in pc_root.glob("*_res_PC.aya", case_sensitive=False):
         key = resource_id(path.name, "_res_pc.aya")
@@ -478,7 +553,7 @@ def build(
     xbox_manifest_rows: list[str] = []
     xbox_only_records: list[dict[str, object]] = []
 
-    with ZipFile(xbox_zip) as archive:
+    with _open_regular_nofollow(xbox_zip) as zip_stream, ZipFile(zip_stream) as archive:
         xbox: dict[str, ZipInfo] = {}
         for info in archive.infolist():
             if not info.filename.casefold().endswith("_res_xbox.aya"):
@@ -769,6 +844,8 @@ def write_outputs(
 ) -> list[Path]:
     if not geometry:
         raise ValueError("comparison produced no geometry rows")
+    output_root = _absolutize_preserving_traversal(output_root)
+    protected_sources = tuple(_absolutize_preserving_traversal(p) for p in protected_sources)
     summary_path = output_root / f"{prefix}-census.json"
     geometry_path = output_root / f"{prefix}-geometry.tsv"
     divergence_path = output_root / f"{prefix}-divergences.tsv"
@@ -863,9 +940,10 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(
             "prefix must contain only lowercase ASCII letters, digits, and hyphens"
         )
-    pc_root = Path(os.path.abspath(args.pc_root))
-    xbox_zip = Path(os.path.abspath(args.xbox_zip))
-    output_root = Path(os.path.abspath(args.output_root))
+    pc_root = _validate_input_path(args.pc_root, expect_dir=True)
+    xbox_zip = _validate_input_path(args.xbox_zip, expect_dir=False)
+    output_root = _absolutize_preserving_traversal(args.output_root)
+    validate_disjoint_output_root(output_root, (pc_root, xbox_zip))
     result, geometry = build(pc_root, xbox_zip)
     validate_expectations(
         result,

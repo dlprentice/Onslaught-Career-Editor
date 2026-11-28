@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import stat
 import struct
 import sys
 from typing import Any
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 from cmsh_static_preview import CmshProfileError, inflate_aya, parse_cmsh_stream  # noqa: E402
 from aya_archive_inventory import (  # noqa: E402
+    ArchiveObservationError,
+    _path_has_reparse,
     inflate_aya_bytes,
     parse_top_level_chunks,
     parse_top_level_chunks_bounded,
@@ -34,7 +37,7 @@ from aya_cross_platform_compare import logical_key  # noqa: E402
 from model_transform_catalog import (  # noqa: E402
     MESH_NAME_BYTES, MESH_NAME_OFFSET, PART_NAME_BYTES, PART_NAME_OFFSET, TEXB_NAME_BYTES, stored_name,
 )
-from safe_generated_output import SecuredOutputRoot  # noqa: E402
+from safe_generated_output import SecuredOutputRoot, validate_disjoint_output_root  # noqa: E402
 
 SCHEMA = "onslaught.cmsh-animation-usage-census.v4"
 MODEL_METADATA_SCHEMA = "onslaught.cmsh-model-metadata.v1"
@@ -1420,12 +1423,38 @@ def _verify_index(
     }
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _validate_no_reparse_or_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ArchiveObservationError("reparse_input")
+    try:
+        if _path_has_reparse(raw):
+            raise ArchiveObservationError("reparse_input")
+    except OSError as error:
+        raise FileNotFoundError(raw) from error
+    return Path(os.path.abspath(raw))
+
+
 def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str, object]:
-    data_root = Path(os.path.abspath(data_root))
+    data_root = _validate_no_reparse_or_traversal(data_root)
+    if mirror_index is not None:
+        mirror_index = _validate_no_reparse_or_traversal(mirror_index)
     mesh_root = data_root / "resources" / "meshes"
     resource_root = data_root / "resources"
     script_root = data_root / "MissionScripts"
     physics_path = data_root / "default physics.dat"
+    for required_dir in (resource_root, mesh_root, script_root):
+        if required_dir.is_symlink():
+            raise ArchiveObservationError("reparse_input")
+    if physics_path.is_symlink():
+        raise ArchiveObservationError("reparse_input")
     if (
         not mesh_root.is_dir()
         or not resource_root.is_dir()
@@ -1506,6 +1535,8 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
 
 
 def _output_is_ignored(path: Path) -> bool:
+    if ".." in Path(path).parts:
+        return False
     candidate = os.path.normcase(os.path.abspath(path))
     for root in (ROOT / "local-data", ROOT / "local-lab", ROOT / ".artifacts"):
         allowed = os.path.normcase(os.path.abspath(root))
@@ -1529,13 +1560,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mirror-index", type=_nonempty_path)
     parser.add_argument("--json-out", type=_nonempty_path, required=True)
     args = parser.parse_args(argv)
-    output = Path(os.path.abspath(args.json_out))
+    output = _absolutize_preserving_traversal(args.json_out)
     if not _output_is_ignored(output):
         parser.error("--json-out must be under a local-data, local-lab, or .artifacts directory")
-    data_root = Path(os.path.abspath(args.data_root))
-    mirror_index = Path(os.path.abspath(args.mirror_index)) if args.mirror_index else None
+    data_root = _absolutize_preserving_traversal(args.data_root)
+    mirror_index = _absolutize_preserving_traversal(args.mirror_index) if args.mirror_index else None
     protected = [data_root] + ([mirror_index] if mirror_index is not None else [])
     try:
+        validate_disjoint_output_root(output.parent, protected)
         report = build_census(data_root, mirror_index)
         payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
         with SecuredOutputRoot(output.parent, protected_sources=protected) as secured:

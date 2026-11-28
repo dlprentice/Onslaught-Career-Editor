@@ -2134,7 +2134,10 @@ def _within(path: Path, parent: Path) -> bool:
 
 
 def _absolute_lexical(path: Path) -> Path:
-    return Path(os.path.abspath(path))
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise CmshProfileError("invalid framing", 0, "local path confinement")
+    return Path(os.path.abspath(raw))
 
 
 def _validate_no_reparse_descendant(path: Path, root: Path, trusted_checkout: Path, *, must_exist: bool) -> None:

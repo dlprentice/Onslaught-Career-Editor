@@ -509,6 +509,8 @@ def walk_png(data: bytes) -> Walk:
         elif kind == b"IDAT":
             idat += body
         elif kind == b"IEND":
+            if length != 0:
+                raise FormatError("invalid end chunk")
             ended = True
         transparency = transparency or kind == b"tRNS"
         walk.add(position, end - position, DECODED, "png/structure")
@@ -653,6 +655,8 @@ def walk_jpeg(data: bytes) -> Walk:
                 raise FormatError("more than one frame header")
             identifiers = _jpeg_components(body)
             (precision, height, width, components) = struct.unpack_from(">BHHB", data, position + 2)
+            if not width or not height:
+                raise FormatError("frame header has zero dimensions")
             size = {"precision": precision, "width": width, "height": height, "components": components,
                     "frameMarker": marker}
         elif marker == 0xDB:

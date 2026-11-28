@@ -778,6 +778,43 @@ class CommandLineTests(ImportCase):
         with self.assertRaisesRegex(imp.ImportFailure, "list itself"):
             imp.check_mod_folder(moddir)
 
+    def test_ancestor_symlink_and_parent_traversal_are_refused(self) -> None:
+        real_parent = self.root / "real-parent"
+        built_out = real_parent / "mods"
+        imp.build(self.member_path, self.game, built_out, ce_min="0.1.13")
+        mod = built_out / imp.MOD_ID
+        ce = real_parent / "ce-user"
+        ce.mkdir(parents=True)
+        (ce / "ce.ini").write_bytes(b"widescreen=1\n")
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+        env = {"XDG_DATA_HOME": str(self.root / "xdg-guard")}
+        clock = lambda: (2026, 10, 30, 23, 45, 30, 0, 0, 0)
+        for bad_mod in (
+            sym_parent / "mods" / imp.MOD_ID,
+            sym_parent / ".." / "real-parent" / "mods" / imp.MOD_ID,
+        ):
+            with self.subTest(mod=bad_mod):
+                with self.assertRaises(imp.ImportFailure):
+                    imp._read_regular_bounded(bad_mod / "mod.json", imp.MAX_INI, "mod.json")
+                with self.assertRaises(imp.ImportFailure):
+                    imp.check_mod_folder(bad_mod)
+                with self.assertRaises(imp.ImportFailure):
+                    imp.stage(bad_mod, ce, dry_run=True, clock=clock, env=env)
+        for bad_ce in (
+            sym_parent / "ce-user",
+            sym_parent / ".." / "real-parent" / "ce-user",
+            sym_parent / "fresh-ce",
+            sym_parent / ".." / "real-parent" / "fresh-ce",
+        ):
+            with self.subTest(user_dir=bad_ce):
+                with self.assertRaises(imp.ImportFailure):
+                    imp.stage(mod, bad_ce, dry_run=True, clock=clock, env=env)
+                with self.assertRaises(imp.ImportFailure):
+                    imp.stage(mod, bad_ce, dry_run=False, clock=clock, env=env)
+        self.assertFalse((real_parent / "fresh-ce").exists())
+        self.assertFalse((ce / "mods").exists())
+
 
 @unittest.skipUnless(os.environ.get("BEA_PS2_IMAGE") and os.environ.get("BEA_GAME"), "the retail gate needs BEA_PS2_IMAGE and BEA_GAME (both read only)")
 class RetailGate(unittest.TestCase):

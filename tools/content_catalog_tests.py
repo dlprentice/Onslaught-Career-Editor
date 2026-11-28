@@ -2701,6 +2701,39 @@ class FullAuditRegressionTests(unittest.TestCase):
             with self.assertRaises(gate.wre.EncodeError):
                 gate.level_archives_checked(game)
 
+    def test_ancestor_symlink_and_parent_traversal_are_refused(self) -> None:
+        import content_catalog_gate as gate
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_parent = root / "real"
+            game = real_parent / "game"
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "worldheaders.dat").write_bytes(b"real")
+            decomp = real_parent / "decomp"
+            (decomp / "src").mkdir(parents=True)
+            (decomp / "src" / "unit.cpp").write_text('Load("x");\n', encoding="utf-8")
+            sym_parent = root / "sym"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            for bad_game in (sym_parent / "game", sym_parent / ".." / "real" / "game"):
+                with self.subTest(game=bad_game):
+                    with self.assertRaises(catalog.CatalogInputError):
+                        catalog.walk_install(bad_game)
+                    with self.assertRaises(ValueError):
+                        catalog.read_install_file(bad_game / "data" / "worldheaders.dat")
+                    self.assertIsNone(catalog._find_walked_file(bad_game, None, "data/worldheaders.dat"))
+                    self.assertIsNone(gate.find_dir(bad_game, "data"))
+                    self.assertIsNone(gate.find_file(bad_game, "data/worldheaders.dat"))
+            for bad_decomp in (sym_parent / "decomp", sym_parent / ".." / "real" / "decomp"):
+                with self.subTest(decomp=bad_decomp), self.assertRaises(ValueError):
+                    catalog.code_references(bad_decomp)
+            linked_decomp = real_parent / "linked-decomp"
+            linked_decomp.mkdir()
+            (linked_decomp / "src").symlink_to(decomp / "src", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                catalog.code_references(linked_decomp)
+        self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "local-data" / ".." / "tools" / "out"))
+        self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "tools" / ".." / "local-data" / "out"))
+
 
 if __name__ == "__main__":
     unittest.main()

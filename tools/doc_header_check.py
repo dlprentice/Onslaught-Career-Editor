@@ -155,7 +155,13 @@ FIELD_RE = re.compile(
 # a word character, so \b would refuse to match `2026-07-23T19:35:02Z` and the
 # wave-shard date ratchet would silently never fire.
 ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
-ISO_STAMP_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?!\d)")
+ISO_STAMP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.\d+)?"
+    r"(?:[Zz]|([+-])(\d{2}):?(\d{2}))?"
+    r"(?![A-Za-z0-9_]|[.:+-][A-Za-z0-9_])"
+)
 
 # A retail virtual address. The image is based at 0x00400000 and is 2,506,752
 # bytes, so anything in this window is a claim about shipped bytes.
@@ -228,8 +234,51 @@ def parse(rel: str, text: str) -> Doc:
     return doc
 
 
+_FENCE_OPEN_RE = re.compile(r"^(?P<bq>(?: {0,3}> ?)*) {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+
+
 def strip_fences(text: str) -> str:
-    return re.sub(r"```.*?```", "", text, flags=re.S)
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    bq_depth = 0
+    for raw_line in text.splitlines(keepends=True):
+        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        line = raw_line[:-len(nl)] if nl else raw_line
+        if in_fence:
+            rest = line
+            matched_bq = True
+            for _ in range(bq_depth):
+                m = re.match(r"^ {0,3}> ?", rest)
+                if not m:
+                    matched_bq = False
+                    break
+                rest = rest[m.end():]
+            if not matched_bq:
+                in_fence = False
+                bq_depth = 0
+            else:
+                close_m = _FENCE_CLOSE_RE.match(rest)
+                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
+                    in_fence = False
+                    bq_depth = 0
+                out.append(nl)
+                continue
+        open_m = _FENCE_OPEN_RE.match(line)
+        if open_m:
+            fence = open_m.group("fence")
+            info = open_m.group("info")
+            if fence[0] != "`" or "`" not in info:
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                bq_depth = open_m.group("bq").count(">")
+                out.append(nl)
+                continue
+        out.append(raw_line)
+    return "".join(out)
 
 
 def makes_byte_claim(text: str) -> bool:
@@ -436,25 +485,41 @@ def check_wave_shard(doc: Doc) -> list[Violation]:
                 )
             )
         else:
-            try:
-                reviewed_dt = _dt.datetime(
-                    int(stamp.group(1)),
-                    int(stamp.group(2)),
-                    int(stamp.group(3)),
-                    int(stamp.group(4)),
-                    int(stamp.group(5)),
-                    int(stamp.group(6)),
-                )
-                reviewed_on = reviewed_dt.date()
-            except ValueError:
+            tz_valid = True
+            if stamp.group(7) is not None:
+                tz_hour = int(stamp.group(8))
+                tz_minute = int(stamp.group(9))
+                if not (0 <= tz_hour <= 23 and 0 <= tz_minute <= 59):
+                    tz_valid = False
+            if not tz_valid:
                 bad.append(
                     Violation(
                         doc.rel,
                         "Reviewed At",
-                        f"`Reviewed at:` is not a valid calendar date/time ({stamp.group(0)})",
+                        f"`Reviewed at:` has an invalid timezone offset ({stamp.group(0)})",
                     )
                 )
                 reviewed_on = None
+            else:
+                try:
+                    reviewed_dt = _dt.datetime(
+                        int(stamp.group(1)),
+                        int(stamp.group(2)),
+                        int(stamp.group(3)),
+                        int(stamp.group(4)),
+                        int(stamp.group(5)),
+                        int(stamp.group(6)),
+                    )
+                    reviewed_on = reviewed_dt.date()
+                except ValueError:
+                    bad.append(
+                        Violation(
+                            doc.rel,
+                            "Reviewed At",
+                            f"`Reviewed at:` is not a valid calendar date/time ({stamp.group(0)})",
+                        )
+                    )
+                    reviewed_on = None
     if reviewed_on is not None and reviewed_on < STANDARD_EFFECTIVE:
         return bad
 
@@ -1029,6 +1094,60 @@ def _self_test() -> int:
             "shard with fractional-seconds ISO stamp passes",
             FULLPASS_ROOT + "W001/adversarial/B01.md",
             _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02.125Z"),
+            [],
+        ),
+        (
+            "shard with trailing garbage after seconds fails and does not get pre-standard exemption",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(
+                _mutate(
+                    _mutate(_GOOD_SHARD, "- Primary: `reverse-engineering/.../W001/primary/A01.md`\n", ""),
+                    "- Export root: `local-lab/ghidra-fullpass-2026-07-23/exports/W001/`\n",
+                    "",
+                ),
+                "2026-07-23T19:35:02Z",
+                "2026-07-23T19:35:02BOGUS",
+            ),
+            ["Export Root", "Primary", "Reviewed At"],
+        ),
+        (
+            "shard with trailing garbage after Z fails",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02ZBOGUS"),
+            ["Reviewed At"],
+        ),
+        (
+            "shard with out-of-range timezone offset fails",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02+25:00"),
+            ["Reviewed At"],
+        ),
+        (
+            "shard with malformed fractional seconds fails",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02.abc"),
+            ["Reviewed At"],
+        ),
+        (
+            "shard with valid timezone offset passes",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02+02:00"),
+            [],
+        ),
+        (
+            "shard with trailing period after valid ISO stamp passes",
+            FULLPASS_ROOT + "W001/adversarial/B01.md",
+            _mutate(_GOOD_SHARD, "2026-07-23T19:35:02Z", "2026-07-23T19:35:02Z."),
+            [],
+        ),
+        (
+            "addresses inside 4-backtick and tilde fences do not trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "````md\n```\n0x004DD6B0\n```\n````\n\n~~~\n0x004DD6B0\n~~~",
+            ).replace("`0x004DD6B0`", "the dispatch"),
             [],
         ),
         (

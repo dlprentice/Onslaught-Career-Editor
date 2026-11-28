@@ -37,6 +37,7 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/safe_generated_output_tests.py",),
     # AYA archive, texture and CMSH mesh/animation inspection suites.
     ("tools/aya_archive_inventory_tests.py",),
+    ("tools/aya_cross_platform_compare_tests.py",),
     ("tools/aya_texture_fidelity_census_tests.py",),
     ("tools/cmsh_animation_usage_census_tests.py",),
     ("tools/cmsh_grammar_walk_tests.py",),

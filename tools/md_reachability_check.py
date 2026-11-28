@@ -33,6 +33,7 @@ Exit code is 0 unless `--fail-on-orphans` is passed.
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as _dt
 import json
 import re
@@ -123,8 +124,55 @@ def tracked_markdown_files() -> List[Path]:
     )
 
 
+_FENCE_OPEN_RE = re.compile(r"^(?P<bq>(?: {0,3}> ?)*) {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+
+
+def _strip_bq_prefix(line: str, depth: int) -> str | None:
+    rest = line
+    for _ in range(depth):
+        m = re.match(r"^ {0,3}> ?", rest)
+        if not m:
+            return None
+        rest = rest[m.end():]
+    return rest
+
+
 def strip_fenced_code(text: str) -> str:
-    return re.sub(r"```.*?```", "", text, flags=re.S)
+    """Blank out CommonMark fenced code blocks (backtick or tilde, >=3 chars, length-matched)."""
+    out: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    bq_depth = 0
+    for raw_line in text.splitlines(keepends=True):
+        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        line = raw_line[:-len(nl)] if nl else raw_line
+        if in_fence:
+            rest = _strip_bq_prefix(line, bq_depth) if bq_depth else line
+            if rest is None:
+                in_fence = False
+                bq_depth = 0
+            else:
+                close_m = _FENCE_CLOSE_RE.match(rest)
+                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
+                    in_fence = False
+                    bq_depth = 0
+                out.append(nl)
+                continue
+        open_m = _FENCE_OPEN_RE.match(line)
+        if open_m:
+            fence = open_m.group("fence")
+            info = open_m.group("info")
+            if fence[0] != "`" or "`" not in info:
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                bq_depth = open_m.group("bq").count(">")
+                out.append(nl)
+                continue
+        out.append(raw_line)
+    return "".join(out)
 
 
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
@@ -247,23 +295,72 @@ def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
     return None
 
 
+def _code_span_end(position: int, code_ranges: List[Tuple[int, int]], code_starts: List[int]) -> int | None:
+    idx = bisect.bisect_right(code_starts, position) - 1
+    if idx >= 0:
+        start, end = code_ranges[idx]
+        if start <= position < end:
+            return end
+    return None
+
+
 def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[str]:
     targets: List[str] = []
-    pos = 0
-    while True:
-        match = LINK_OPEN_RE.search(text, pos)
-        if not match:
-            break
-        if inside_any_range(match.start(), code_ranges):
-            pos = match.end()
+    code_starts = [start for start, _end in code_ranges]
+    n = len(text)
+    i = 0
+    while i < n:
+        code_end = _code_span_end(i, code_ranges, code_starts)
+        if code_end is not None:
+            i = code_end
             continue
-        scanned = _scan_link_target(text, match.end())
-        if scanned is None:
-            pos = match.end()
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
             continue
-        raw_target, end_pos = scanned
-        targets.append(raw_target)
-        pos = end_pos
+        if text[i] != "[":
+            i += 1
+            continue
+        j = i + 1
+        bracket_depth = 0
+        saw_nested_bracket = False
+        close_bracket = -1
+        while j < n:
+            span_end = _code_span_end(j, code_ranges, code_starts)
+            if span_end is not None:
+                j = span_end
+                continue
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "\n" and j + 1 < n and text[j + 1] == "\n":
+                break
+            if ch == "[":
+                bracket_depth += 1
+                saw_nested_bracket = True
+                j += 1
+                continue
+            if ch == "]":
+                if bracket_depth == 0:
+                    close_bracket = j
+                    break
+                bracket_depth -= 1
+                j += 1
+                continue
+            j += 1
+        if (
+            close_bracket >= 0
+            and close_bracket + 1 < n
+            and text[close_bracket + 1] == "("
+            and _code_span_end(close_bracket + 1, code_ranges, code_starts) is None
+        ):
+            scanned = _scan_link_target(text, close_bracket + 2)
+            if scanned is not None:
+                raw_target, end_pos = scanned
+                targets.append(raw_target)
+                i = (i + 1) if saw_nested_bracket else end_pos
+                continue
+        i += 1
     return targets
 
 
@@ -373,27 +470,34 @@ def self_test() -> int:
                 '[titled-url](target.md "see https://example.com") '
                 '[titled-parens](titled.md "see (notes)") '
                 "`[not-a-link](orphan.md)` "
+                "See [note about `foo[0](orphan.md)` here]. "
+                "[label `a](b)`](code-label.md) "
                 "[sub](sub/) "
                 "[angled-mailto](<mailto:user@example.com>) "
-                "[angled-anchor](<#sec>)\n",
+                "[angled-anchor](<#sec>)\n"
+                "Inline `` ``` `` before fence:\n"
+                "```md\n[fenced](orphan.md)\n```\n"
+                "````md\n```\n[nested](orphan.md)\n```\n````\n"
+                "~~~\n[tilde](orphan.md)\n~~~\n",
                 encoding="utf-8",
             )
             (root / "target.md").write_text("# Target\n", encoding="utf-8")
             (root / "titled.md").write_text("# Titled\n", encoding="utf-8")
+            (root / "code-label.md").write_text("# Code Label\n", encoding="utf-8")
             (root / "orphan.md").write_text("# Orphan\n", encoding="utf-8")
             (root / "sub").mkdir()
             (root / "sub" / "README.MD").write_text("# Sub\n", encoding="utf-8")
             subprocess.run(
-                ["git", "add", "Mixed.Md", "target.md", "titled.md", "orphan.md", "sub/README.MD"],
+                ["git", "add", "Mixed.Md", "target.md", "titled.md", "code-label.md", "orphan.md", "sub/README.MD"],
                 cwd=root,
                 check=True,
             )
             tracked = [rel(p) for p in tracked_markdown_files()]
-            expected_tracked = ["Mixed.Md", "orphan.md", "sub/README.MD", "target.md", "titled.md"]
+            expected_tracked = ["Mixed.Md", "code-label.md", "orphan.md", "sub/README.MD", "target.md", "titled.md"]
             if tracked != expected_tracked:
                 failures.append(f"tracked_markdown_files={tracked}, expected {expected_tracked}")
             targets = {rel(p) for p in outgoing_markdown_targets(root / "Mixed.Md", False)}
-            expected_targets = {"target.md", "titled.md", "sub/README.MD"}
+            expected_targets = {"target.md", "titled.md", "code-label.md", "sub/README.MD"}
             if targets != expected_targets:
                 failures.append(f"outgoing_markdown_targets={targets}, expected {expected_targets}")
     finally:

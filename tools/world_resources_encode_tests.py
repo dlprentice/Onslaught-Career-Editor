@@ -427,7 +427,7 @@ class StreamOutputTests(unittest.TestCase):
         self.assertEqual(b"pre-existing user data", existing.read_bytes())
         self.assert_game_unchanged()
 
-    def test_linked_input_and_selected_root_alias_can_be_read_without_writes(self) -> None:
+    def test_linked_input_and_selected_root_alias_are_refused_without_writes(self) -> None:
         alias = self.root / "game-alias"
         external = self.root / "external"
         external.mkdir()
@@ -435,16 +435,46 @@ class StreamOutputTests(unittest.TestCase):
         (linked_game / "data").mkdir(parents=True)
         archive = external / "200_res_PC.aya"
         archive.write_bytes(self.original)
+        real_parent = self.root / "real-parent"
+        nested_game = real_parent / "game"
+        shutil.copytree(self.game, nested_game)
+        sym_parent = self.root / "sym-parent"
         try:
             alias.symlink_to(self.game, target_is_directory=True)
             (linked_game / "data" / "resources").symlink_to(external, target_is_directory=True)
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
         except (NotImplementedError, OSError) as error:
             self.skipTest(f"directory symlinks unavailable: {error}")
-        for game in (alias, linked_game):
+        bad_games = (
+            alias,
+            linked_game,
+            sym_parent / "game",
+            sym_parent / ".." / "real-parent" / "game",
+        )
+        for game in bad_games:
             with self.subTest(game=game):
                 result = self.cli("extract", "--game", str(game), "--level", "200", "--stdout")
-                self.assertEqual(0, result.returncode, result.stderr)
-                self.assert_bundle_entry(json.loads(result.stdout), "world200.wrd", fixtures.world_body())
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual(b"", result.stdout)
+                mod_out = self.root / "refused-mod-out"
+                stage_res = self.cli("stage", "--game", str(game), "--level", "200", "--as-mod",
+                                     "--out", str(mod_out), "--id", "bad-game-mod", "--name", "Bad Game")
+                self.assertEqual(2, stage_res.returncode, stage_res.stderr)
+                self.assertFalse(mod_out.exists())
+        for bad_archive in (
+            sym_parent / "game" / "data" / "resources" / "200_res_PC.aya",
+            sym_parent / ".." / "real-parent" / "game" / "data" / "resources" / "200_res_PC.aya",
+        ):
+            with self.subTest(archive=bad_archive), self.assertRaises(enc.EncodeError):
+                enc.read_retail(bad_archive)
+        model_in_parent = real_parent / "model.json"
+        shutil.copyfile(self.model, model_in_parent)
+        for bad_model in (
+            sym_parent / "model.json",
+            sym_parent / ".." / "real-parent" / "model.json",
+        ):
+            with self.subTest(model=bad_model), self.assertRaises(enc.EncodeError):
+                enc.read_model_file(bad_model, "model")
         self.assertEqual(self.original, archive.read_bytes())
         self.assertEqual(["200_res_PC.aya"], sorted(p.name for p in external.iterdir()))
         self.assert_game_unchanged()
@@ -529,7 +559,8 @@ class StreamOutputTests(unittest.TestCase):
 
         def read_only_open(path, flags, *args, **kwargs):
             self.assertFalse(flags & write_flags, f"unexpected write flags for {path}")
-            opened.append(str(path))
+            if not (flags & getattr(os, "O_DIRECTORY", 0)):
+                opened.append(str(path))
             return original_open(path, flags, *args, **kwargs)
 
         def read_only_io_open(path, mode="r", *args, **kwargs):

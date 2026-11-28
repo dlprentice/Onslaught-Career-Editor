@@ -191,9 +191,10 @@ def check_named_things(level: int, worlds: dict, behaviours: dict, counts: colle
 
 def find_dir(game: Path, rel: str) -> Path | None:
     """A plain directory of the game folder by its path, in any letter case, never following links."""
-    here = game
-    if here.is_symlink() or not here.is_dir():
+    raw_game = Path(game)
+    if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         return None
+    here = Path(os.path.abspath(raw_game))
     for part in rel.split("/"):
         try:
             entries = sorted(here.iterdir())
@@ -321,9 +322,10 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
 
 def find_file(game: Path, rel: str) -> Path | None:
     """A plain file of the game folder by its path, in any letter case (a Windows install's names), without following links."""
-    here = game
-    if here.is_symlink() or not here.is_dir():
+    raw_game = Path(game)
+    if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         return None
+    here = Path(os.path.abspath(raw_game))
     parts = rel.split("/")
     for index, part in enumerate(parts):
         want_dir = index < len(parts) - 1

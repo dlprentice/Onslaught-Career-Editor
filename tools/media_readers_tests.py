@@ -615,6 +615,7 @@ class PngTests(unittest.TestCase):
         refusal(self, media.walk_png, media.PNG_SIGNATURE + png_chunk(b"tEXt", b"a\0b"),
                 "first chunk is not the image header")
         refusal(self, media.walk_png, good[:-12], "no end chunk")
+        refusal(self, media.walk_png, good[:-12] + png_chunk(b"IEND", b"\x00"), "invalid end chunk")
         refusal(self, media.walk_png, png_file(colour=6)[:8] + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 5, 0, 0, 0))
                 + png_chunk(b"IEND", b""), "unsupported image header")
         for depth in (0, 4):
@@ -694,6 +695,11 @@ class JpegTests(unittest.TestCase):
         refusal(self, media.walk_jpeg, jpeg_file(end=False), "entropy-coded data runs past the file")
         refusal(self, media.walk_jpeg, media.JPEG_START[:2] + segment(0xE0, b"x"), "no end of image")
         refusal(self, media.walk_jpeg, media.JPEG_START[:2] + bytes((255, 0xD9)), "no frame or scan")
+        for height, width in ((0, 5), (3, 0), (0, 0)):
+            zero_dim = (media.JPEG_START[:2]
+                        + segment(0xC0, struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00")
+                        + segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34" + bytes((255, 0xD9)))
+            refusal(self, media.walk_jpeg, zero_dim, "frame header has zero dimensions")
 
     def test_quantization_tables_that_do_not_hold_are_refused(self):
         for body in (quantization(2), quantization(0, 4), quantization()[:-1], quantization() + b"\x00"):

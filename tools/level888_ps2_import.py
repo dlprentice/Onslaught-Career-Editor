@@ -231,14 +231,77 @@ MAX_MANIFEST_BYTES = 1 << 20
 MAX_MOD_FILE_BYTES = enc.MAX_ARCHIVE_BYTES
 
 
-def _read_regular_bounded(path: Path, max_bytes: int, label: str | None = None) -> bytes:
-    """Read a regular non-symlink file once up to max_bytes without blocking on FIFOs."""
-    name = label or str(path)
+def _has_traversal_or_reparse(path: Path, *, allow_missing_tail: bool = False) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    parts = abs_path.parts[1:]
+    for index, component in enumerate(parts):
+        current /= component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return not allow_missing_tail
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+        if allow_missing_tail and index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            return True
+    return False
+
+
+def _open_regular_nofollow(path: Path, name: str) -> int:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ImportFailure(f"{name}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ImportFailure(f"{name} is not a plain file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise ImportFailure(f"{name} cannot be opened: {error.strerror or error}") from None
+    if _has_traversal_or_reparse(abs_path):
+        raise ImportFailure(f"{name} contains a symlink or reparse component")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, flags)
+        return os.open(abs_path, flags)
     except OSError as error:
         raise ImportFailure(f"{name} cannot be opened: {error.strerror or error}") from None
+
+
+def _read_regular_bounded(path: Path, max_bytes: int, label: str | None = None) -> bytes:
+    """Read a regular non-symlink file once up to max_bytes without blocking on FIFOs or following ancestor symlinks."""
+    name = label or str(path)
+    fd = _open_regular_nofollow(path, name)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -270,9 +333,11 @@ def _copy_regular_nofollow(src: str | os.PathLike[str], dst: str | os.PathLike[s
 def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     """mod.json and every file it lists, as the loader will check them: the folder is the id (or `expect_name`, for a copy not yet in its place), each file is there with
     its size and SHA-256, and nothing else is staged."""
-    folder_name = moddir.name if expect_name is None else expect_name
-    if moddir.is_symlink() or not moddir.is_dir():
+    raw_moddir = Path(moddir)
+    if _has_traversal_or_reparse(raw_moddir) or not raw_moddir.is_dir():
         raise ImportFailure(f"{moddir} is not a folder of a mod")
+    moddir = Path(os.path.abspath(raw_moddir))
+    folder_name = moddir.name if expect_name is None else expect_name
 
     def on_walk_error(error: OSError) -> None:
         raise ImportFailure(f"{moddir}: cannot traverse mod directory ({error.strerror or error})")
@@ -369,8 +434,10 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
     if relation is not None and not (real and into_real):
         raise ImportFailure(f"{user_dir} {relation} your own CE folder (your careers and settings): stage into a fresh folder (the default is "
                             f"{fresh_user_folder(env)})" + (" or give --into-my-real-folder" if real else ""))
-    if user_dir.is_symlink() or (user_dir.exists() and not user_dir.is_dir()):
+    raw_user_dir = Path(user_dir)
+    if _has_traversal_or_reparse(raw_user_dir, allow_missing_tail=True) or (raw_user_dir.exists() and not raw_user_dir.is_dir()):
         raise ImportFailure(f"{user_dir} is not a plain folder")
+    user_dir = Path(os.path.abspath(raw_user_dir))
     if real and not user_dir.is_dir():
         raise ImportFailure(f"{user_dir} is not there: start CE once so that it makes its own folder")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", clock())

@@ -625,8 +625,71 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _open_regular_nofollow(path: Path, label: str | None = None) -> int:
+    raw = Path(path)
+    prefix = f"{label}: " if label else ""
+    if ".." in raw.parts:
+        raise EncodeError(f"{prefix}parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise EncodeError(f"{prefix}not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise EncodeError(f"{prefix}cannot open {path} ({error.strerror or error})") from error
+    if _has_traversal_or_reparse(abs_path):
+        raise EncodeError(f"{prefix}symlink or reparse component is not allowed: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        return os.open(abs_path, flags)
+    except OSError as error:
+        raise EncodeError(f"{prefix}cannot open {path} ({error.strerror or error})") from error
+
+
 def read_retail(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    fd = _open_regular_nofollow(path)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise EncodeError(f"archive is not a regular file: {path}")
@@ -639,10 +702,14 @@ def read_retail(path: Path) -> bytes:
         os.close(fd)
 
 
-def level_archives(game: Path, *, allow_dir_symlinks: bool = True) -> dict[int, Path]:
+def level_archives(game: Path, *, allow_dir_symlinks: bool = False) -> dict[int, Path]:
     def is_dir(p: Path) -> bool:
         return p.is_dir() if allow_dir_symlinks else (not p.is_symlink() and p.is_dir())
 
+    raw_game = Path(game)
+    if not allow_dir_symlinks and _has_traversal_or_reparse(raw_game):
+        raise EncodeError("selected game folder must not contain symlinks or '..' traversal")
+    game = Path(os.path.abspath(raw_game))
     if not is_dir(game):
         raise EncodeError("selected game folder is not a regular directory" if not allow_dir_symlinks else "selected game folder is not a directory")
     try:
@@ -680,14 +747,23 @@ def level_archives(game: Path, *, allow_dir_symlinks: bool = True) -> dict[int, 
 
 
 def selected_game_root(path: Path) -> Path:
-    """Resolve the selected game before reading its archives."""
-    try:
-        game = Path(path).resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise EncodeError("selected game folder cannot be resolved") from error
-    if not game.is_dir():
+    """Validate the selected game folder without following symlinks or '..' traversal."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise EncodeError("selected game folder must not contain '..' traversal")
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise EncodeError("selected game folder cannot be resolved") from error
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise EncodeError("selected game folder must not contain symlinks or reparse points")
+    if not abs_path.is_dir():
         raise EncodeError("selected game folder is not a directory")
-    return game
+    return abs_path
 
 
 def require_stdout(stdout: bool, legacy_output: Path | None) -> None:
@@ -774,11 +850,7 @@ MAX_MODEL_BYTES = 64 << 20  # world_edit_move.py's model ceiling
 
 def read_model_file(path: Path, label: str) -> bytes:
     """A model JSON file as bytes, bounded; its SHA-256 is the identity world_edit_move.py's preview pins."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise EncodeError(f"{label}: cannot read the model file ({error.strerror or error})") from error
+    fd = _open_regular_nofollow(path, label=label)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -877,7 +949,7 @@ def cmd_stage_mod(args) -> int:
             staged[wanted_base] = data
         elif args.base_model_sha256 is not None or args.base_baseline_sha256 is not None:
             raise EncodeError("--base-model-sha256 and --base-baseline-sha256 pin the --base-world model; pass --base-world")
-        summary = mod_stage.stage_mod(args.out, game, args.id, staged, name=args.name, version=args.version,
+        summary = mod_stage.stage_mod(args.out, args.game, args.id, staged, name=args.name, version=args.version,
                                       author=author, description=description,
                                       ce_min=args.ce_min, ce_max=args.ce_max)
     except mod_stage.ModStageError as error:

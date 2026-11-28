@@ -216,19 +216,88 @@ def fold(value: str) -> str:
     return value.replace("/", "\\").casefold()
 
 
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _open_regular_nofollow(path: Path) -> int:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise CatalogInputError(f"not a regular file (parent traversal in path): {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise CatalogInputError(f"not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise CatalogInputError(f"could not safely open selected file: {path}") from error
+    if _has_traversal_or_reparse(abs_path):
+        raise CatalogInputError(f"not a regular file (symlink or reparse component): {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        return os.open(abs_path, flags)
+    except OSError as error:
+        raise CatalogInputError(f"could not safely open selected file: {path}") from error
+
+
 def read_install_file(path: Path) -> bytes:
-    """Read a bounded regular file once, refusing a final symlink or detected path/handle identity change."""
+    """Read a bounded regular file once, refusing ancestor/leaf symlinks, '..' traversal, or identity changes."""
     def identity(info: os.stat_result) -> tuple[int, ...]:
         return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        raise CatalogInputError(f"not a regular file (parent traversal in path): {path}")
+    abs_path = Path(os.path.abspath(raw_path))
     try:
-        path_before = path.lstat()
+        path_before = abs_path.lstat()
         if not stat.S_ISREG(path_before.st_mode):
             raise CatalogInputError(f"not a regular file: {path}")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(path, flags)
+        if _has_traversal_or_reparse(abs_path):
+            raise CatalogInputError(f"not a regular file (symlink or reparse component): {path}")
+    except CatalogInputError:
+        raise
     except OSError as error:
         raise CatalogInputError(f"could not safely open selected file: {path}") from error
+    fd = _open_regular_nofollow(abs_path)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or identity(before) != identity(path_before):
@@ -244,7 +313,11 @@ def read_install_file(path: Path) -> bytes:
             total += len(chunk)
         after = os.fstat(fd)
         try:
-            path_after = path.lstat()
+            if _has_traversal_or_reparse(abs_path):
+                raise CatalogInputError(f"file changed while it was read: {path}")
+            path_after = abs_path.lstat()
+        except CatalogInputError:
+            raise
         except OSError as error:
             raise CatalogInputError(f"file changed while it was read: {path}") from error
         if total != before.st_size or identity(after) != identity(before) or identity(path_after) != identity(before):
@@ -284,8 +357,10 @@ def walk_install(game: Path) -> list[dict]:
     among the directories and does not enter), is a non-regular row: it is listed, never followed. A folder that cannot
     be listed, or lists its names but cannot be searched, is refused (CatalogInputError) rather than its files silently
     left out."""
-    if game.is_symlink() or not game.is_dir():
+    raw_game = Path(game)
+    if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         raise CatalogInputError("the selected folder is a link or is not a directory")
+    game = Path(os.path.abspath(raw_game))
 
     def unlistable(error: OSError) -> None:
         where = Path(error.filename) if error.filename else game
@@ -541,9 +616,10 @@ def _find_walked_file(game: Path, files: list[dict] | None, target_lower: str) -
             if row.get("size") is not None and row["path"].casefold() == target_lower
         ]
         return matches[0] if len(matches) == 1 else None
-    here = game
-    if here.is_symlink() or not here.is_dir():
+    raw_game = Path(game)
+    if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
         return None
+    here = Path(os.path.abspath(raw_game))
     parts = target_lower.split("/")
     for index, part in enumerate(parts):
         want_dir = index < len(parts) - 1
@@ -2565,11 +2641,15 @@ def code_references(decomp: Path | None) -> dict:
     refs = {"textures": [], "meshes": [], "effects": [], "particles": [], "videos": [], "source": None}
     if decomp is None:
         return refs
+    raw_decomp = Path(decomp)
+    if _has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
+        raise CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
+    decomp = Path(os.path.abspath(raw_decomp))
     src = decomp / "src"
+    if src.is_symlink():
+        raise CatalogInputError("the selected source and its src directory must not be symlinks")
     if not src.is_dir():
         raise CatalogInputError("the selected source has no src directory")
-    if decomp.is_symlink() or src.is_symlink():
-        raise CatalogInputError("the selected source and its src directory must not be symlinks")
     head = git_head_of(decomp)
     refs["source"] = (f"selected source src/ (git HEAD {head}; working tree not verified)" if head else
                       "selected source src/ (unknown commit)")
@@ -3684,6 +3764,8 @@ def git_head() -> str | None:
 
 
 def output_is_ignored_local_data(out: Path) -> bool:
+    if ".." in Path(out).parts:
+        return False
     allowed = Path(os.path.abspath(ROOT / "local-data"))
     candidate = Path(os.path.abspath(out))
     try:

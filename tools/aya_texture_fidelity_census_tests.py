@@ -4,17 +4,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
+import io
 import json
 import struct
 import tempfile
 import unittest
+import zipfile
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
+import aya_archive_inventory as aya
 import aya_cross_platform_compare as cross
 import aya_texture_fidelity_census as census
+from safe_generated_output import UnsafeGeneratedOutputError
 
 
 def chunk(tag: bytes, body: bytes) -> bytes:
@@ -577,6 +583,152 @@ class SerializedTextureMetadataTests(unittest.TestCase):
                        dict(max_mips_per_frame=33), dict(max_total_mips=1025)):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 census.TextureDescriptorLimits(**kwargs)
+
+
+class AyaTextureFidelityCensusCliTests(unittest.TestCase):
+    @staticmethod
+    def _pack_aya(raw: bytes) -> bytes:
+        compressed = zlib.compress(raw)
+        return struct.pack("<I", len(compressed)) + compressed
+
+    def _build_fixture_inputs(self, base: Path) -> tuple[Path, Path, Path, Path]:
+        pc_root = base / "pc"
+        (pc_root / "dxtntextures").mkdir(parents=True)
+        (pc_root / "textures").mkdir(parents=True)
+        pc_raw = chunk(b"LVLR", struct.pack("<I", 103)) + chunk(
+            b"TEXT",
+            texture_payload(
+                platform="PC",
+                name="meshtex\\test.tga",
+                width=8,
+                height=8,
+                format_code=1,
+                frame_mips=(2,),
+            ),
+        )
+        xbox_raw = chunk(b"LVLR", struct.pack("<I", 103)) + chunk(
+            b"TEXT",
+            texture_payload(
+                platform="XBOX",
+                name="meshtex\\test.tga",
+                width=8,
+                height=8,
+                format_code=6,
+                frame_mips=(2,),
+            ),
+        )
+        (pc_root / "100_res_PC.aya").write_bytes(self._pack_aya(pc_raw))
+        (pc_root / "dxtntextures" / "meshtex%test.tga(0)A1R5G5B5.aya").write_bytes(
+            self._pack_aya(dds(width=8, height=8, mip_count=2, storage="DXT1"))
+        )
+        xbox_zip = base / "xbox.zip"
+        with zipfile.ZipFile(xbox_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("data/resources/100_res_XBOX.aya", xbox_raw)
+        cmp_out = base / "cmp-out"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                0,
+                cross.main(
+                    [
+                        "--pc-root",
+                        str(pc_root),
+                        "--xbox-zip",
+                        str(xbox_zip),
+                        "--output-root",
+                        str(cmp_out),
+                        "--prefix",
+                        "cmp",
+                    ]
+                ),
+            )
+        geom_tsv = cmp_out / "cmp-geometry.tsv"
+        src_cpp = base / "ResourceAccumulator.cpp"
+        src_cpp.write_text("// synthetic source fixture\n", encoding="utf-8")
+        return pc_root, xbox_zip, geom_tsv, src_cpp
+
+    def test_cli_main_runs_end_to_end_and_writes_all_outputs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aya-fidelity-cli-") as tmp:
+            root = Path(tmp)
+            pc_root, xbox_zip, geom_tsv, src_cpp = self._build_fixture_inputs(root / "inputs")
+            out_dir = root / "out"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = census.main(
+                    [
+                        "--pc-resource-root",
+                        str(pc_root),
+                        "--xbox-zip",
+                        str(xbox_zip),
+                        "--pair-geometry",
+                        str(geom_tsv),
+                        "--resource-accumulator-source",
+                        str(src_cpp),
+                        "--output-root",
+                        str(out_dir),
+                        "--prefix",
+                        "test-fid",
+                    ]
+                )
+            self.assertEqual(0, rc)
+            for suffix in ("summary.json", "occurrences.tsv", "frames.tsv", "mips.tsv", "variants.tsv"):
+                self.assertTrue((out_dir / f"test-fid-{suffix}").is_file(), suffix)
+            summary = json.loads((out_dir / "test-fid-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(census.SCHEMA, summary["schemaVersion"])
+            self.assertEqual(1, summary["sources"]["pc"]["resourceArchiveCount"])
+
+    def test_cli_and_helpers_refuse_traversal_and_ancestor_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aya-fidelity-guard-") as tmp:
+            root = Path(tmp)
+            real_parent = root / "real"
+            pc_root, xbox_zip, geom_tsv, src_cpp = self._build_fixture_inputs(real_parent)
+            sym_parent = root / "sym"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            good_out = root / "good-out"
+
+            def argv_for(
+                *,
+                pc: Path = pc_root,
+                xz: Path = xbox_zip,
+                gm: Path = geom_tsv,
+                src: Path = src_cpp,
+                out: Path = good_out,
+            ) -> list[str]:
+                return [
+                    "--pc-resource-root", str(pc),
+                    "--xbox-zip", str(xz),
+                    "--pair-geometry", str(gm),
+                    "--resource-accumulator-source", str(src),
+                    "--output-root", str(out),
+                    "--prefix", "refused",
+                ]
+
+            input_cases = [
+                ("pc_sym", dict(pc=sym_parent / "pc")),
+                ("pc_dotdot", dict(pc=sym_parent / ".." / "real" / "pc")),
+                ("zip_sym", dict(xz=sym_parent / "xbox.zip")),
+                ("zip_dotdot", dict(xz=sym_parent / ".." / "real" / "xbox.zip")),
+                ("geom_sym", dict(gm=sym_parent / "cmp-out" / "cmp-geometry.tsv")),
+                ("geom_dotdot", dict(gm=sym_parent / ".." / "real" / "cmp-out" / "cmp-geometry.tsv")),
+                ("src_sym", dict(src=sym_parent / "ResourceAccumulator.cpp")),
+                ("src_dotdot", dict(src=sym_parent / ".." / "real" / "ResourceAccumulator.cpp")),
+            ]
+            for label, overrides in input_cases:
+                with self.subTest(case=label):
+                    with self.assertRaises((ValueError, aya.ArchiveObservationError)):
+                        census.main(argv_for(**overrides))
+                    self.assertFalse(good_out.exists())
+
+            for bad_out in (sym_parent / "out-sym", sym_parent / ".." / "out-dotdot"):
+                with self.subTest(output_root=bad_out):
+                    with self.assertRaises(UnsafeGeneratedOutputError):
+                        census.main(argv_for(out=bad_out))
+            self.assertFalse((real_parent / "out-sym").exists())
+            self.assertFalse((root / "out-dotdot").exists())
+
+            with self.assertRaises((ValueError, aya.ArchiveObservationError)):
+                census.read_geometry_pairs(sym_parent / ".." / "real" / "cmp-out" / "cmp-geometry.tsv")
+            with self.assertRaises((ValueError, aya.ArchiveObservationError)):
+                census.scan_dds_shelves(sym_parent / ".." / "real" / "pc", frozenset({"meshtex\\test.tga"}))
 
 
 if __name__ == "__main__":

@@ -209,9 +209,10 @@ class Context:
             if len(matches) == 1:
                 return matches[0]
             raise AccountError(f"{'ambiguous' if len(matches) > 1 else 'missing'} {target_lower}")
-        here = self.game
-        if here.is_symlink() or not here.is_dir():
+        raw_game = Path(self.game)
+        if cc._has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
             raise AccountError(f"missing {target_lower}")
+        here = Path(os.path.abspath(raw_game))
         parts = target_lower.split("/")
         for index, part in enumerate(parts):
             want_dir = index < len(parts) - 1
@@ -1488,15 +1489,25 @@ def code_words(decomp: Path | None) -> frozenset[str]:
     """The folded words of every string literal in the selected source, to test a file's stem against."""
     if decomp is None:
         return frozenset()
+    raw_decomp = Path(decomp)
+    if cc._has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
+        raise cc.CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
+    decomp_abs = Path(os.path.abspath(raw_decomp))
     words: set[str] = set()
-    src_dir = decomp / "src"
-    if src_dir.is_symlink() or not src_dir.is_dir():
+    src_dir = decomp_abs / "src"
+    if src_dir.is_symlink():
+        raise cc.CatalogInputError("the selected source and its src directory must not be symlinks")
+    if not src_dir.is_dir():
         return frozenset()
-    for path in sorted(src_dir.rglob("*")):
-        if path.suffix.casefold() in (".cpp", ".h") and not path.is_symlink() and path.is_file():
-            text = cc.read_install_file(path).decode("latin-1")
-            for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
-                words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dir_path = Path(dirpath)
+        dirnames[:] = sorted(name for name in dirnames if not (dir_path / name).is_symlink())
+        for filename in sorted(filenames):
+            path = dir_path / filename
+            if path.suffix.casefold() in (".cpp", ".h") and not path.is_symlink() and path.is_file():
+                text = cc.read_install_file(path).decode("latin-1")
+                for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
+                    words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
     return frozenset(words)
 
 

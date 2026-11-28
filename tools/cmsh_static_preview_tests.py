@@ -1788,6 +1788,31 @@ class CmshStaticPreviewTests(unittest.TestCase):
             with self.assertRaisesRegex(preview.CmshProfileError, "reparse component"):
                 preview._validate_no_reparse_descendant(path, root, checkout, must_exist=False)
 
+    def test_parent_traversal_is_refused_in_local_paths(self) -> None:
+        checkout = Path(__file__).resolve().parents[1]
+        input_parent = checkout / "local-lab" / "rebuild-godot" / "input"
+        output_parent = checkout / "local-lab" / "rebuild-godot" / "generated"
+        input_parent.mkdir(parents=True, exist_ok=True)
+        output_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=input_parent) as input_temp, tempfile.TemporaryDirectory(dir=output_parent) as output_temp:
+            input_root, output_root = Path(input_temp), Path(output_temp)
+            (input_root / "a.aya").write_bytes(build_fixture_aya())
+            sym_input = input_parent / (input_root.name + "-sym")
+            try:
+                sym_input.symlink_to(input_root, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"directory symlinks unavailable: {error}")
+            try:
+                with self.assertRaisesRegex(preview.CmshProfileError, "local path confinement"):
+                    preview._absolute_lexical(sym_input / ".." / input_root.name)
+                with self.assertRaisesRegex(preview.CmshProfileError, "local path confinement"):
+                    preview.publish_anonymous_previews(checkout, sym_input / ".." / input_root.name, output_root)
+                with self.assertRaisesRegex(preview.CmshProfileError, "local path confinement"):
+                    preview.publish_anonymous_previews(checkout, input_root, output_root / ".." / output_root.name)
+                self.assertEqual([], list(output_root.iterdir()))
+            finally:
+                sym_input.unlink(missing_ok=True)
+
 
 def _mutate_part(mesh: preview.ParsedMesh, index: int, **changes: object) -> preview.ParsedMesh:
     """Replace one field of one part in both the file view and the geometry view."""

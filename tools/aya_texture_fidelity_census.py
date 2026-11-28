@@ -19,7 +19,9 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
+import stat
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -29,7 +31,7 @@ from zipfile import ZipFile, ZipInfo
 
 import aya_archive_inventory as aya
 import aya_cross_platform_compare as cross
-from safe_generated_output import SecuredOutputRoot
+from safe_generated_output import SecuredOutputRoot, validate_disjoint_output_root
 
 
 SCHEMA = "bea.pc-xbox-aya-texture-fidelity-census.v1"
@@ -210,9 +212,98 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _absolutize_preserving_traversal(path: Path) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return raw if raw.is_absolute() else (Path(os.getcwd()) / raw)
+    return Path(os.path.abspath(raw))
+
+
+def _validate_input_path(path: Path, *, expect_dir: bool) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    info = os.lstat(current)
+    for component in abs_path.parts[1:]:
+        current /= component
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError(f"symlink or reparse path component is not allowed: {current}")
+    if expect_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise FileNotFoundError(abs_path)
+    elif not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"input is not a regular file: {abs_path}")
+    return abs_path
+
+
+def _open_regular_nofollow(
+    path: Path,
+    *,
+    mode: str = "rb",
+    encoding: str | None = None,
+    newline: str | None = None,
+):
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise ValueError(f"parent directory traversal is not allowed: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise ValueError(f"input is not a regular file: {path}")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            fd = current_fd
+            current_fd = None
+        except OSError:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise
+    else:
+        _validate_input_path(abs_path, expect_dir=False)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(abs_path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"input is not a regular file: {path}")
+        kwargs: dict[str, object] = {}
+        if encoding is not None:
+            kwargs["encoding"] = encoding
+        if newline is not None:
+            kwargs["newline"] = newline
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with _open_regular_nofollow(path, mode="rb") as stream:
         for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -648,10 +739,12 @@ def scan_dds_shelves(
     pc_resource_root: Path,
     selected_names: frozenset[str],
 ) -> tuple[dict[tuple[str, int, int], DdsFrame], dict[str, object]]:
-    dxt_root = pc_resource_root / "dxtntextures"
-    mustbe_root = pc_resource_root / "textures"
-    if not dxt_root.is_dir() or not mustbe_root.is_dir():
-        raise ValueError("PC resource root lacks dxtntextures/textures")
+    pc_resource_root = _validate_input_path(pc_resource_root, expect_dir=True)
+    try:
+        dxt_root = _validate_input_path(pc_resource_root / "dxtntextures", expect_dir=True)
+        mustbe_root = _validate_input_path(pc_resource_root / "textures", expect_dir=True)
+    except FileNotFoundError as error:
+        raise ValueError("PC resource root lacks dxtntextures/textures") from error
 
     selected: dict[tuple[str, int, int], DdsFrame] = {}
     manifests: dict[str, list[str]] = {"dxtntextures": [], "textures": []}
@@ -925,10 +1018,11 @@ def classify_frame_comparison(
 def read_geometry_pairs(
     geometry_path: Path,
 ) -> tuple[list[GeometryPair], dict[str, object]]:
+    geometry_path = _validate_input_path(geometry_path, expect_dir=False)
     pc: dict[tuple[str, str, int], dict[str, str]] = {}
     xbox: dict[tuple[str, str, int], dict[str, str]] = {}
     row_count = 0
-    with geometry_path.open("r", encoding="utf-8", newline="") as stream:
+    with _open_regular_nofollow(geometry_path, mode="r", encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         if tuple(reader.fieldnames or ()) != GEOMETRY_REQUIRED_FIELDS:
             raise ValueError("pair geometry columns do not match v2")
@@ -1055,6 +1149,8 @@ def process_corpus(
     list[dict[str, object]],
     list[dict[str, object]],
 ]:
+    pc_resource_root = _validate_input_path(pc_resource_root, expect_dir=True)
+    xbox_zip = _validate_input_path(xbox_zip, expect_dir=False)
     by_resource: dict[str, list[GeometryPair]] = defaultdict(list)
     for pair in pairs:
         by_resource[pair.resource_id].append(pair)
@@ -1088,7 +1184,7 @@ def process_corpus(
     code7_extent: Counter[str] = Counter()
     used_dds_keys: set[tuple[str, int, int]] = set()
 
-    with ZipFile(xbox_zip) as archive:
+    with _open_regular_nofollow(xbox_zip, mode="rb") as zip_stream, ZipFile(zip_stream) as archive:
         xbox_members: dict[str, ZipInfo] = {}
         for info in archive.infolist():
             if not info.filename.casefold().endswith("_res_xbox.aya"):
@@ -1595,6 +1691,8 @@ def write_outputs(
     variant_rows: list[dict[str, object]],
     protected_sources: tuple[Path, ...],
 ) -> list[Path]:
+    output_root = _absolutize_preserving_traversal(output_root)
+    protected_sources = tuple(_absolutize_preserving_traversal(p) for p in protected_sources)
     paths = [
         output_root / f"{prefix}-summary.json",
         output_root / f"{prefix}-occurrences.tsv",
@@ -1632,19 +1730,15 @@ def main(argv: list[str] | None = None) -> int:
         for character in args.prefix
     ):
         raise ValueError("prefix must contain only lowercase ASCII letters, digits, and hyphens")
-    pc_resource_root = Path(os.path.abspath(args.pc_resource_root))
-    if not pc_resource_root.is_dir():
-        raise FileNotFoundError(pc_resource_root)
-    xbox_zip = Path(os.path.abspath(args.xbox_zip))
-    if not xbox_zip.is_file():
-        raise FileNotFoundError(xbox_zip)
-    geometry_path = Path(os.path.abspath(args.pair_geometry))
-    if not geometry_path.is_file():
-        raise FileNotFoundError(geometry_path)
-    source_file = Path(os.path.abspath(args.resource_accumulator_source))
-    if not source_file.is_file():
-        raise FileNotFoundError(source_file)
-    output_root = Path(os.path.abspath(args.output_root))
+    pc_resource_root = _validate_input_path(args.pc_resource_root, expect_dir=True)
+    xbox_zip = _validate_input_path(args.xbox_zip, expect_dir=False)
+    geometry_path = _validate_input_path(args.pair_geometry, expect_dir=False)
+    source_file = _validate_input_path(args.resource_accumulator_source, expect_dir=False)
+    output_root = _absolutize_preserving_traversal(args.output_root)
+    validate_disjoint_output_root(
+        output_root,
+        (pc_resource_root, xbox_zip, geometry_path, source_file),
+    )
 
     pairs, geometry = read_geometry_pairs(geometry_path)
     selected_names = frozenset(pair.logical_name for pair in pairs)
@@ -1662,7 +1756,11 @@ def main(argv: list[str] | None = None) -> int:
         pairs=pairs,
         dds_frames=dds_frames,
     )
-    pc_resource_count = len(list(pc_resource_root.glob("*_res_PC.aya", case_sensitive=False)))
+    pc_resource_count = sum(
+        1
+        for path in pc_resource_root.glob("*_res_PC.aya", case_sensitive=False)
+        if not path.is_symlink() and path.is_file()
+    )
     source_sha256 = sha256_file(source_file)
     xbox_sha256 = sha256_file(xbox_zip)
     if args.proof_profile == KNOWN_PROFILE:

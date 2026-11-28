@@ -167,6 +167,75 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _is_regular_directory_chain(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return False
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    try:
+        root_info = os.lstat(current)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(root_info.st_mode):
+        return False
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def _open_regular_nofollow(path: Path, rel: str) -> int:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise BuildError(f"{rel}: parent directory traversal is not allowed")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise BuildError(f"{rel}: not a regular file")
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        current_fd: int | None = None
+        try:
+            current_fd = os.open(parts[0], dir_flags)
+            for index, component in enumerate(parts[1:]):
+                is_last = index == len(parts) - 2
+                child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = child_fd
+            return current_fd
+        except OSError as error:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise BuildError(f"{rel}: cannot be opened ({error.strerror or error})") from error
+    if not _is_regular_directory_chain(abs_path.parent):
+        raise BuildError(f"{rel}: symlink or reparse component is not allowed")
+    try:
+        return os.open(abs_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as error:
+        raise BuildError(f"{rel}: cannot be opened ({error.strerror or error})") from error
+
+
 class Install:
     """Read-only access to the player's game folder. A file is found without regard to case, the file itself is opened without
     following a link, read to a bound and recorded by SHA-256; a pinned file with another hash is a warning (or, with strict,
@@ -180,10 +249,14 @@ class Install:
         self._cache: dict[str, bytes] = {}
 
     def find(self, rel: str) -> Path | None:
-        at = self.root
-        if at.is_symlink() or not at.is_dir():
+        if not _is_regular_directory_chain(self.root):
+            return None
+        if "\\" in rel:
             return None
         parts = rel.split("/")
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            return None
+        at = Path(os.path.abspath(self.root))
         for index, part in enumerate(parts):
             try:
                 names = sorted(entry.name for entry in os.scandir(at) if entry.name.lower() == part.lower())
@@ -210,10 +283,7 @@ class Install:
         found = self.find(rel)
         if found is None:
             raise BuildError(f"{rel}: the game folder has no such file")
-        try:
-            fd = os.open(found, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError as error:
-            raise BuildError(f"{rel}: cannot be opened ({error.strerror})") from error
+        fd = _open_regular_nofollow(found, rel)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise BuildError(f"{rel}: not a regular file")

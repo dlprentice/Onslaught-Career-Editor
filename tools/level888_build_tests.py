@@ -948,6 +948,19 @@ class CommandLineTests(FolderTest):
         link_game = self.root / "link-game"
         link_game.symlink_to(self.game, target_is_directory=True)
         self.assertFalse(lvl.Install(link_game).has("data/default physics.dat"))
+        with self.assertRaises(lvl.BuildError):
+            lvl.Install(link_game).read("data/default physics.dat", 1 << 20)
+        real_parent = self.root / "real-parent"
+        nested_game = real_parent / "game"
+        shutil.copytree(self.game, nested_game)
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+        for bad_game in (sym_parent / "game", sym_parent / ".." / "real-parent" / "game"):
+            with self.subTest(game=bad_game):
+                self.assertFalse(lvl.Install(bad_game).has("data/default physics.dat"))
+                self.assertIsNone(lvl.Install(bad_game).find("data/default physics.dat"))
+                with self.assertRaises(lvl.BuildError):
+                    lvl.Install(bad_game).read("data/default physics.dat", 1 << 20)
         (self.game / "data/DUP.DAT").write_bytes(b"a")
         (self.game / "data/dup.dat").write_bytes(b"b")
         with self.assertRaisesRegex(lvl.BuildError, "ambiguous"):

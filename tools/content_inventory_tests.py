@@ -1811,6 +1811,62 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(list(inv.shipped_scripts(game, unread)), [])
             self.assertEqual(unread, {})
 
+    def test_jpeg_fields_parity_with_media_readers_and_symlink_traversal_refusals(self):
+        # Zero dimensions, zero components, bad SOF length, bad sampling factors, bad quant selector,
+        # and duplicate component IDs must all fail closed in both gate.jpeg_fields and media_readers.walk_jpeg.
+        bad_jpegs = [
+            ("zero width", media_fixtures.media.JPEG_START[:2]
+             + media_fixtures.segment(0xC0, struct.pack(">BHHB", 8, 3, 0, 1) + b"\x01\x11\x00")
+             + media_fixtures.segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34\xff\xd9"),
+            ("zero height", media_fixtures.media.JPEG_START[:2]
+             + media_fixtures.segment(0xC0, struct.pack(">BHHB", 8, 0, 5, 1) + b"\x01\x11\x00")
+             + media_fixtures.segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34\xff\xd9"),
+            ("zero components", media_fixtures.jpeg_file(count=0, components=b"")),
+            ("length mismatch", media_fixtures.jpeg_file(count=2, components=b"\x01\x11\x00")),
+            ("bad sampling high", media_fixtures.jpeg_file(count=1, components=b"\x01\x51\x00")),
+            ("bad sampling low", media_fixtures.jpeg_file(count=1, components=b"\x01\x10\x00")),
+            ("bad quant selector", media_fixtures.jpeg_file(count=1, components=b"\x01\x11\x04")),
+            ("duplicate component id", media_fixtures.jpeg_file(count=2, components=b"\x01\x11\x00\x01\x11\x00")),
+        ]
+        for label, data in bad_jpegs:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    gate.jpeg_fields(data)
+                with self.assertRaises(media_fixtures.media.FormatError):
+                    media_fixtures.media.walk_jpeg(data)
+
+        # code_words, Context._find_regular_file, and gate.run must refuse ancestor symlinks and '..' traversal.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_parent = root / "real"
+            decomp = real_parent / "decomp"
+            (decomp / "src").mkdir(parents=True)
+            (decomp / "src" / "a.cpp").write_text('const char *s = "hello";\n', encoding="utf-8")
+            game = real_parent / "game"
+            authored(game)
+            out = real_parent / "inv"
+            inv.write_outputs(out, game, inv.build_inventory(game))
+            sym_parent = root / "sym"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            for bad_decomp in (sym_parent / "decomp", sym_parent / ".." / "real" / "decomp"):
+                with self.subTest(decomp=bad_decomp), self.assertRaises(ValueError):
+                    inv.code_words(bad_decomp)
+            # Symlinked src/ inside decomp must also be refused.
+            linked_decomp = real_parent / "linked-decomp"
+            linked_decomp.mkdir()
+            (linked_decomp / "src").symlink_to(decomp / "src", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                inv.code_words(linked_decomp)
+            # Context._find_regular_file refuses ancestor symlink and '..' in game root.
+            for bad_game in (sym_parent / "game", sym_parent / ".." / "real" / "game"):
+                with self.subTest(game=bad_game):
+                    with self.assertRaises(inv.AccountError):
+                        inv.Context(bad_game)._find_regular_file("data/default physics.dat")
+                    self.assertTrue(gate.run(bad_game, out, compose=False).failures)
+            for bad_inv in (sym_parent / "inv", sym_parent / ".." / "real" / "inv"):
+                with self.subTest(inventory=bad_inv):
+                    self.assertTrue(gate.run(game, bad_inv, compose=False).failures)
+
 
 if __name__ == "__main__":
     os.environ.pop("DISPLAY", None)

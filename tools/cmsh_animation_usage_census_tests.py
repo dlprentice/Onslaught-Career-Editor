@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 from dataclasses import replace
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -841,6 +843,38 @@ class OutputBoundaryTests(unittest.TestCase):
         self.assertTrue(census._output_is_ignored(census.ROOT / ".artifacts/census.json"))
         self.assertFalse(census._output_is_ignored(census.ROOT / "tools/census.json"))
         self.assertFalse(census._output_is_ignored(Path("C:/elsewhere/local-lab/census.json")))
+        self.assertFalse(census._output_is_ignored(census.ROOT / "local-lab" / ".." / "tools" / "census.json"))
+        self.assertFalse(census._output_is_ignored(census.ROOT / "tools" / ".." / "local-lab" / "census.json"))
+
+    def test_traversal_and_ancestor_symlinks_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="census-traversal-") as directory:
+            root = Path(directory)
+            real_parent = root / "real"
+            data_root = real_parent / "data"
+            _write_census_root(data_root, loose={"m_authored.msh.aya": _catalog_stream(name="Loose")}, embedded={})
+            sym_parent = root / "sym"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            for bad_data in (sym_parent / "data", sym_parent / ".." / "real" / "data"):
+                with self.subTest(data_root=bad_data), self.assertRaises(census.ArchiveObservationError):
+                    census.build_census(bad_data)
+            with self.assertRaises(census.ArchiveObservationError):
+                census.build_census(data_root, sym_parent / ".." / "real" / "INDEX.jsonl")
+            out_dir = census.ROOT / "local-lab" / "tmp-census-traversal-test"
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc_in = census.main([
+                    "--data-root", str(sym_parent / ".." / "real" / "data"),
+                    "--json-out", str(out_dir / "report.json"),
+                ])
+            self.assertEqual(2, rc_in)
+            stderr_buf2 = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf2), self.assertRaises(SystemExit) as caught:
+                census.main([
+                    "--data-root", str(data_root),
+                    "--json-out", str(census.ROOT / "local-lab" / ".." / "local-lab" / "report.json"),
+                ])
+            self.assertEqual(2, caught.exception.code)
+            self.assertFalse(out_dir.exists())
 
 
 DATA_ROOT = Path(

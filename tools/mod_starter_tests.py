@@ -493,6 +493,77 @@ sys.exit(0)
             discovered = mod_starter.discover_catalog_targets(bool_catalog)
             self.assertEqual([], discovered["targets"])
 
+            # Ancestor symlink, '..' traversal, symlinked catalog files, and FIFOs must fail closed
+            # across discover_catalog_targets, validate_with_bea, and --validate-only.
+            real_parent = root / "real-parent"
+            cat_dir = real_parent / "cat"
+            cat_dir.mkdir(parents=True)
+            (cat_dir / "assets.jsonl").write_text(
+                json.dumps({"type": "table", "source": {"container": "data/language/english.dat"}}) + "\n",
+                encoding="utf-8",
+            )
+            cat_json = real_parent / "cat.json"
+            cat_json.write_text(
+                json.dumps([{"type": "table", "source": {"container": "data/language/english.dat"}}]),
+                encoding="utf-8",
+            )
+            sym_parent = root / "sym-parent"
+            sym_parent.symlink_to(real_parent, target_is_directory=True)
+            for bad_cat in (
+                sym_parent / "cat",
+                sym_parent / ".." / "real-parent" / "cat",
+                sym_parent / "cat.json",
+                sym_parent / ".." / "real-parent" / "cat.json",
+            ):
+                with self.subTest(catalog=bad_cat), self.assertRaises(mod_starter.ModStarterError):
+                    mod_starter.discover_catalog_targets(bad_cat)
+            linked_cat = real_parent / "linked-cat"
+            linked_cat.mkdir()
+            (linked_cat / "assets.jsonl").symlink_to(cat_dir / "assets.jsonl")
+            with self.assertRaises(mod_starter.ModStarterError):
+                mod_starter.discover_catalog_targets(linked_cat)
+            fifo_cat = real_parent / "fifo.json"
+            os.mkfifo(fifo_cat)
+            with self.assertRaises(mod_starter.ModStarterError):
+                mod_starter.discover_catalog_targets(fifo_cat)
+
+            staged_parent = real_parent / "staged"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    0,
+                    mod_starter.main(
+                        ["--out", str(staged_parent), "--id", "ce-example-starter",
+                         "--world-level", "100", "--world-fixture"]
+                    ),
+                )
+            for bad_mod_root in (
+                sym_parent / "staged" / "ce-example-starter",
+                sym_parent / ".." / "real-parent" / "staged" / "ce-example-starter",
+            ):
+                with self.subTest(mod_root=bad_mod_root), self.assertRaises(mod_starter.ModStarterError):
+                    mod_starter.validate_with_bea(mock_ok, bad_mod_root, "ce-example-starter")
+            for bad_out in (sym_parent / "staged", sym_parent / ".." / "real-parent" / "staged"):
+                err = io.StringIO()
+                with self.subTest(validate_only_out=bad_out), redirect_stderr(err):
+                    rc_bad = mod_starter.main(
+                        ["--out", str(bad_out), "--id", "ce-example-starter",
+                         "--validate-only", "--validate-with", str(mock_ok)]
+                    )
+                self.assertEqual(2, rc_bad)
+            with self.assertRaises(mod_starter.ModStarterError):
+                mod_starter.validate_with_bea(
+                    sym_parent / ".." / "bea-ok",
+                    staged_parent / "ce-example-starter",
+                    "ce-example-starter",
+                )
+            with self.assertRaises(mod_starter.ModStarterError):
+                mod_starter.validate_with_bea(
+                    mock_ok,
+                    staged_parent / "ce-example-starter",
+                    "ce-example-starter",
+                    game_dir=sym_parent / ".." / "real-game",
+                )
+
     def test_discover_bea_runtime_libs_requires_dxvk_present(self):
         from unittest import mock
         clean_env = {k: v for k, v in os.environ.items() if k != "BEA_PORT_DATA"}

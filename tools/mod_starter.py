@@ -58,6 +58,7 @@ MAX_PATH_CHARS = 240
 MAX_PATH_COMPONENTS = 12
 MAX_COMPONENT_CHARS = 128
 MAX_FILE_BYTES = 64 << 20
+MAX_CATALOG_BYTES = 128 << 20
 MAX_TOTAL_BYTES = 1 << 30
 MAX_WORLD_BYTES = 4 << 20
 MAX_FILES_PER_MOD = 4096
@@ -315,7 +316,7 @@ def _has_traversal_or_reparse(path: Path) -> bool:
     return False
 
 
-def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
+def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES, *, allow_empty: bool = False) -> bytes:
     """Read a regular, non-symlink file within `max_bytes`, refusing ancestor symlinks and '..' traversal."""
     raw = Path(path)
     if ".." in raw.parts:
@@ -365,8 +366,9 @@ def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
         finfo = os.fstat(fd)
         if not stat.S_ISREG(finfo.st_mode):
             raise ModStarterError(f"{path}: must be a regular file (not a symlink or directory)")
-        if finfo.st_size <= 0 or finfo.st_size > max_bytes:
-            raise ModStarterError(f"{path}: size {finfo.st_size} outside 1..{max_bytes} bytes")
+        min_bytes = 0 if allow_empty else 1
+        if finfo.st_size < min_bytes or finfo.st_size > max_bytes:
+            raise ModStarterError(f"{path}: size {finfo.st_size} outside {min_bytes}..{max_bytes} bytes")
         chunks: list[bytes] = []
         remaining = finfo.st_size
         while remaining > 0:
@@ -619,9 +621,12 @@ def _classify_target_type(path: str, asset_types: set[str]) -> str:
 
 def _iter_catalog_records(catalog_path: Path):
     """Yield asset/file dicts from a content_catalog directory, .jsonl file, or .json file."""
-    target = catalog_path
-    if target.is_symlink():
-        raise ModStarterError(f"refusing symlink catalog path: {catalog_path}")
+    raw = Path(catalog_path)
+    if _has_traversal_or_reparse(raw):
+        if raw.exists() or raw.is_symlink() or ".." in raw.parts:
+            raise ModStarterError(f"refusing symlink or traversal in catalog path: {catalog_path}")
+        raise ModStarterError(f"catalog not found: {catalog_path}")
+    target = Path(os.path.abspath(raw))
     if target.is_dir():
         jsonl = target / "assets.jsonl"
         if jsonl.is_symlink():
@@ -636,26 +641,28 @@ def _iter_catalog_records(catalog_path: Path):
     if target.is_symlink() or not target.is_file():
         raise ModStarterError(f"catalog not found: {catalog_path}")
 
+    raw_bytes = read_regular_bounded(target, MAX_CATALOG_BYTES, allow_empty=True)
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ModStarterError(f"{target}: catalog is not valid UTF-8: {error}") from error
+
     if target.suffix.casefold() == ".jsonl":
-        try:
-            with target.open("r", encoding="utf-8") as handle:
-                for lineno, line in enumerate(handle, 1):
-                    text = line.strip()
-                    if not text:
-                        continue
-                    try:
-                        record = json.loads(text)
-                    except json.JSONDecodeError as error:
-                        raise ModStarterError(f"{target}:{lineno}: invalid JSON: {error}") from error
-                    if isinstance(record, dict):
-                        yield record
-        except OSError as error:
-            raise ModStarterError(f"{target}: cannot read JSONL catalog: {error}") from error
+        for lineno, line in enumerate(decoded.splitlines(), 1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                record = json.loads(text)
+            except json.JSONDecodeError as error:
+                raise ModStarterError(f"{target}:{lineno}: invalid JSON: {error}") from error
+            if isinstance(record, dict):
+                yield record
         return
 
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        payload = json.loads(decoded)
+    except json.JSONDecodeError as error:
         raise ModStarterError(f"{target}: cannot read JSON catalog: {error}") from error
     if isinstance(payload, list):
         for record in payload:
@@ -765,8 +772,9 @@ def discover_catalog_targets(
 
 def _copy_mod_tree_regular(src_mod: Path, dst_mod: Path) -> None:
     """Copy a mod directory as regular files only (no symlinks), matching mods.cpp's rules."""
-    if src_mod.is_symlink() or not src_mod.is_dir():
+    if _has_traversal_or_reparse(src_mod) or not src_mod.is_dir():
         raise ModStarterError(f"mod directory is missing or not a directory: {src_mod}")
+    src_mod = Path(os.path.abspath(src_mod))
     dst_mod.mkdir(parents=True, exist_ok=True)
     for dirpath, dirnames, filenames in os.walk(src_mod, followlinks=False):
         cur = Path(dirpath)
@@ -831,16 +839,21 @@ def validate_with_bea(
 ) -> dict[str, object]:
     """Run Onslaught CE's `bea --check-mods <mod_id>` and assert `1 passed, 0 refused`."""
     check_mod_id(mod_id)
-    exe = Path(os.path.abspath(bea_exe))
+    raw_exe = Path(bea_exe)
+    if ".." in raw_exe.parts:
+        raise ModStarterError(f"refusing parent directory traversal in bea path: {bea_exe}")
+    exe = Path(os.path.abspath(raw_exe))
     if not exe.is_file() or not os.access(exe, os.X_OK):
         raise ModStarterError(f"bea executable not found or not executable: {exe}")
-    mod_dir = Path(os.path.abspath(mod_root))
+    raw_mod = Path(mod_root)
+    if _has_traversal_or_reparse(raw_mod):
+        raise ModStarterError(f"refusing symlink or traversal in mod folder: {mod_root}")
+    mod_dir = Path(os.path.abspath(raw_mod))
     manifest_file = mod_dir / "mod.json"
     if (
         mod_dir.name != mod_id
-        or mod_dir.is_symlink()
         or not mod_dir.is_dir()
-        or manifest_file.is_symlink()
+        or _has_traversal_or_reparse(manifest_file)
         or not manifest_file.is_file()
     ):
         raise ModStarterError(f"expected mod folder ending in {mod_id!r} with mod.json: {mod_dir}")
@@ -860,8 +873,14 @@ def validate_with_bea(
         existing_ld = env.get("LD_LIBRARY_PATH", "")
         combined_ld = [p for p in runtime_libs + ([existing_ld] if existing_ld else []) if p]
         env["LD_LIBRARY_PATH"] = ":".join(combined_ld)
-    resolved_game = Path(os.path.abspath(game_dir)) if game_dir is not None else None
-    if resolved_game is not None:
+    resolved_game: Path | None = None
+    if game_dir is not None:
+        raw_game = Path(game_dir)
+        if _has_traversal_or_reparse(raw_game):
+            raise ModStarterError(f"refusing symlink or traversal in game directory: {game_dir}")
+        resolved_game = Path(os.path.abspath(raw_game))
+        if not resolved_game.is_dir():
+            raise ModStarterError(f"game directory not found: {game_dir}")
         env["BEA_GAME_DIR"] = str(resolved_game)
 
     temp_user: tempfile.TemporaryDirectory[str] | None = None
@@ -1001,9 +1020,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.payload or args.target or args.world_level is not None or args.payload_file is not None or args.synthetic_fixture:
                 raise ModStarterError("--validate-only cannot be combined with scaffolding flags (--payload, --target, --world-level, --payload-file, --synthetic-fixture)")
             check_mod_id(args.mod_id)
-            mod_root = Path(os.path.abspath(args.out)) / args.mod_id
+            raw_out = Path(args.out)
+            if _has_traversal_or_reparse(raw_out):
+                if raw_out.exists() or raw_out.is_symlink() or ".." in raw_out.parts:
+                    raise ModStarterError(f"refusing symlink or traversal in --out directory: {args.out}")
+                raise ModStarterError(f"existing mod folder not found at {raw_out / args.mod_id}")
+            mod_root = Path(os.path.abspath(raw_out)) / args.mod_id
             manifest_file = mod_root / "mod.json"
-            if mod_root.is_symlink() or not mod_root.is_dir() or manifest_file.is_symlink() or not manifest_file.is_file():
+            if (
+                _has_traversal_or_reparse(mod_root)
+                or not mod_root.is_dir()
+                or _has_traversal_or_reparse(manifest_file)
+                or not manifest_file.is_file()
+            ):
                 raise ModStarterError(f"existing mod folder not found at {mod_root}")
             validation = validate_with_bea(
                 args.validate_with,

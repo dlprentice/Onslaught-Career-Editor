@@ -21,6 +21,7 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as _dt
 import json
 import os
@@ -201,8 +202,55 @@ def iter_markdown_files(scope: str = "all") -> List[Path]:
     return iter_filesystem_markdown_files()
 
 
+_FENCE_OPEN_RE = re.compile(r"^(?P<bq>(?: {0,3}> ?)*) {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+
+
+def _strip_bq_prefix(line: str, depth: int) -> str | None:
+    rest = line
+    for _ in range(depth):
+        m = re.match(r"^ {0,3}> ?", rest)
+        if not m:
+            return None
+        rest = rest[m.end():]
+    return rest
+
+
 def strip_fenced_code(text: str) -> str:
-    return re.sub(r"```.*?```", "", text, flags=re.S)
+    """Blank out CommonMark fenced code blocks (backtick or tilde, >=3 chars, length-matched)."""
+    out: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    bq_depth = 0
+    for raw_line in text.splitlines(keepends=True):
+        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        line = raw_line[:-len(nl)] if nl else raw_line
+        if in_fence:
+            rest = _strip_bq_prefix(line, bq_depth) if bq_depth else line
+            if rest is None:
+                in_fence = False
+                bq_depth = 0
+            else:
+                close_m = _FENCE_CLOSE_RE.match(rest)
+                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
+                    in_fence = False
+                    bq_depth = 0
+                out.append(nl)
+                continue
+        open_m = _FENCE_OPEN_RE.match(line)
+        if open_m:
+            fence = open_m.group("fence")
+            info = open_m.group("info")
+            if fence[0] != "`" or "`" not in info:
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                bq_depth = open_m.group("bq").count(">")
+                out.append(nl)
+                continue
+        out.append(raw_line)
+    return "".join(out)
 
 
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
@@ -331,26 +379,80 @@ def _scan_link_target(text: str, start: int) -> Tuple[str, int] | None:
     return None
 
 
+def _code_span_end(position: int, code_ranges: List[Tuple[int, int]], code_starts: List[int]) -> int | None:
+    idx = bisect.bisect_right(code_starts, position) - 1
+    if idx >= 0:
+        start, end = code_ranges[idx]
+        if start <= position < end:
+            return end
+    return None
+
+
 def iter_inline_links(text: str, code_ranges: List[Tuple[int, int]]) -> List[Tuple[int, str]]:
     """Return ``(start_offset, raw_target)`` pairs for Markdown inline links outside inline code spans."""
     links: List[Tuple[int, str]] = []
-    pos = 0
-    while True:
-        match = LINK_OPEN_RE.search(text, pos)
-        if not match:
-            break
-        # Keep links whose *label* uses backticks, such as [`texture.cpp`](path),
-        # but ignore link-like text wholly inside a code span, such as `vtable[0](1)`.
-        if inside_any_range(match.start(), code_ranges):
-            pos = match.end()
+    code_starts = [start for start, _end in code_ranges]
+    n = len(text)
+    i = 0
+    while i < n:
+        code_end = _code_span_end(i, code_ranges, code_starts)
+        if code_end is not None:
+            i = code_end
             continue
-        scanned = _scan_link_target(text, match.end())
-        if scanned is None:
-            pos = match.end()
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
             continue
-        raw_target, end_pos = scanned
-        links.append((match.start(), raw_target))
-        pos = end_pos
+        if text[i] != "[":
+            i += 1
+            continue
+        j = i + 1
+        bracket_depth = 0
+        saw_nested_bracket = False
+        has_label = False
+        close_bracket = -1
+        while j < n:
+            span_end = _code_span_end(j, code_ranges, code_starts)
+            if span_end is not None:
+                has_label = True
+                j = span_end
+                continue
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                has_label = True
+                j += 2
+                continue
+            if ch == "\n" and j + 1 < n and text[j + 1] == "\n":
+                break
+            if ch == "[":
+                bracket_depth += 1
+                saw_nested_bracket = True
+                has_label = True
+                j += 1
+                continue
+            if ch == "]":
+                if bracket_depth == 0:
+                    close_bracket = j
+                    break
+                bracket_depth -= 1
+                has_label = True
+                j += 1
+                continue
+            has_label = True
+            j += 1
+        if (
+            close_bracket >= 0
+            and has_label
+            and close_bracket + 1 < n
+            and text[close_bracket + 1] == "("
+            and _code_span_end(close_bracket + 1, code_ranges, code_starts) is None
+        ):
+            scanned = _scan_link_target(text, close_bracket + 2)
+            if scanned is not None:
+                raw_target, end_pos = scanned
+                links.append((i, raw_target))
+                i = (i + 1) if saw_nested_bracket else end_pos
+                continue
+        i += 1
     return links
 
 
@@ -543,6 +645,12 @@ def self_test() -> int:
             "[title-parens-ok](b.md \"see (notes)\") [title-parens-single](b.md 'see (notes)') "
             "[title-parens-bad](missing-parens.md \"see (notes)\") "
             "[ang-mailto](<mailto:user@example.com>) [ang-web](<https://example.com> \"Title\")\n"
+            "See [note about `foo[0](missing-inside-code-in-brackets.md)` here].\n"
+            "[label `a](b)`](b.md) [bad-label `a](b)`](missing-code-label.md)\n"
+            "Inline `` ``` `` before a fenced block:\n"
+            "```md\n[fenced-after-inline-ticks](missing-after-inline.md)\n```\n"
+            "````md\n```python\n[nested-4tick](missing-4tick.md)\n```\n````\n"
+            "~~~\n[tilde-fenced](missing-tilde.md)\n~~~\n"
             "an odd ` tick\n[odd](b.md#odd-tick-missing)\nanother ` tick\n",
             encoding="utf-8")
         (root / "b.md").write_text("# B\n\n## Target heading\n\n<A NAME=\"Upper-Name\"></A>\n", encoding="utf-8")
@@ -559,13 +667,13 @@ def self_test() -> int:
         got = sorted((item["target"], item["kind"]) for item in broken)
         want = sorted([("b.md#missing-heading", "anchor"), ("#nope", "anchor"), ("missing.md", "path"),
                        ("#does-not-exist", "anchor"), ("missing-titled.md", "path"),
-                       ("missing-parens.md", "path"),
+                       ("missing-parens.md", "path"), ("missing-code-label.md", "path"),
                        ("b.md#bad-after", "anchor"), ("b.md#odd-tick-missing", "anchor"),
                        ("../VALIDATION.md#no-such-entry", "anchor"), ("VALIDATION.md#moved-entry", "anchor")])
         if got != want:
             failures.append(f"check_links found {got}, expected {want}")
-        if total != 38:
-            failures.append(f"check_links counted {total} links, expected 38")
+        if total != 40:
+            failures.append(f"check_links counted {total} links, expected 40")
         if skipped:
             failures.append(f"check_links skipped {skipped} with no submodule declared")
     for excluded in (
