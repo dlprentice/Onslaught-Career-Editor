@@ -2882,6 +2882,46 @@ class FullAuditRegressionTests(unittest.TestCase):
         self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "local-data" / ".." / "tools" / "out"))
         self.assertFalse(catalog.output_is_ignored_local_data(catalog.ROOT / "tools" / ".." / "local-data" / "out"))
 
+    def test_wdat_size_parity_and_malformed_family_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            authored_install(game)
+            # WDAT with size 12 (> 8) must be treated as incomplete, matching content_inventory.read_world_chunk.
+            real_body = named.body([named.unit("Turret", "Gun")])
+            oversized_wdat = chunk(b"WDAT", struct.pack("<iii", -1, 200, 0)) + chunk(b"RLWD", real_body)
+            prefix = (chunk(b"LVLR", struct.pack("<I", 103)) + chunk(b"TARG", struct.pack("<I", 1))
+                      + chunk(b"AYAD", bytes(24)))
+            (game / "data/resources/200_res_PC.aya").write_bytes(aya(prefix + chunk(b"WRES", chunk(b"WRLD", oversized_wdat))))
+            (game / "data/resources/109_res_PC.aya").write_bytes(b"corrupt-aya")
+            (game / "data/sounds").mkdir(parents=True, exist_ok=True)
+            (game / "data/sounds/sounds_german_pc.xap").write_bytes(b"BAD")
+            (game / "data/language").mkdir(parents=True, exist_ok=True)
+            (game / "data/language/german.dat").write_bytes(b"BADLANG")
+            (game / "data/worldheaders.dat").write_bytes(b"BADWH")
+            result = catalog.build_catalog(game)
+            by_id = {asset["id"]: asset for asset in result["assets"]}
+            lvl200 = by_id["level:200"]["level"]
+            self.assertFalse(lvl200["namedThings"]["complete"])
+            self.assertIn("WDAT", lvl200["namedThings"]["undecodedWorlds"])
+            bad_arc = by_id["archive:data/resources/109_res_pc.aya"]
+            self.assertEqual(bad_arc["archive"]["status"], "unparsed")
+            try:
+                import jsonschema
+            except ImportError:
+                pass
+            else:
+                schema = json.loads((catalog.TOOLS / "content_catalog.schema.json").read_text(encoding="utf-8"))
+                validator = jsonschema.Draft202012Validator(schema)
+                validator.validate({**bad_arc, catalog.GENERATED_MARKER: True})
+
+            # Duplicate asset IDs from case-colliding catalogued files raise CatalogInputError cleanly in CLI.
+            (game / "data/music").mkdir(parents=True, exist_ok=True)
+            (game / "data/music/Track.ogg").write_bytes(ogg_file())
+            (game / "data/music/track.ogg").write_bytes(ogg_file())
+            with self.assertRaisesRegex(catalog.CatalogInputError, "duplicate asset ids"):
+                catalog.build_catalog(game)
+
 
 if __name__ == "__main__":
     unittest.main()

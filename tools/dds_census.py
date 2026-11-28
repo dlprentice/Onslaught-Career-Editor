@@ -349,9 +349,9 @@ def header(dds: bytes) -> dict:
         raise TextureError("unexpected header or pixel-format size")
     if pf_flags & 0x4:
         layout = fourcc
-    elif pf_flags & 0x40 and (bits, rmask, gmask, bmask, amask) == (16, 0x7C00, 0x3E0, 0x1F, 0x8000):
+    elif pf_flags & 0x41 == 0x41 and (bits, rmask, gmask, bmask, amask) == (16, 0x7C00, 0x3E0, 0x1F, 0x8000):
         layout = "A1R5G5B5"
-    elif pf_flags & 0x40 and (bits, rmask, gmask, bmask, amask) == (32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000):
+    elif pf_flags & 0x41 == 0x41 and (bits, rmask, gmask, bmask, amask) == (32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000):
         layout = "A8R8G8B8"
     else:
         layout = f"RGB{bits}:{rmask:x}/{gmask:x}/{bmask:x}/{amask:x}"

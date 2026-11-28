@@ -765,6 +765,68 @@ class AyaTextureFidelityCensusCliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink or reparse"):
                 census.scan_dds_shelves(sym_res, frozenset())
 
+    def test_short_mip_conservative_candidate_does_not_crash_and_single_zip_hash(self) -> None:
+        # classify_frame_comparison must not crash with IndexError when conservative_dds has fewer mips
+        # than len(xbox_frame.mips) + shift.
+        full_mips = (
+            census.MipRecord(width=8, height=8, data=b"\xAA" * 64),
+            census.MipRecord(width=4, height=4, data=b"\xBB" * 16),
+            census.MipRecord(width=2, height=2, data=b"\xCC" * 4),
+        )
+        short_mips = (census.MipRecord(width=8, height=8, data=b"\xAA" * 64),)
+        selected = census.DdsFrame(
+            logical_name="hud\\x.tga", frame_index=0, source_format_code=2,
+            source_format_name="A4R4G4B4", storage_format="DXT2", width=8, height=8, mips=full_mips,
+        )
+        conservative = census.DdsFrame(
+            logical_name="hud\\x.tga", frame_index=0, source_format_code=5,
+            source_format_name="R5G6B5", storage_format="DXT2", width=8, height=8, mips=short_mips,
+        )
+        xbox_frame = census.TextureFrame(mips=(full_mips[1], full_mips[2]))
+        comp, eq, resolved, cons_dds, cons_eq, cons_cls = census.classify_frame_comparison(
+            dds=selected,
+            candidates=(selected, conservative),
+            xbox_format_code=7,
+            xbox_frame=xbox_frame,
+            shift=1,
+        )
+        self.assertTrue(comp)
+        self.assertTrue(eq)
+        self.assertEqual(resolved, "shifted-comparable-exact")
+        self.assertIs(cons_dds, conservative)
+        self.assertFalse(cons_eq)
+        self.assertEqual(cons_cls, "shifted-comparable-different")
+
+        # main() must not call sha256_file on xbox_zip (it hashes the held ZipFile stream once).
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="aya-fid-hash-") as tmp:
+            root = Path(tmp)
+            pc_root, xbox_zip, geom_tsv, src_cpp = self._build_fixture_inputs(root / "inputs")
+            out_dir = root / "out"
+            orig_sha256_file = census.sha256_file
+            hashed_paths: list[Path] = []
+
+            def spy_sha256_file(path: Path) -> str:
+                hashed_paths.append(Path(path))
+                return orig_sha256_file(path)
+
+            with patch.object(census, "sha256_file", side_effect=spy_sha256_file), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = census.main(
+                    [
+                        "--pc-resource-root", str(pc_root),
+                        "--xbox-zip", str(xbox_zip),
+                        "--pair-geometry", str(geom_tsv),
+                        "--resource-accumulator-source", str(src_cpp),
+                        "--output-root", str(out_dir),
+                        "--prefix", "hash-once",
+                    ]
+                )
+            self.assertEqual(0, rc)
+            self.assertNotIn(xbox_zip, hashed_paths)
+            self.assertEqual(hashed_paths.count(src_cpp), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

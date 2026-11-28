@@ -338,7 +338,7 @@ def read_fixed_c_string(data: bytes, offset: int, length: int) -> str:
         value = field[:end].decode("ascii")
     except UnicodeDecodeError as error:
         raise ValueError("fixed string field is not ASCII") from error
-    if not value or any(ord(character) < 0x20 for character in value):
+    if not value or any(ord(character) < 0x20 or ord(character) >= 0x7F for character in value):
         raise ValueError("fixed string field is empty or contains a control byte")
     return value
 
@@ -961,10 +961,13 @@ def classify_one_frame(
     comparable = (dds.storage_format, xbox_format_code) in COMPARABLE_LAYOUTS
     aligned_equal: bool | None = None
     if comparable:
-        aligned_equal = all(
-            dds.mips[level + shift].data == xbox_mip.data
-            for level, xbox_mip in enumerate(xbox_frame.mips)
-        )
+        if shift < 0 or len(dds.mips) < len(xbox_frame.mips) + shift:
+            aligned_equal = False
+        else:
+            aligned_equal = all(
+                dds.mips[level + shift].data == xbox_mip.data
+                for level, xbox_mip in enumerate(xbox_frame.mips)
+            )
     if not comparable:
         comparison = "format-changed"
     elif shift:
@@ -1159,6 +1162,7 @@ def process_corpus(
     xbox_zip: Path,
     pairs: list[GeometryPair],
     dds_frames: dict[tuple[str, int, int], DdsFrame],
+    zip_identity_out: dict[str, object] | None = None,
 ) -> tuple[
     dict[str, object],
     list[dict[str, object]],
@@ -1202,228 +1206,248 @@ def process_corpus(
     code7_extent: Counter[str] = Counter()
     used_dds_keys: set[tuple[str, int, int]] = set()
 
-    with _open_regular_nofollow(xbox_zip, mode="rb") as zip_stream, ZipFile(zip_stream) as archive:
-        xbox_members: dict[str, ZipInfo] = {}
-        for info in archive.infolist():
-            if not info.filename.casefold().endswith("_res_xbox.aya"):
-                continue
-            key = cross.resource_id(info.filename, "_res_xbox.aya")
-            if key in xbox_members:
-                raise ValueError("duplicate Xbox resource id")
-            xbox_members[key] = info
+    with _open_regular_nofollow(xbox_zip, mode="rb") as zip_stream:
+        zip_stat_before = os.fstat(zip_stream.fileno())
+        zip_digest = hashlib.sha256()
+        zip_stream.seek(0)
+        for block in iter(lambda: zip_stream.read(4 * 1024 * 1024), b""):
+            zip_digest.update(block)
+        zip_sha256 = zip_digest.hexdigest()
+        zip_length = zip_stat_before.st_size
+        zip_stream.seek(0)
+        with ZipFile(zip_stream) as archive:
+            xbox_members: dict[str, ZipInfo] = {}
+            for info in archive.infolist():
+                if not info.filename.casefold().endswith("_res_xbox.aya"):
+                    continue
+                key = cross.resource_id(info.filename, "_res_xbox.aya")
+                if key in xbox_members:
+                    raise ValueError("duplicate Xbox resource id")
+                xbox_members[key] = info
 
-        for resource_id in sorted(by_resource):
-            if resource_id not in pc_paths or resource_id not in xbox_members:
-                raise ValueError("frozen TEXT pair references a missing resource")
-            pc_source = aya.read_held_archive(pc_paths[resource_id])
-            pc_raw, pc_chunks, _pc_members, pc_envelope = aya.decode_archive_envelope(
-                pc_source, "pc-chunked-zlib"
-            )
-            if pc_envelope != "pc-chunked-zlib":
-                raise ValueError("PC resource envelope changed")
-            xbox_source = cross.read_zip_member(archive, xbox_members[resource_id])
-            xbox_raw, xbox_chunks, _xbox_members, xbox_envelope = aya.decode_archive_envelope(
-                xbox_source, "raw-tag-stream"
-            )
-            if xbox_envelope != "raw-tag-stream":
-                raise ValueError("Xbox resource envelope changed")
-            pc_actual = index_actual_text_chunks(pc_raw, pc_chunks)
-            xbox_actual = index_actual_text_chunks(xbox_raw, xbox_chunks)
-            resource_counter: Counter[str] = Counter()
-
-            for pair in sorted(
-                by_resource[resource_id],
-                key=lambda item: (item.logical_name, item.logical_occurrence),
-            ):
-                key = (pair.logical_name, pair.logical_occurrence)
-                if key not in pc_actual or key not in xbox_actual:
-                    raise ValueError("frozen paired TEXT row is absent from actual resource")
-                pc_chunk, pc_payload = pc_actual[key]
-                xbox_chunk, xbox_payload = xbox_actual[key]
-                validate_geometry_row(pair.pc, pc_raw, pc_chunk, pc_payload)
-                validate_geometry_row(pair.xbox, xbox_raw, xbox_chunk, xbox_payload)
-                pc_texture = parse_serialized_texture(pc_payload, platform="PC")
-                xbox_texture = parse_serialized_texture(xbox_payload, platform="XBOX")
-                if pc_texture.normalized_name != pair.logical_name:
-                    raise ValueError("PC CTEX name disagrees with frozen logical key")
-                if xbox_texture.normalized_name != pair.logical_name:
-                    raise ValueError("Xbox CTEX name disagrees with frozen logical key")
-                shift = topology_shift(pc_texture, xbox_texture)
-                if shift not in (0, 1):
-                    raise ValueError("retail proof profile admits only zero/one top-mip shifts")
-                aggregate["pairedTextOccurrenceCount"] += 1
-                aggregate["dimensionEqualCount" if shift == 0 else "dimensionDifferentCount"] += 1
-                aggregate["mipTopologyEqualCount" if shift == 0 else "oneTopMipDroppedCount"] += 1
-                resource_counter["pairedTextOccurrenceCount"] += 1
-                resource_counter["dimensionEqualCount" if shift == 0 else "oneTopMipDroppedCount"] += 1
-                if shift == 1:
-                    one_mip_names.add(pair.logical_name)
-                    one_mip_resources.add(resource_id)
-
-                occurrence_rows.append(
-                    {
-                        "schemaVersion": OCCURRENCE_SCHEMA,
-                        "resourceId": resource_id,
-                        "logicalName": pair.logical_name,
-                        "logicalOccurrence": pair.logical_occurrence,
-                        "pcChunkIndex": pc_chunk.index,
-                        "xboxChunkIndex": xbox_chunk.index,
-                        "pcWidth": pc_texture.width,
-                        "pcHeight": pc_texture.height,
-                        "xboxWidth": xbox_texture.width,
-                        "xboxHeight": xbox_texture.height,
-                        "frameCount": len(pc_texture.frames),
-                        "pcMipCounts": ",".join(str(len(frame.mips)) for frame in pc_texture.frames),
-                        "xboxMipCounts": ",".join(str(len(frame.mips)) for frame in xbox_texture.frames),
-                        "pcCtexFormatCode": pc_texture.format_code,
-                        "xboxCtexFormatCode": xbox_texture.format_code,
-                        "topMipsDropped": shift,
-                    }
+            for resource_id in sorted(by_resource):
+                if resource_id not in pc_paths or resource_id not in xbox_members:
+                    raise ValueError("frozen TEXT pair references a missing resource")
+                pc_source = aya.read_held_archive(pc_paths[resource_id])
+                pc_raw, pc_chunks, _pc_members, pc_envelope = aya.decode_archive_envelope(
+                    pc_source, "pc-chunked-zlib"
                 )
+                if pc_envelope != "pc-chunked-zlib":
+                    raise ValueError("PC resource envelope changed")
+                xbox_source = cross.read_zip_member(archive, xbox_members[resource_id])
+                xbox_raw, xbox_chunks, _xbox_members, xbox_envelope = aya.decode_archive_envelope(
+                    xbox_source, "raw-tag-stream"
+                )
+                if xbox_envelope != "raw-tag-stream":
+                    raise ValueError("Xbox resource envelope changed")
+                pc_actual = index_actual_text_chunks(pc_raw, pc_chunks)
+                xbox_actual = index_actual_text_chunks(xbox_raw, xbox_chunks)
+                resource_counter: Counter[str] = Counter()
 
-                for frame_index, (pc_frame, xbox_frame) in enumerate(
-                    zip(pc_texture.frames, xbox_texture.frames)
+                for pair in sorted(
+                    by_resource[resource_id],
+                    key=lambda item: (item.logical_name, item.logical_occurrence),
                 ):
-                    dds_key = (pair.logical_name, frame_index, pc_texture.format_code)
-                    dds, candidates = select_dds_frame(
-                        dds_frames,
-                        pair.logical_name,
-                        frame_index,
-                        ctex_format_code=pc_texture.format_code,
-                    )
-                    used_dds_keys.add(dds_key)
-                    if (dds.width, dds.height) != (pc_texture.width, pc_texture.height):
-                        raise ValueError("PC CTEX dimensions disagree with selected DDS")
-                    if len(dds.mips) != len(pc_frame.mips):
-                        raise ValueError("PC TFRM mip count disagrees with selected DDS")
-                    if any(
-                        (left.width, left.height) != (right.width, right.height)
-                        for left, right in zip(dds.mips, pc_frame.mips)
-                    ):
-                        raise ValueError("PC TFRM inferred extents disagree with selected DDS")
+                    key = (pair.logical_name, pair.logical_occurrence)
+                    if key not in pc_actual or key not in xbox_actual:
+                        raise ValueError("frozen paired TEXT row is absent from actual resource")
+                    pc_chunk, pc_payload = pc_actual[key]
+                    xbox_chunk, xbox_payload = xbox_actual[key]
+                    validate_geometry_row(pair.pc, pc_raw, pc_chunk, pc_payload)
+                    validate_geometry_row(pair.xbox, xbox_raw, xbox_chunk, xbox_payload)
+                    pc_texture = parse_serialized_texture(pc_payload, platform="PC")
+                    xbox_texture = parse_serialized_texture(xbox_payload, platform="XBOX")
+                    if pc_texture.normalized_name != pair.logical_name:
+                        raise ValueError("PC CTEX name disagrees with frozen logical key")
+                    if xbox_texture.normalized_name != pair.logical_name:
+                        raise ValueError("Xbox CTEX name disagrees with frozen logical key")
+                    shift = topology_shift(pc_texture, xbox_texture)
+                    if shift not in (0, 1):
+                        raise ValueError("retail proof profile admits only zero/one top-mip shifts")
+                    aggregate["pairedTextOccurrenceCount"] += 1
+                    aggregate["dimensionEqualCount" if shift == 0 else "dimensionDifferentCount"] += 1
+                    aggregate["mipTopologyEqualCount" if shift == 0 else "oneTopMipDroppedCount"] += 1
+                    resource_counter["pairedTextOccurrenceCount"] += 1
+                    resource_counter["dimensionEqualCount" if shift == 0 else "oneTopMipDroppedCount"] += 1
+                    if shift == 1:
+                        one_mip_names.add(pair.logical_name)
+                        one_mip_resources.add(resource_id)
 
-                    (
-                        comparable,
-                        aligned_equal,
-                        comparison,
-                        conservative_dds,
-                        conservative_equal,
-                        conservative_comparison,
-                    ) = classify_frame_comparison(
-                        dds=dds,
-                        candidates=candidates,
-                        xbox_format_code=xbox_texture.format_code,
-                        xbox_frame=xbox_frame,
-                        shift=shift,
-                    )
-                    resolved_comparisons[comparison] += 1
-                    conservative_comparisons[conservative_comparison] += 1
-                    resource_counter[comparison] += 1
-                    aggregate["occurrenceFrameCount"] += 1
-                    format_codes[str(xbox_texture.format_code)] += 1
-                    transition = f"{dds.storage_format}->code{xbox_texture.format_code}"
-                    transitions[transition] += 1
-                    source_selection = (
-                        f"code{pc_texture.format_code}:"
-                        f"{dds.source_format_name}:stored-{dds.storage_format}"
-                        f"->xbox-code{xbox_texture.format_code}"
-                    )
-                    source_selections[source_selection] += 1
-                    if len(candidates) > 1:
-                        duplicate_source_selections[source_selection] += 1
-
-                    if dds.storage_format == "DXT1" and xbox_texture.format_code == 3:
-                        if not pair.logical_name.startswith("cubes\\cube"):
-                            raise ValueError("DXT1-to-code3 frame is not a measured cube texture")
-                        sky_rows.append((resource_id, pair.logical_name, frame_index))
-
-                    if xbox_texture.format_code == 7:
-                        ambiguous = all(
-                            len(mip.data) == mip.width * mip.height
-                            for mip in xbox_frame.mips
-                        )
-                        code7_extent["bpp8-extent-ambiguous" if ambiguous else "dxt16-extent-unambiguous"] += 1
-
-                    variant_key = (
-                        pair.logical_name,
-                        frame_index,
-                        pc_texture.format_code,
-                    )
-                    variant_payloads[variant_key].add(xbox_frame.payload_sha256)
-                    variant_resources[variant_key].add(resource_id)
-                    source_resource_payloads[(*variant_key, resource_id)].add(
-                        xbox_frame.payload_sha256
-                    )
-                    frame_rows.append(
+                    occurrence_rows.append(
                         {
-                            "schemaVersion": FRAME_SCHEMA,
+                            "schemaVersion": OCCURRENCE_SCHEMA,
                             "resourceId": resource_id,
                             "logicalName": pair.logical_name,
                             "logicalOccurrence": pair.logical_occurrence,
-                            "frameIndex": frame_index,
+                            "pcChunkIndex": pc_chunk.index,
+                            "xboxChunkIndex": xbox_chunk.index,
                             "pcWidth": pc_texture.width,
                             "pcHeight": pc_texture.height,
-                            "pcMipCount": len(dds.mips),
-                            "pcSourceFormatCode": pc_texture.format_code,
-                            "pcSourceFormatName": dds.source_format_name,
-                            "pcStorageFormat": dds.storage_format,
-                            "pcPayloadSha256": dds.payload_sha256,
-                            "conservativePcSourceFormatCode": conservative_dds.source_format_code,
-                            "conservativePcSourceFormatName": conservative_dds.source_format_name,
-                            "conservativePcStorageFormat": conservative_dds.storage_format,
-                            "conservativePcPayloadSha256": conservative_dds.payload_sha256,
                             "xboxWidth": xbox_texture.width,
                             "xboxHeight": xbox_texture.height,
-                            "xboxMipCount": len(xbox_frame.mips),
+                            "frameCount": len(pc_texture.frames),
+                            "pcMipCounts": ",".join(str(len(frame.mips)) for frame in pc_texture.frames),
+                            "xboxMipCounts": ",".join(str(len(frame.mips)) for frame in xbox_texture.frames),
+                            "pcCtexFormatCode": pc_texture.format_code,
                             "xboxCtexFormatCode": xbox_texture.format_code,
-                            "xboxStorageClass": XBOX_FORMAT_NAMES[xbox_texture.format_code],
-                            "xboxPayloadSha256": xbox_frame.payload_sha256,
                             "topMipsDropped": shift,
-                            "looseDdsCandidateCount": len(candidates),
-                            "looseDdsCandidateStorageFormats": ",".join(
-                                sorted({candidate.storage_format for candidate in candidates})
-                            ),
-                            "rawBlocksComparable": int(comparable),
-                            "alignedPayloadEqual": "" if aligned_equal is None else int(aligned_equal),
-                            "conservativeAlignedPayloadEqual": (
-                                "" if conservative_equal is None else int(conservative_equal)
-                            ),
-                            "ctexSelectedComparisonClass": comparison,
-                            "conservativeComparisonClass": conservative_comparison,
                         }
                     )
-                    for xbox_level, xbox_mip in enumerate(xbox_frame.mips):
-                        pc_level = xbox_level + shift
-                        pc_mip = dds.mips[pc_level]
-                        same_bytes: bool | None = None
-                        if comparable:
-                            same_bytes = pc_mip.data == xbox_mip.data
-                        mip_rows.append(
+
+                    for frame_index, (pc_frame, xbox_frame) in enumerate(
+                        zip(pc_texture.frames, xbox_texture.frames)
+                    ):
+                        dds_key = (pair.logical_name, frame_index, pc_texture.format_code)
+                        dds, candidates = select_dds_frame(
+                            dds_frames,
+                            pair.logical_name,
+                            frame_index,
+                            ctex_format_code=pc_texture.format_code,
+                        )
+                        used_dds_keys.add(dds_key)
+                        if (dds.width, dds.height) != (pc_texture.width, pc_texture.height):
+                            raise ValueError("PC CTEX dimensions disagree with selected DDS")
+                        if len(dds.mips) != len(pc_frame.mips):
+                            raise ValueError("PC TFRM mip count disagrees with selected DDS")
+                        if any(
+                            (left.width, left.height) != (right.width, right.height)
+                            for left, right in zip(dds.mips, pc_frame.mips)
+                        ):
+                            raise ValueError("PC TFRM inferred extents disagree with selected DDS")
+
+                        (
+                            comparable,
+                            aligned_equal,
+                            comparison,
+                            conservative_dds,
+                            conservative_equal,
+                            conservative_comparison,
+                        ) = classify_frame_comparison(
+                            dds=dds,
+                            candidates=candidates,
+                            xbox_format_code=xbox_texture.format_code,
+                            xbox_frame=xbox_frame,
+                            shift=shift,
+                        )
+                        resolved_comparisons[comparison] += 1
+                        conservative_comparisons[conservative_comparison] += 1
+                        resource_counter[comparison] += 1
+                        aggregate["occurrenceFrameCount"] += 1
+                        format_codes[str(xbox_texture.format_code)] += 1
+                        transition = f"{dds.storage_format}->code{xbox_texture.format_code}"
+                        transitions[transition] += 1
+                        source_selection = (
+                            f"code{pc_texture.format_code}:"
+                            f"{dds.source_format_name}:stored-{dds.storage_format}"
+                            f"->xbox-code{xbox_texture.format_code}"
+                        )
+                        source_selections[source_selection] += 1
+                        if len(candidates) > 1:
+                            duplicate_source_selections[source_selection] += 1
+
+                        if dds.storage_format == "DXT1" and xbox_texture.format_code == 3:
+                            if not pair.logical_name.startswith("cubes\\cube"):
+                                raise ValueError("DXT1-to-code3 frame is not a measured cube texture")
+                            sky_rows.append((resource_id, pair.logical_name, frame_index))
+
+                        if xbox_texture.format_code == 7:
+                            ambiguous = all(
+                                len(mip.data) == mip.width * mip.height
+                                for mip in xbox_frame.mips
+                            )
+                            code7_extent["bpp8-extent-ambiguous" if ambiguous else "dxt16-extent-unambiguous"] += 1
+
+                        variant_key = (
+                            pair.logical_name,
+                            frame_index,
+                            pc_texture.format_code,
+                        )
+                        variant_payloads[variant_key].add(xbox_frame.payload_sha256)
+                        variant_resources[variant_key].add(resource_id)
+                        source_resource_payloads[(*variant_key, resource_id)].add(
+                            xbox_frame.payload_sha256
+                        )
+                        frame_rows.append(
                             {
-                                "schemaVersion": MIP_SCHEMA,
+                                "schemaVersion": FRAME_SCHEMA,
                                 "resourceId": resource_id,
                                 "logicalName": pair.logical_name,
                                 "logicalOccurrence": pair.logical_occurrence,
                                 "frameIndex": frame_index,
-                                "xboxMipIndex": xbox_level,
-                                "pcMipIndex": pc_level,
-                                "width": xbox_mip.width,
-                                "height": xbox_mip.height,
-                                "pcStoredBytes": len(pc_mip.data),
-                                "xboxStoredBytes": len(xbox_mip.data),
+                                "pcWidth": pc_texture.width,
+                                "pcHeight": pc_texture.height,
+                                "pcMipCount": len(dds.mips),
+                                "pcSourceFormatCode": pc_texture.format_code,
+                                "pcSourceFormatName": dds.source_format_name,
+                                "pcStorageFormat": dds.storage_format,
+                                "pcPayloadSha256": dds.payload_sha256,
+                                "conservativePcSourceFormatCode": conservative_dds.source_format_code,
+                                "conservativePcSourceFormatName": conservative_dds.source_format_name,
+                                "conservativePcStorageFormat": conservative_dds.storage_format,
+                                "conservativePcPayloadSha256": conservative_dds.payload_sha256,
+                                "xboxWidth": xbox_texture.width,
+                                "xboxHeight": xbox_texture.height,
+                                "xboxMipCount": len(xbox_frame.mips),
+                                "xboxCtexFormatCode": xbox_texture.format_code,
+                                "xboxStorageClass": XBOX_FORMAT_NAMES[xbox_texture.format_code],
+                                "xboxPayloadSha256": xbox_frame.payload_sha256,
+                                "topMipsDropped": shift,
+                                "looseDdsCandidateCount": len(candidates),
+                                "looseDdsCandidateStorageFormats": ",".join(
+                                    sorted({candidate.storage_format for candidate in candidates})
+                                ),
                                 "rawBlocksComparable": int(comparable),
-                                "sameStoredBytes": "" if same_bytes is None else int(same_bytes),
-                                "pcMipSha256": pc_mip.sha256,
-                                "xboxMipSha256": xbox_mip.sha256,
+                                "alignedPayloadEqual": "" if aligned_equal is None else int(aligned_equal),
+                                "conservativeAlignedPayloadEqual": (
+                                    "" if conservative_equal is None else int(conservative_equal)
+                                ),
+                                "ctexSelectedComparisonClass": comparison,
+                                "conservativeComparisonClass": conservative_comparison,
                             }
                         )
+                        for xbox_level, xbox_mip in enumerate(xbox_frame.mips):
+                            pc_level = xbox_level + shift
+                            pc_mip = dds.mips[pc_level]
+                            same_bytes: bool | None = None
+                            if comparable:
+                                same_bytes = pc_mip.data == xbox_mip.data
+                            mip_rows.append(
+                                {
+                                    "schemaVersion": MIP_SCHEMA,
+                                    "resourceId": resource_id,
+                                    "logicalName": pair.logical_name,
+                                    "logicalOccurrence": pair.logical_occurrence,
+                                    "frameIndex": frame_index,
+                                    "xboxMipIndex": xbox_level,
+                                    "pcMipIndex": pc_level,
+                                    "width": xbox_mip.width,
+                                    "height": xbox_mip.height,
+                                    "pcStoredBytes": len(pc_mip.data),
+                                    "xboxStoredBytes": len(xbox_mip.data),
+                                    "rawBlocksComparable": int(comparable),
+                                    "sameStoredBytes": "" if same_bytes is None else int(same_bytes),
+                                    "pcMipSha256": pc_mip.sha256,
+                                    "xboxMipSha256": xbox_mip.sha256,
+                                }
+                            )
 
-            resource_rows.append(
-                {
-                    "resourceId": resource_id,
-                    **{key: resource_counter[key] for key in sorted(resource_counter)},
-                }
-            )
+                resource_rows.append(
+                    {
+                        "resourceId": resource_id,
+                        **{key: resource_counter[key] for key in sorted(resource_counter)},
+                    }
+                )
+        zip_stat_after = os.fstat(zip_stream.fileno())
+        if (
+            zip_stat_before.st_dev != zip_stat_after.st_dev
+            or zip_stat_before.st_ino != zip_stat_after.st_ino
+            or zip_stat_before.st_size != zip_stat_after.st_size
+            or zip_stat_before.st_mtime_ns != zip_stat_after.st_mtime_ns
+        ):
+            raise ValueError("Xbox ZIP changed while reading")
+        if zip_identity_out is not None:
+            zip_identity_out["zipLength"] = zip_length
+            zip_identity_out["zipSha256"] = zip_sha256
 
     selected_source_frame_identities = set(used_dds_keys)
     if selected_source_frame_identities != set(variant_payloads):
@@ -1527,6 +1551,9 @@ def validate_known_profile(
     pc_resource_count: int,
     dds_summary: dict[str, object],
     metrics: dict[str, object],
+    xbox_zip_length: int | None = None,
+    xbox_zip_sha256: str | None = None,
+    source_sha256: str | None = None,
 ) -> None:
     if geometry != {
         "schemaVersion": cross.GEOMETRY_SCHEMA,
@@ -1535,11 +1562,21 @@ def validate_known_profile(
         "sha256": KNOWN_GEOMETRY_SHA256,
     }:
         raise ValueError("known profile: frozen pair geometry changed")
-    if xbox_zip.stat().st_size != KNOWN_XBOX_ZIP_LENGTH:
+    if xbox_zip_length is None or xbox_zip_sha256 is None:
+        with _open_regular_nofollow(xbox_zip, mode="rb") as zip_stream:
+            info = os.fstat(zip_stream.fileno())
+            digest = hashlib.sha256()
+            for block in iter(lambda: zip_stream.read(4 * 1024 * 1024), b""):
+                digest.update(block)
+            xbox_zip_length = info.st_size
+            xbox_zip_sha256 = digest.hexdigest()
+    if source_sha256 is None:
+        source_sha256 = sha256_file(source_file)
+    if xbox_zip_length != KNOWN_XBOX_ZIP_LENGTH:
         raise ValueError("known profile: Xbox ZIP length changed")
-    if sha256_file(xbox_zip) != KNOWN_XBOX_ZIP_SHA256:
+    if xbox_zip_sha256 != KNOWN_XBOX_ZIP_SHA256:
         raise ValueError("known profile: Xbox ZIP hash changed")
-    if sha256_file(source_file) != KNOWN_RESOURCE_ACCUMULATOR_SHA256:
+    if source_sha256 != KNOWN_RESOURCE_ACCUMULATOR_SHA256:
         raise ValueError("known profile: ResourceAccumulator.cpp hash changed")
     if pc_resource_count != 301:
         raise ValueError("known profile: PC resource shelf count changed")
@@ -1761,6 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
     pairs, geometry = read_geometry_pairs(geometry_path)
     selected_names = frozenset(pair.logical_name for pair in pairs)
     dds_frames, dds_summary = scan_dds_shelves(pc_resource_root, selected_names)
+    zip_identity: dict[str, object] = {}
     (
         metrics,
         occurrence_rows,
@@ -1773,6 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
         xbox_zip=xbox_zip,
         pairs=pairs,
         dds_frames=dds_frames,
+        zip_identity_out=zip_identity,
     )
     pc_resource_count = sum(
         1
@@ -1780,7 +1819,8 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_symlink() and path.is_file()
     )
     source_sha256 = sha256_file(source_file)
-    xbox_sha256 = sha256_file(xbox_zip)
+    xbox_length = int(zip_identity["zipLength"])
+    xbox_sha256 = str(zip_identity["zipSha256"])
     if args.proof_profile == KNOWN_PROFILE:
         validate_known_profile(
             geometry=geometry,
@@ -1789,6 +1829,9 @@ def main(argv: list[str] | None = None) -> int:
             pc_resource_count=pc_resource_count,
             dds_summary=dds_summary,
             metrics=metrics,
+            xbox_zip_length=xbox_length,
+            xbox_zip_sha256=xbox_sha256,
+            source_sha256=source_sha256,
         )
 
     selected_mustbe = sorted(
@@ -1808,7 +1851,7 @@ def main(argv: list[str] | None = None) -> int:
                 "selectedMustbeNames": selected_mustbe,
             },
             "xbox": {
-                "zipLength": xbox_zip.stat().st_size,
+                "zipLength": xbox_length,
                 "zipSha256": xbox_sha256,
             },
             "resourceAccumulator": {

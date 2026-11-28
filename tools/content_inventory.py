@@ -729,7 +729,12 @@ def read_texture_file(data: bytes, _ctx: Context, _row: dict) -> Reading:
     """The DDS an AYA envelope inflates to. An envelope the census cannot inflate or will not admit leaves the stored
     bytes unknown: the reader never reached a texture, as with a mesh whose envelope does not inflate."""
     reader = "tools/dds_census.py:texture_metadata"
-    meta = dds_census.texture_metadata(data, envelope="aya")
+    try:
+        meta = dds_census.texture_metadata(data, envelope="aya")
+    except dds_census.TextureError as error:
+        reading = whole_file(data, UNKNOWN, "DDS/not-reached", reader)
+        reading.problems.append(str(error))
+        return reading
     if meta["dds"] is None:
         reading = whole_file(data, UNKNOWN, "DDS/not-reached", reader)
         reading.problems.extend(meta.get("problems") or [meta["status"]])
@@ -1414,7 +1419,22 @@ def shipped_scripts(game: Path, unread: dict[str, str]):
     folder's source."""
     try:
         archives = wre.level_archives(game, allow_dir_symlinks=False)
-    except wre.EncodeError:
+    except wre.EncodeError as error:
+        has_resources_entry = False
+        try:
+            for d in game.iterdir():
+                if d.name.casefold() == "data" and (d.is_symlink() or d.is_dir()):
+                    if d.is_symlink():
+                        has_resources_entry = True
+                    else:
+                        for p in d.iterdir():
+                            if p.name.casefold() == "resources":
+                                has_resources_entry = True
+                                break
+        except OSError:
+            has_resources_entry = True
+        if str(error) != "no data/resources folder" or has_resources_entry:
+            unread["data/resources"] = f"EncodeError: {error}"
         return
     for _level, path in archives.items():
         try:
@@ -1704,11 +1724,37 @@ def bytes_class(row: dict, start: int, length: int) -> str:
     return file_class(length, {DECODED: length - referenced - unknown, REFERENCED: referenced, UNKNOWN: unknown})
 
 
+class _FileRowIndex(dict):
+    """Exact-path file-row lookup with casefolded fallback so case-colliding non-catalogued files keep distinct hashes."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        super().__init__({row["path"]: row for row in rows})
+        self._folded = {row["path"].casefold(): row for row in rows}
+
+    def lookup(self, path: str) -> dict | None:
+        hit = super().get(path)
+        if hit is not None:
+            return hit
+        return self._folded.get(path.casefold())
+
+    def get(self, key: str, default=None):
+        hit = self.lookup(key)
+        return default if hit is None else hit
+
+    def __getitem__(self, key: str) -> dict:
+        hit = self.lookup(key)
+        if hit is None:
+            raise KeyError(key)
+        return hit
+
+
 def record_status(asset: dict, whole_file_record: bool, file_rows: dict[str, dict]) -> str:
     """A whole file stands or falls with its account. A record inside one takes the class of its own bytes in that
     account, and is at best referenced when its own parser refused it. A record the catalogue gives no parser status
     ("not-recorded": an animation) is decided by its bytes alone; a record alone does not establish a reading."""
-    row = file_rows.get(asset["source"]["container"].casefold())
+    row = file_rows.get(asset["source"]["container"])
+    if row is None:
+        row = file_rows.get(asset["source"]["container"].casefold())
     if row is None:
         return UNKNOWN
     if whole_file_record:
@@ -1751,7 +1797,7 @@ def catalogue_items(catalog: dict, incoming: dict[str, set[str]], file_rows: dic
             owner = [asset["animation"]["skeleton"]["mesh"]]
         evidence = sorted(set(names) | set(loaded))
         if whole_file_record:
-            evidence = sorted(set(evidence) | set(file_rows.get(container, {}).get("usedBy", ())))
+            evidence = sorted(set(evidence) | set(file_rows.get(asset["source"]["container"], {}).get("usedBy", ())))
         row = {"schema": ITEM_SCHEMA, "id": asset["id"], "kind": kind, "form": record_form(asset), "name": asset["name"],
                "file": asset["source"]["container"], "offset": asset["source"]["offset"],
                "length": asset["source"]["length"], "sha256": asset["sha256"],
@@ -1779,7 +1825,9 @@ def reader_items(found: list[dict], file_rows: dict[str, dict], known: list[dict
     for number, found_item in enumerate(found):
         item = dict(found_item)
         details = item.pop("metadata", None)
-        row = file_rows[item["file"].casefold()]
+        row = file_rows.get(item["file"])
+        if row is None:
+            row = file_rows[item["file"].casefold()]
         owner = owners.get(item.get("owner"))
         used, used_by = (owner["used"], ["owner-mesh"] if owner["used"] else []) if owner else (row["used"], row["usedBy"])
         rows.append({"schema": ITEM_SCHEMA, **item, "id": item.get("id") or f"{item['form']}:{item['file'].casefold()}#{number}",
@@ -1930,7 +1978,9 @@ def asset_metadata(items: list[dict], catalog: dict, file_rows: dict[str, dict],
     for item in items:
         if item["kind"] not in METADATA_KINDS:
             continue
-        file_row = file_rows[item["file"].casefold()]
+        file_row = file_rows.get(item["file"])
+        if file_row is None:
+            file_row = file_rows[item["file"].casefold()]
         record = records.get(item["id"])
         if record is not None:
             fields, details = catalogue_metadata(record)
@@ -2181,7 +2231,7 @@ def build_inventory(game: Path, decomp: Path | None = None, *, decoder: str | No
         evidence = sorted(used.get(account["path"].casefold(), ()))
         account["used"] = bool(evidence)
         account["usedBy"] = evidence
-    file_rows = {row["path"].casefold(): row for row in rows}
+    file_rows = _FileRowIndex(rows)
     items = catalogue_items(catalog, incoming, file_rows)
     found_rows, found_metadata_by_id = reader_items(found, file_rows, items)
     items += found_rows

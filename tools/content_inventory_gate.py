@@ -486,7 +486,7 @@ def dds_chain(dds: bytes) -> tuple[str, int, int, list[tuple[int, int, int, int]
     legacy DDS header and pixel format; the levels must fill the file exactly."""
     if len(dds) < 128 or dds[:4] != b"DDS ":
         raise Unreadable("not a DDS file")
-    size, flags, height, width, _pitch, depth, count = struct.unpack_from("<7I", dds, 4)
+    size, flags, height, width, pitch, depth, count = struct.unpack_from("<7I", dds, 4)
     pf_size, pf_flags, fourcc, bits, *masks = struct.unpack_from("<2I4s5I", dds, 76)
     caps1, caps2 = struct.unpack_from("<2I", dds, 108)
     if size != 124 or pf_size != 32 or not width or not height:
@@ -501,11 +501,15 @@ def dds_chain(dds: bytes) -> tuple[str, int, int, list[tuple[int, int, int, int]
     mip_count = max(1, count) if flags & 0x20000 else 1
     if mip_count > max(width, height).bit_length():
         raise Unreadable("DDS mip count repeats levels below 1x1")
+    if width > 16384 or height > 16384 or mip_count > 15:
+        raise Unreadable("DDS dimensions or mip count exceed the admitted profile")
+    if (mip_count > 1) != bool(caps1 & 0x400000) or (mip_count > 1 and not (caps1 & 0x8)):
+        raise Unreadable("DDS mip capability flags disagree with its levels")
     if pf_flags & 0x4:
         layout = fourcc.decode("latin-1")
-    elif pf_flags & 0x40 and (bits, *masks) == (16, 0x7C00, 0x3E0, 0x1F, 0x8000):
+    elif pf_flags & 0x41 == 0x41 and (bits, *masks) == (16, 0x7C00, 0x3E0, 0x1F, 0x8000):
         layout = "A1R5G5B5"
-    elif pf_flags & 0x40 and (bits, *masks) == (32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000):
+    elif pf_flags & 0x41 == 0x41 and (bits, *masks) == (32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000):
         layout = "A8R8G8B8"
     else:
         raise Unreadable("a pixel format the inventory does not admit")
@@ -524,6 +528,12 @@ def dds_chain(dds: bytes) -> tuple[str, int, int, list[tuple[int, int, int, int]
         side_w, side_h = max(1, side_w // 2), max(1, side_h // 2)
     if at != len(dds):
         raise Unreadable("the mip levels do not fill the file")
+    top_bytes = levels[0][3]
+    if flags & 0x80000 and pitch != top_bytes:
+        raise Unreadable("DDS linear size differs from the top mip length")
+    row_bytes = width * (2 if layout == "A1R5G5B5" else 4)
+    if flags & 0x8 and (layout in DDS_BLOCK_BYTES or pitch != row_bytes):
+        raise Unreadable("DDS row pitch is inconsistent with the admitted tight layout")
     return layout, width, height, levels
 
 
@@ -579,7 +589,7 @@ def texture_record_fields(asset: dict, record: bytes, report: "Report") -> dict:
     height = struct.unpack_from("<h", record, layout.CTEX_HEIGHT_OFFSET)[0]
     frames = u32(record, layout.CTEX_FRAME_COUNT_OFFSET)
     code = struct.unpack_from("<i", record, layout.CTEX_FORMAT_OFFSET)[0]
-    if width <= 0 or height <= 0 or code not in inv.cc.TEX_FORMAT_NAMES:
+    if width <= 0 or height <= 0 or width > 16_384 or height > 16_384 or code not in layout.SOURCE_FORMAT_NAMES:
         raise Unreadable("invalid PC texture dimensions or format")
     if not 0 < frames <= 256:
         raise Unreadable("a frame count outside the parser's bound")
@@ -589,7 +599,7 @@ def texture_record_fields(asset: dict, record: bytes, report: "Report") -> dict:
             raise Unreadable("a frame record is missing")
         tfrm_size = u32(record, at + 4)
         mips = u32(record, at + 8)
-        if tfrm_size < 4 or mips == 0 or at + 8 + tfrm_size > len(record):
+        if tfrm_size != 4 or not 0 < mips <= 32 or at + 8 + tfrm_size > len(record):
             raise Unreadable("invalid TFRM record")
         per_frame.append(mips)
         at += 8 + tfrm_size
@@ -1671,13 +1681,19 @@ def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
                     for chunk_tag, at, size in chunks:
                         if chunk_tag == b"MESH":
                             payload = raw[at + 8:at + 8 + size]
-                            if len(payload) > 16 and payload[16] == 0 and b"CMSH" in payload:
-                                try:
-                                    stream, _offset = meshcensus._direct_embedded_cmsh_with_offset(payload)
-                                except ValueError as error:
-                                    report.fail(f"{row['path']}: embedded MESH at {at} could not be unpacked: {error}")
-                                    continue
-                                check_compose(stream, totals, worst, report, row["path"])
+                            if len(payload) < 8 or payload[:4] != b"PMSH" or u32(payload, 4) != len(payload) - 8:
+                                continue
+                            body_at = 8
+                            if (body_at + 8 <= len(payload) and payload[body_at:body_at + 4] == b"PMS2"
+                                    and body_at + 8 + u32(payload, body_at + 4) == len(payload)):
+                                body_at += 8
+                            rest_at = body_at + 309
+                            if rest_at >= len(payload):
+                                continue
+                            if payload[rest_at:rest_at + 4] == b"CMSH":
+                                check_compose(payload[rest_at:], totals, worst, report, row["path"])
+                            elif payload[body_at] == 0 and payload[rest_at:rest_at + 4] != b"PMSH":
+                                report.fail(f"{row['path']}: embedded MESH at {at} could not be unpacked: missing CMSH after 309-byte reference")
             elif row["family"] == "cmsh-mesh" and compose:
                 check_compose(raw, totals, worst, report, row["path"])
         if row["family"] in inv.MEDIA_FAMILIES:

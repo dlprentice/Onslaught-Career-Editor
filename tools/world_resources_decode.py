@@ -293,9 +293,18 @@ def analyse_script(code: dict) -> dict:
             args.append(None if lit is None else {"type": lit[0], "value": lit[1]})
         calls.append({"pc": i, "native": name, "nativeIndex": index, "args": args, "declaredArgs": len(types)})
     events = sorted({e for f in code["eventFunctions"] for e in f["events"]})
-    return {"calls": calls, "postedEvents": sorted({c["args"][0]["value"] for c in calls
-                                                    if c["native"] == "PostEvent" and c["args"] and c["args"][0]},
-                                                   key=str),
+    posted = sorted(
+        {
+            c["args"][0]["value"]
+            for c in calls
+            if c["native"] == "PostEvent"
+            and c["args"]
+            and c["args"][0]
+            and isinstance(c["args"][0]["value"], (str, int, float, bool))
+        },
+        key=str,
+    )
+    return {"calls": calls, "postedEvents": posted,
             "handledEvents": events,
             "fixedEventHandlers": sum(1 for pc in code["eventPCs"] if pc != -1)}
 

@@ -108,11 +108,27 @@ class SelectedArchiveTests(unittest.TestCase):
 
     def test_parsed_uncomparable_text_marks_coverage_partial(self) -> None:
         mesh = fixtures.named_mesh_record("authored.msh")
-        # This record is structurally valid, but DEL is outside the supported
-        # printable-ASCII comparison profile.
+        # DEL (0x7F) is a control byte refused by parse_text_record (matching the inventory gate),
+        # so raw DEL records are unparsed and keep text coverage partial.
         unsupported = fixtures.text_record("meshtex\\Skin.tg\x7f", requested=1, levels=-1)
         self.archive.write_bytes(fixtures.aya(mesh + unsupported))
-        report = xref.report_for(self.archive, [self.mesh])
+        raw_report = xref.report_for(self.archive, [self.mesh])
+        self.assertEqual(raw_report["coverage"]["unparsedTopLevelTextOccurrences"], 1)
+        self.assertEqual(raw_report["archiveTopLevelTextOccurrences"][0]["status"], "unparsed")
+        self.assertEqual(
+            raw_report["selectedMeshes"][0]["textures"][0]["candidateStatus"],
+            "no-known-candidate-partial-text-coverage",
+        )
+        # Defensively, if parse_text_record ever yields a non-ASCII/non-printable name,
+        # level_asset_xref still records it as parsed-name-uncomparable and partial coverage.
+        valid = fixtures.text_record("meshtex\\Skin.tga", requested=1, levels=-1)
+        self.archive.write_bytes(fixtures.aya(mesh + valid))
+        with mock.patch.object(
+            xref.catalog,
+            "parse_text_record",
+            return_value={"name": "meshtex\\caf\u00e9.tga", "requestedFormat": 1, "levels": -1},
+        ):
+            report = xref.report_for(self.archive, [self.mesh])
         self.assertEqual(report["coverage"]["unparsedTopLevelTextOccurrences"], 0)
         self.assertEqual(report["coverage"]["uncomparableTopLevelTextOccurrences"], 1)
         [text] = report["archiveTopLevelTextOccurrences"]

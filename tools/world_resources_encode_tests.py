@@ -648,6 +648,28 @@ class StreamOutputTests(unittest.TestCase):
         with self.assertRaises(enc.EncodeError):
             enc.write_world_body(bad_bool)
 
+    def test_analyse_script_handles_unhashable_postevent_position_literal(self) -> None:
+        # OP_PUSH of a dtype-6 symbol pushes a 3-float vector literal (list); passing it to PostEvent
+        # must not crash analyse_script() with TypeError: unhashable type: 'list'.
+        post_event_idx = next(i for i, (name, _types) in enumerate(worlddec.SCRIPT_NATIVES) if name == "PostEvent")
+        call_attr = post_event_idx | (1 << 8)
+        code = {
+            "instructions": [
+                (worlddec.OP_PUSH, 0),
+                (worlddec.OP_CALL, call_attr),
+                (worlddec.OP_PUSH, 1),
+                (worlddec.OP_CALL, call_attr),
+            ],
+            "symbols": [
+                {"dataType": 6, "value": [1.0, 2.0, 3.0]},
+                {"dataType": 1, "value": "ALARM"},
+            ],
+            "eventFunctions": [],
+            "eventPCs": [-1],
+        }
+        analysis = worlddec.analyse_script(code)
+        self.assertEqual(analysis["postedEvents"], ["ALARM"])
+
 
 if __name__ == "__main__":
     unittest.main()

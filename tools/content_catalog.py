@@ -42,6 +42,7 @@ import stat
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path, PurePosixPath
 
 TOOLS = Path(__file__).resolve().parent
@@ -472,7 +473,16 @@ def catalog_textures(game: Path, files: list[dict]) -> tuple[list[dict], dict[st
             continue
         rel = row["path"]
         source = read_install_file(game / rel)
-        meta = dds_census.texture_metadata(source, envelope="aya")
+        try:
+            meta = dds_census.texture_metadata(source, envelope="aya")
+        except dds_census.TextureError as error:
+            meta = {
+                "status": "malformed",
+                "source": {"envelope": "aya", "size": len(source), "sha256": sha256(source)},
+                "dds": None, "header": None, "stored_format": None, "mips": [],
+                "alpha": {"classification": "unknown", "scope": "top-mip-valid-texels", "reason": "texture not admitted"},
+                "problems": [str(error)],
+            }
         filename = PurePosixPath(rel).name
         match = TEXTURE_FILE_RE.match(filename)
         logical = frame = source_format = None
@@ -673,10 +683,30 @@ def catalog_archives(game: Path, files: list[dict], texture_index: dict[str, dic
         rel = row["path"]
         source = read_install_file(game / rel)
         source_sha = sha256(source)
-        raw, chunks, members, _env = aai.decode_archive_envelope(source, "pc-chunked-zlib")
         match = ARCHIVE_RE.match(PurePosixPath(rel).name)
         kind = ("level" if match and match.group("level") else "goodie" if match and match.group("goodie")
                 else (match.group("special").casefold() if match else "unknown"))
+        try:
+            raw, chunks, members, _env = aai.decode_archive_envelope(source, "pc-chunked-zlib")
+        except (ValueError, zlib.error, struct.error) as error:
+            rec = base_record("archive:" + rel.casefold(), "resource-archive", PurePosixPath(rel).name, rel, source_sha,
+                              envelope="aya-zlib-members(lvlr-tag-stream)", offset=0, length=0,
+                              raw_sha=source_sha, sha_scope="stored container (did not decode)",
+                              parser="tools/aya_archive_inventory.py:decode_archive_envelope")
+            rec["archive"] = {"kind": kind, "members": 0, "topLevelChunks": 0, "tagCounts": {}, "meshChunks": [],
+                              "status": "unparsed", "reason": str(error)}
+            if kind == "level":
+                level = int(match.group("level"))
+                rec["archive"]["level"] = level
+                rec["relationships"].append(relation(
+                    "resources-of-level", f"level:{level:03d}", "resolved",
+                    [evidence("loader-code", L_RESOURCE_NAME, 'level N reads data\\Resources\\%03d_res_%s.aya')],
+                    targetKind="logical-level"))
+            elif kind == "goodie":
+                rec["archive"]["goodie"] = int(match.group("goodie"))
+            archives.append(rec)
+            stats["archivesUnparsed"] += 1
+            continue
         rec = base_record("archive:" + rel.casefold(), "resource-archive", PurePosixPath(rel).name, rel, source_sha,
                           envelope="aya-zlib-members(lvlr-tag-stream)", offset=0, length=len(raw),
                           raw_sha=sha256(raw), sha_scope="inflated LVLR tag stream",
@@ -1152,7 +1182,10 @@ def catalog_audio(game: Path, files: list[dict]) -> list[dict]:
             bank_sha = sha256(data)
             bank_path = SAMPLE_BANK_RE.fullmatch(rel)
             language = bank_path.group("lang").casefold() if bank_path else None
-            magic, samples = xap_bank_walk.read_bank(data)
+            try:
+                magic, samples = xap_bank_walk.read_bank(data)
+            except (xap_bank_walk.BankError, ValueError, struct.error):
+                continue
             position = 8
             for ordinal, (name, pcm_bytes, adpcm) in enumerate(samples):
                 position += 4 + xap_bank_walk.NAME_BYTES + 4
@@ -1709,8 +1742,12 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
     if physics_path is None:
         return out
     physics_bytes = read_install_file(physics_path)
-    physics = meshcensus._physics_mesh_definitions(physics_bytes)
-    parsed_physics = pvd.parse_physics(physics_bytes)
+    try:
+        physics = meshcensus._physics_mesh_definitions(physics_bytes)
+        parsed_physics = pvd.parse_physics(physics_bytes)
+    except (pvd.PhysicsError, ValueError, struct.error):
+        stats["physicsFileUndecoded"] += 1
+        return out
     names: dict[str, list[str]] = {kind: [] for kind in PHYSICS_STATEMENTS.values()}
     for stmt in parsed_physics["statements"]:
         names[stmt["kind"]].append(stmt["name"])
@@ -1814,9 +1851,13 @@ def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], 
             stats["worldBodiesUndecoded"] += 1
             continue
         worlds = {}
-        chunks = aai.parse_top_level_chunks(wrld)
-        wdat = next((wrld[c.offset + 8:c.offset + 16] for c in chunks if c.tag == "WDAT"
-                     and c.size >= 8), None)
+        try:
+            chunks = aai.parse_top_level_chunks(wrld)
+        except (ValueError, struct.error):
+            stats["worldBodiesUndecoded"] += 1
+            continue
+        wdat_chunks = [wrld[c.offset + 8:c.offset + 16] for c in chunks if c.tag == "WDAT" and c.size == 8]
+        wdat = wdat_chunks[0] if len(wdat_chunks) == 1 else None
         # CWorld::Deserialize reads the base and the real world's level numbers from WDAT
         base_level, real_level = struct.unpack("<ii", wdat) if wdat else (None, level)
         folder_of = {"RLWD": real_level, "BSWD": base_level}
@@ -2291,9 +2332,7 @@ def catalog_particles(game: Path, files: list[dict], dindex: DescriptorIndex, lo
                         except ValueError:
                             current["blendMode"] = None
                     elif key == "Texture":
-                        bm = current["blendMode"]
-                        current["textures"].append({"path": value, "blendMode": 0 if bm is None else bm,
-                                                    "blendModeExplicit": bm is not None})
+                        current["textures"].append({"path": value, "blendMode": 0, "blendModeExplicit": False})
                     elif key == "Mesh":
                         current["meshes"].append(value)
                     elif key in psw.REFERENCE and value and value != "NONE":
@@ -2302,6 +2341,11 @@ def catalog_particles(game: Path, files: list[dict], dindex: DescriptorIndex, lo
                         parts = value.split(" ", 1)
                         if len(parts) == 2 and parts[1] and parts[1] != "NONE":
                             current["floatReferences"].append({"token": key, "value": None, "target": parts[1]})
+            for block in blocks:
+                bm = block["blendMode"]
+                for tex in block["textures"]:
+                    tex["blendMode"] = 0 if bm is None else bm
+                    tex["blendModeExplicit"] = bm is not None
         file_records: list[tuple[dict, dict]] = []
         by_name_in_file: dict[str, dict] = {}
         for block in blocks:
@@ -2765,16 +2809,22 @@ def read_text_tables(game: Path, files: list[dict]) -> dict:
         if rel.casefold().endswith(".stf"):
             out["_snapshots"][rel]["defines"] = len(re.findall(rb"(?m)^\s*#define\s", data))
 
+    seen_lanes: set[str] = set()
     for row in files:
         if row["family"] == "language-dat":
             path = game / row["path"]
             data = read_install_file(path)
-            lang = language_dat_decode.parse_lang_dat_bytes(data, path=path)
-            entries = [language_dat_decode.entry_record(lang, data, e) for e in lang.entries]
             lane = PurePosixPath(row["path"]).stem.casefold()
-            if lane in out["tables"]:
+            if lane in seen_lanes:
                 raise CatalogInputError("ambiguous language table name")
+            seen_lanes.add(lane)
             snapshot(row["path"], data)
+            try:
+                lang = language_dat_decode.parse_lang_dat_bytes(data, path=path)
+                entries = [language_dat_decode.entry_record(lang, data, e) for e in lang.entries]
+            except (ValueError, struct.error) as error:
+                out.setdefault("errors", {})[row["path"]] = str(error)
+                continue
             out["tables"][lane] = {"path": row["path"], "sha": sha256(data), "entries": entries, "version": lang.ver}
     symbols = [row for row in files if row["path"].casefold() == "data/missionscripts/text/text.stf"]
     if len(symbols) > 1:
@@ -2785,7 +2835,10 @@ def read_text_tables(game: Path, files: list[dict]) -> dict:
             raise CatalogInputError(f"not a regular file: {row['path']}")
         data = read_install_file(game / row["path"])
         snapshot(row["path"], data)
-        out["symbols"] = {name: ident for ident, name in language_dat_decode.parse_text_stf_bytes(data).items()}
+        try:
+            out["symbols"] = {name: ident for ident, name in language_dat_decode.parse_text_stf_bytes(data).items()}
+        except (ValueError, struct.error) as error:
+            out.setdefault("errors", {})[row["path"]] = str(error)
     out["english"] = out["tables"].get("english")
     return out
 
@@ -2959,8 +3012,11 @@ def catalog_levels(archives: list[dict], placements: list[dict], videos: list[di
     headers = {}
     wh_path = _find_walked_file(game, files, "data/worldheaders.dat")
     if wh_path is not None:
-        for r in worldheaders_decode.parse_worldheaders(read_install_file(wh_path)).records:
-            headers[r.world_id] = r.configs
+        try:
+            for r in worldheaders_decode.parse_worldheaders(read_install_file(wh_path)).records:
+                headers[r.world_id] = r.configs
+        except (worldheaders_decode.WorldHeadersError, ValueError, struct.error):
+            pass
     folders = collections.Counter()
     for row in files:
         m = re.match(r"data/missionscripts/level(\d{3})/", row["path"], re.IGNORECASE)
@@ -3311,7 +3367,7 @@ def sample_index(audio: list[dict]) -> dict[bytes, list[dict]]:
     """Sample records in standard language banks, indexed by GetSample's stricmp key."""
     out: dict[bytes, list[dict]] = collections.defaultdict(list)
     for a in audio:
-        if a["audio"].get("role") == "sound-effect" and a["audio"].get("languageLane") is not None:
+        if a["audio"].get("status") == "parsed" and a["audio"].get("role") == "sound-effect" and a["audio"].get("languageLane") is not None:
             out[gtd.stricmp_key(a["name"])].append(a)
     return out
 
@@ -3522,11 +3578,11 @@ def build_catalog(game: Path, decomp: Path | None = None) -> dict:
     compute_usage(assets)
     dangling = dangling_targets(assets)
     if dangling:
-        raise ValueError(f"relationships target absent ids: {dangling[:5]}")
+        raise CatalogInputError(f"relationships target absent ids: {dangling[:5]}")
     ids = collections.Counter(a["id"] for a in assets)
     duplicates = [i for i, n in ids.items() if n > 1]
     if duplicates:
-        raise ValueError(f"duplicate asset ids: {duplicates[:5]}")
+        raise CatalogInputError(f"duplicate asset ids: {duplicates[:5]}")
     return {"files": files, "survey": survey, "assets": assets, "archiveStats": dict(archive_stats),
             "tables": {"configurations": None if config_meta is None else
                        {k: v for k, v in config_meta.items() if k != "records"},

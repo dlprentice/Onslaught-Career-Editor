@@ -1814,14 +1814,20 @@ class BoundaryTests(unittest.TestCase):
             (game / "data" / "DUP.DAT").write_bytes(b"two")
             with self.assertRaises(inv.AccountError):
                 ctx._find_regular_file("data/dup.dat")
-            # Symlinked data/resources must not be followed by shipped_scripts.
+            # Symlinked data/resources must not be followed by shipped_scripts, and must be reported in unread.
             ext_res = root / "ext_res"
             ext_res.mkdir()
             (ext_res / "100_res_PC.aya").write_bytes(b"not-a-valid-aya")
             (game / "data" / "resources").symlink_to(ext_res, target_is_directory=True)
             unread: dict[str, str] = {}
             self.assertEqual(list(inv.shipped_scripts(game, unread)), [])
-            self.assertEqual(unread, {})
+            self.assertIn("data/resources", unread)
+            self.assertNotIn("data/resources/100_res_PC.aya", unread)
+            # Only when data/resources is genuinely absent should unread stay empty.
+            (game / "data" / "resources").unlink()
+            unread_absent: dict[str, str] = {}
+            self.assertEqual(list(inv.shipped_scripts(game, unread_absent)), [])
+            self.assertEqual(unread_absent, {})
 
     def test_jpeg_fields_parity_with_media_readers_and_symlink_traversal_refusals(self):
         # Zero dimensions, zero components, bad SOF length, bad sampling factors, bad quant selector,
@@ -2094,6 +2100,194 @@ class BoundaryTests(unittest.TestCase):
             tampered_failures = gate.run(game, out, compose=False).failures
             self.assertIn(f"{truncated_ogg['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
             self.assertIn(f"{truncated_vid['id']}: its upscale notes claim values for bytes the gate reads unparsed", tampered_failures)
+
+    def test_shipped_scripts_records_unread_on_directory_archive_and_split_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, setup in (
+                ("directory archive", lambda g: (g / "data/resources/999_res_pc.aya").mkdir(parents=True)),
+                ("split-case resources", lambda g: (
+                    (g / "data/Resources").mkdir(parents=True, exist_ok=True),
+                    (g / "data/resources").mkdir(parents=True, exist_ok=True),
+                )),
+            ):
+                with self.subTest(label=label):
+                    game = root / label.replace(" ", "_")
+                    authored(game)
+                    setup(game)
+                    unread: dict[str, str] = {}
+                    self.assertEqual(list(inv.shipped_scripts(game, unread)), [])
+                    self.assertIn("data/resources", unread)
+
+    def test_dds_and_pc_text_descriptor_parity_between_producer_and_gate(self):
+        # 1. DDSD_LINEARSIZE pitch mismatch, DDSD_PITCH mismatch, mip caps mismatch,
+        #    profile dimension/mip cap, and missing DDPF_ALPHAPIXELS on A1R5G5B5/A8R8G8B8.
+        base_dxt1 = bytearray(catalog_fixtures.dds_dxt1_4x4())
+        bad_linear = bytearray(base_dxt1)
+        struct.pack_into("<I", bad_linear, 20, 999)  # pitch != 8 with DDSD_LINEARSIZE set
+        bad_pitch_on_dxt = bytearray(base_dxt1)
+        struct.pack_into("<I", bad_pitch_on_dxt, 8, 0x1007 | 0x8)  # DDSD_PITCH on DXT1
+        bad_caps_multi = bytearray(graded_dxt2())
+        struct.pack_into("<I", bad_caps_multi, 108, 0x1000)  # missing DDSCAPS_MIPMAP | DDSCAPS_COMPLEX
+        bad_caps_single = bytearray(base_dxt1)
+        struct.pack_into("<I", bad_caps_single, 108, 0x1000 | 0x400000)  # DDSCAPS_MIPMAP on 1 mip
+        # 32768x4 DXT1 exceeds 16384 dimension profile cap (1 mip = 8192 * 1 * 8 = 65536 bytes).
+        oversized_dim = bytearray(128)
+        oversized_dim[:4] = b"DDS "
+        struct.pack_into("<7I", oversized_dim, 4, 124, 0x81007, 4, 32768, 65536, 0, 0)
+        struct.pack_into("<2I", oversized_dim, 76, 32, 0x4)
+        oversized_dim[84:88] = b"DXT1"
+        struct.pack_into("<I", oversized_dim, 108, 0x1000)
+        oversized_dim = bytes(oversized_dim) + bytes(65536)
+        # A8R8G8B8 with pf_flags=0x40 (missing DDPF_ALPHAPIXELS 0x1) and graded alpha bytes.
+        no_alpha_flag = bytearray(dds_file("A8R8G8B8", 4, 4, [bytes([10, 20, 30, 128]) * 16]))
+        struct.pack_into("<I", no_alpha_flag, 80, 0x40)
+        for label, dds_bytes in (
+            ("bad linear size", bytes(bad_linear)),
+            ("DDSD_PITCH on DXT", bytes(bad_pitch_on_dxt)),
+            ("missing mip caps", bytes(bad_caps_multi)),
+            ("spurious mip cap", bytes(bad_caps_single)),
+            ("dimension > 16384", oversized_dim),
+            ("missing DDPF_ALPHAPIXELS", bytes(no_alpha_flag)),
+        ):
+            with self.subTest(dds=label):
+                meta = inv.dds_census.texture_metadata(dds_bytes, envelope="dds")
+                self.assertNotEqual(meta["status"], "valid", label)
+                with self.assertRaises(gate.Unreadable, msg=label):
+                    gate.dds_chain(dds_bytes)
+
+        # 2. PC TEXT descriptor parity: format code outside 1..5, dimension > 16384,
+        #    mips > 32, TFRM size > 4, and DEL (0x7F) in CTEX name.
+        def _make_dxtx(*, name: bytes = b"hud\\ok.tga", w: int = 4, h: int = 4, fmt: int = 1,
+                       tfrm_payload: bytes = struct.pack("<I", 1)) -> bytes:
+            obj = bytearray(0x158)
+            obj[0x08:0x08 + len(name)] = name
+            struct.pack_into("<i", obj, 0x08 + 0xA0, 1)
+            struct.pack_into("<i", obj, 0x08 + 0xA4, w)
+            struct.pack_into("<h", obj, 0x08 + 0xA8, h)
+            struct.pack_into("<i", obj, 0x138, 1)
+            struct.pack_into("<i", obj, 0x144, fmt)
+            struct.pack_into("<i", obj, 0x148, -1)
+            obj[0x154] = 1
+            body = catalog_fixtures.chunk(b"CTEX", bytes(obj)) + catalog_fixtures.chunk(b"TFRM", tfrm_payload)
+            return catalog_fixtures.chunk(b"DXTX", body)
+
+        bad_descriptors = (
+            ("format code 6", _make_dxtx(fmt=6)),
+            ("width > 16384", _make_dxtx(w=20000)),
+            ("mips > 32", _make_dxtx(tfrm_payload=struct.pack("<I", 33))),
+            ("TFRM size 8", _make_dxtx(tfrm_payload=struct.pack("<II", 1, 0))),
+            ("DEL 0x7F in name", _make_dxtx(name=b"hud\\bad\x7f.tga")),
+        )
+        dummy_asset = {"id": "texture-descriptor:test", "details": {"occurrences": 1, "pixelsFrom": []}}
+        for label, payload in bad_descriptors:
+            with self.subTest(descriptor=label):
+                with self.assertRaises(ValueError, msg=f"producer admitted {label}"):
+                    inv.cc.parse_text_record(payload)
+                with self.assertRaises(gate.Unreadable, msg=f"gate admitted {label}"):
+                    gate.texture_record_fields(dummy_asset, payload, gate.Report())
+
+    def test_embedded_mesh_compose_heuristic_and_case_colliding_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            authored(game)
+            # Case-colliding non-catalogued manual images must keep distinct fileSha256 values.
+            img_upper = media_fixtures.png_file(2, 2)
+            img_lower = media_fixtures.png_file(3, 1)
+            self.assertNotEqual(hashlib.sha256(img_upper).hexdigest(), hashlib.sha256(img_lower).hexdigest())
+            (game / "Manuals/Images/CaseTest.png").write_bytes(img_upper)
+            (game / "Manuals/Images/casetest.png").write_bytes(img_lower)
+            # Named direct-PMSH record whose trailing padding after NUL contains b"CMSH" and payload[16] == 0:
+            # must NOT trigger a false embedded-mesh compose failure!
+            chunk = catalog_fixtures.chunk
+            short_name = bytearray(300)
+            short_name[:8] = b"authored"
+            short_name[8] = 0  # byte 16 of MESH payload!
+            short_name[40:44] = b"CMSH"
+            named_direct = chunk(b"MESH", chunk(b"PMSH", bytes(short_name) + struct.pack("<ii", 7, 0) + b"\0"))
+            (game / "data/resources/105_res_PC.aya").write_bytes(
+                catalog_fixtures.aya(pc_prefix() + named_direct)
+            )
+            # Unnamed direct-PMSH embedded mesh with non-zero byte at payload[16] (trailing garbage after NUL at byte 8).
+            import cmsh_grammar_walk_tests as cmsh_fixtures
+            unnamed_hdr = bytearray(300)
+            unnamed_hdr[0] = 0
+            unnamed_hdr[8] = 0x41  # byte 16 of MESH payload is non-zero!
+            embedded_direct = chunk(
+                b"MESH",
+                chunk(b"PMSH", bytes(unnamed_hdr) + struct.pack("<ii", 8, 0) + b"\0" + cmsh_fixtures.animated_mesh((-1, 0, 0))),
+            )
+            (game / "data/resources/106_res_PC.aya").write_bytes(
+                catalog_fixtures.aya(pc_prefix() + embedded_direct)
+            )
+            inventory = inv.build_inventory(game)
+            by_file = {row["identity"]["file"]: row for row in inventory["assets"] if row["form"] == "png"}
+            self.assertEqual(by_file["Manuals/Images/CaseTest.png"]["identity"]["fileSha256"],
+                             hashlib.sha256(img_upper).hexdigest())
+            self.assertEqual(by_file["Manuals/Images/casetest.png"]["identity"]["fileSha256"],
+                             hashlib.sha256(img_lower).hexdigest())
+            out = root / "out"
+            inv.write_outputs(out, game, inventory)
+            report = gate.run(game, out, compose=True)
+            named_failures = [f for f in report.failures if "105_res_PC.aya" in f or "105_res_pc.aya" in f]
+            self.assertEqual(named_failures, [])
+            emb_compose_failures = [f for f in report.failures if ("position mismatches" in f or "orientation mismatches" in f)
+                                    or (("106_res_PC.aya" in f or "106_res_pc.aya" in f)
+                                        and ("embedded" in f or "grammar walk" in f))]
+            self.assertEqual(emb_compose_failures, [])
+
+            # Now break the embedded mesh's cached position (still with payload[16] != 0) and prove check_compose catches it!
+            bad_embedded = chunk(
+                b"MESH",
+                chunk(b"PMSH", bytes(unnamed_hdr) + struct.pack("<ii", 8, 0) + b"\0" + cmsh_fixtures.animated_mesh((1, 2, 0))),
+            )
+            (game / "data/resources/106_res_PC.aya").write_bytes(
+                catalog_fixtures.aya(pc_prefix() + bad_embedded)
+            )
+            inventory_bad = inv.build_inventory(game)
+            out_bad = root / "out_bad"
+            inv.write_outputs(out_bad, game, inventory_bad)
+            report_bad = gate.run(game, out_bad, compose=True)
+            self.assertTrue(any("position mismatches" in f for f in report_bad.failures), report_bad.failures)
+
+    def test_malformed_inputs_do_not_crash_inventory_and_reach_refused_handlers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            authored(game)
+            (game / "data/resources/109_res_PC.aya").write_bytes(b"corrupt-aya")
+            (game / "data/sounds/sounds_german_pc.xap").write_bytes(b"BAD")
+            (game / "data/default physics.dat").write_bytes(b"\xFF\xFF")
+            (game / "data/language/german.dat").write_bytes(b"NOTLANG")
+            (game / "data/worldheaders.dat").write_bytes(b"BADWH")
+            bad_wrld = catalog_fixtures.aya(pc_prefix() + catalog_fixtures.chunk(
+                b"WRES", catalog_fixtures.chunk(b"WRLD", b"WDAT\xFF\xFF\xFF\xFF")))
+            (game / "data/resources/110_res_PC.aya").write_bytes(bad_wrld)
+            # Also exercise DDS > TextureMetadataLimits.source_bytes via a lowered limit.
+            real_tex = game / "data/resources/dxtntextures/extra%graded.tga(0)DXT2.aya"
+            real_size = real_tex.stat().st_size
+            orig_meta = inv.dds_census.texture_metadata
+
+            def capped_meta(source, *, envelope="dds", limits=None):
+                if len(source) == real_size:
+                    raise inv.dds_census.TextureError("source exceeds the admitted source-byte limit")
+                return orig_meta(source, envelope=envelope, limits=limits)
+
+            with patch.object(inv.dds_census, "texture_metadata", side_effect=capped_meta):
+                inventory = inv.build_inventory(game)
+            files_by_path = {row["path"]: row for row in inventory["files"]}
+            for rel in (
+                "data/resources/109_res_PC.aya",
+                "data/sounds/sounds_german_pc.xap",
+                "data/default physics.dat",
+                "data/language/german.dat",
+                "data/worldheaders.dat",
+                "data/resources/110_res_PC.aya",
+                "data/resources/dxtntextures/extra%graded.tga(0)DXT2.aya",
+            ):
+                with self.subTest(file=rel):
+                    self.assertTrue(files_by_path[rel]["problems"], rel)
 
 
 if __name__ == "__main__":
