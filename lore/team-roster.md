@@ -118,10 +118,10 @@ On VR: *"I've been fascinated by VR. In fact, I added support for three differen
     own git history: `2025-04-10` published LICENSE and README plus 30 platform,
     memory and controller files (`0fa6b19` +2, `f4ca46d` +30); `2025-12-12` added
     76 more including the `BattleEngine*` gameplay code (`24939a6` +72,
-    `ac5eff7` +2, `a073df7` +2). The pinned checkout is **108 files at
-    `5352a81` (2025-12-12)**, and 2 + 30 + 72 + 2 + 2 = 108 exactly. Commits
-    after that point on `origin/main` add and then remove tooling and dotfiles,
-    not source, and are not in the pinned checkout.
+    `ac5eff7` +2, `a073df7` +2; 108 files at `5352a81`); `2026-10-14` added 21
+    mesh and renderer source files (`a5052c5` +4, `b3b7710` +17). The pinned
+    checkout is **131 files at `c3d8ac4` (2026-10-14)** (108 + 21 upstream source
+    files plus 2 fork guide files `AGENTS.md` and `CLAUDE.md` = 131).
   - **AYAResourceExtractor** - Extract BEA models to FBX for Blender
   - **UnityPacmania** - Complete Pacmania arcade clone in Unity/C#
   - **DCMoHo** - Fork of Ball Breakers/MoHo for Dreamcast

@@ -41,8 +41,7 @@
 **No shipped config file is encrypted**, and the game is more moddable than it
 looks.
 
-- `cardid.txt` (18 KB) is plain text with a documented grammar, and this
-  repository ships `tools/cardid_preset_manager.py` to edit it — see
+- `cardid.txt` (18 KB) is plain text with a documented grammar — see
   [modding-reference.md](https://github.com/dlprentice/onslaught-preservation/blob/main/platforms/command-line/modding-reference.md).
 - `defaultoptions.bea` (10,004 bytes) is a plain little-endian options snapshot
   written through `fopen`/`fwrite`/`fclose` with no crypt step, and this

@@ -20,6 +20,7 @@ LICENSES/*.txt text eol=lf -whitespace
 *.targets text eol=lf
 *.slnx text eol=lf
 *.md text eol=lf
+*.MD text eol=lf
 *.json text eol=lf
 *.jsonc text eol=lf
 *.jsonl text eol=lf
@@ -53,9 +54,6 @@ LICENSES/*.txt text eol=lf -whitespace
 *.psm1 text eol=crlf
 *.psd1 text eol=crlf
 
-# The native companion's Godot solution is authored on Linux.
-companion/OnslaughtToolkit.Godot/OnslaughtToolkit.Godot.sln text eol=lf
-
 # Runtime/reference game text: keep Windows line endings in working trees
 game/**/*.msl text eol=crlf
 game/**/*.txt text eol=crlf
@@ -75,6 +73,7 @@ game/steam_appid.txt -text
 *.bea -text
 *.bes -text
 *.bik -text
+*.bin -text
 *.bmp -text
 *.dds -text
 *.dll -text

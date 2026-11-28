@@ -2,12 +2,12 @@
 
 - **Status:** live front door for the lore corpus. These are preservation
   records — recollection, interview and community-sourced narrative, not
-  measured RE evidence. Where an article disagrees with a measurement under
-  [`reverse-engineering/`](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
+  measured RE evidence. Where an article disagrees with a measurement in
+  [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
   measurement wins** and the article is the side that gets corrected.
-- **Last updated:** 2026-10-22 (licence note: CC BY-SA 4.0, quotations stay with their authors)
+- **Last updated:** 2026-11-27 (repointed RE reference wording and trimmed stale roadmap-index summary)
 - **Summary:** navigation to the lore articles in this directory, plus
-  pointers to the RE and roadmap indexes.
+  pointers to the game documentation in `onslaught-preservation`.
 
 A comprehensive record of Battle Engine Aquila (2003), Lost Toys Ltd., and the people who made it. This documentation preserves development history, in-game lore, community discoveries, and developer insights that would otherwise be lost.
 

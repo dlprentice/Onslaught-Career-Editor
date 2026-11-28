@@ -322,7 +322,7 @@ The PC version was a **minimal-effort console port**, not a native PC build:
 - Stuart's source is from the **internal PC build** (native int/float)
 - Jan and the LT team ported the **console version** (likely Xbox) to PC
 - The retail `.bes` on-disk layout differs (CCareer blob begins at `file + 2`), which made many values appear “shift-16” in naive hex dumps
-- This explains many of the encoding/offset discrepancies documented in `reverse-engineering/`
+- This explains many of the encoding/offset discrepancies documented in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation)
 
 **Save-format documentation status.** No prior public description of the `.bes` on-disk layout is known to this project - but **this repository holds no search record**, so treat that as absence of evidence rather than a proven first. An earlier version of this line claimed more than that; what it claimed, and why it was withdrawn, is in the project's [lore errata](https://github.com/dlprentice/onslaught-preservation/blob/main/history/lore-errata.md).
 

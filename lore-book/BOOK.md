@@ -1,13 +1,11 @@
 # Onslaught Lore
 
-- **Status:** live entry guide for the packaged offline Lore reader. **This is
-  the only file that belongs in `lore-book/`** — the pack builder rejects any
-  other path under this directory, and the articles themselves live once under
-  [`lore/`](../lore/_index.md) with no tracked mirror. The link list below is
-  also the reading order: the builder derives each document's position from it,
-  so moving a line here moves the document in the reader.
-- **Last updated:** 2026-10-22 (licence note: CC BY-SA 4.0, quotations stay with their authors)
-- **Summary:** the front door — what this is, the shelves, and where to start.
+- **Status:** curated reading guide for the lore library under [`lore/`](../lore/_index.md).
+  **This is the only file that belongs in `lore-book/`** — the articles
+  themselves live once under [`lore/`](../lore/_index.md) with no tracked
+  mirror.
+- **Last updated:** 2026-11-27 (updated reading guide for the Toolkit layout and added `worlds.md`, `units-and-mechs.md`, and `weapons.md`)
+- **Summary:** the front door — what this is, the shelves, and a curated reading order across `lore/`.
 
 In 2003 a studio in Guildford shipped a game about a walking machine that could
 turn into a jet. The reviews were good and the sales were not, and on 2 October
@@ -32,8 +30,10 @@ happened more than once; what those articles used to say is kept out of your way
 
 - [The game](../lore/game-overview.md) — what it was, how it played, how it was
   sold, and how it landed.
-- [The campaign](../lore/the-campaign.md) — how it is shaped, and the mission
-  list read from your own copy of the game.
+- [The campaign](../lore/the-campaign.md) — how it is shaped, how missions are
+  numbered, and why mission text stays on your own disk.
+- [Every world](../lore/worlds.md) — all 43 career nodes and all 23 additional
+  shipped numeric worlds.
 - [The platforms](../lore/platform-content-variants.md) — which mission,
   character and world content is shared, including the packed PS2 shelf, and
   where the released bytes differ.
@@ -43,6 +43,10 @@ happened more than once; what those articles used to say is kept out of your way
   Chuck Kramer, and the man on the other side.
 - [The machine](../lore/battle-engine-tech.md) — Aquila itself, in a memo from
   the researcher the game says built it.
+- [Units and mechs](../lore/units-and-mechs.md) — the complete 160-name
+  unit-record census, 25 behaviour types, and boss families.
+- [Weapons](../lore/weapons.md) — the complete 139-name weapon-record census and
+  the measured weapon/mode/round/explosion chain.
 
 ## How it was made
 
@@ -64,8 +68,8 @@ happened more than once; what those articles used to say is kept out of your way
 - [Sources](../lore/reference-materials.md) — the archives, magazines and
   interviews behind all of the above.
 
-Use the tree to move around, the search box to find a phrase, and Back, Forward
-and Home to retrace a reading session.
+See [`lore/_index.md`](../lore/_index.md) for the full table of contents and
+topic-by-topic index.
 
 Static notes and source references do not override observed retail behavior.
 Onslaught Toolkit is an unofficial community project, not affiliated with or

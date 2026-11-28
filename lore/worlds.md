@@ -474,8 +474,8 @@ last numeric world shipped in the PC resource shelf.
 - The 8xx and 9xx family fingerprints are range-level observations. They must
   not be rewritten as “every world contains this boss/mode.”
 - Mission titles are intentionally read from the user's own language data by
-  the app rather than copied into this repository; see
-  [the-campaign.md](the-campaign.md).
+  Onslaught CE and this Toolkit (`tools/language_dat_decode.py`) rather than
+  copied into this repository; see [the-campaign.md](the-campaign.md).
 - The pristine PC shelf measured here contains no numeric worlds below 100, no
   888, and no 956/958. PS2's proved `000`/`888` containers do not create
   corresponding PC resource archives.

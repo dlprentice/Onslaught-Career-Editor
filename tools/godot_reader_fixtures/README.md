@@ -17,7 +17,9 @@ file here has the same blob hash as the file at that commit.
 | `PhysicsRegistry.cs` | `rebuild/OnslaughtRebuild.Parity/Physics/PhysicsRegistry.cs` |
 | `PhysicsRegistry.Families.cs` | `rebuild/OnslaughtRebuild.Parity/Physics/PhysicsRegistry.Families.cs` |
 
+<!-- REUSE-IgnoreStart -->
 Each file keeps its own `SPDX-License-Identifier: GPL-3.0-only` line, and its header comment names the decompilation
+<!-- REUSE-IgnoreEnd -->
 units it adapts. onslaught-godot's `rebuild/PROVENANCE.md` records the two physics readers (`PhysicsRegistry.cs` and
 `PhysicsRegistry.Families.cs`) per unit; it has no per-unit row for the three particle readers. Nothing here is compiled: the tests read the files as
 text and compare the token names, value identifiers and read sequences with the Python tables in

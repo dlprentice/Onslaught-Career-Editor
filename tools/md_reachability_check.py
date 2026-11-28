@@ -40,12 +40,14 @@ import subprocess
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Set
+from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-# Bare relative paths inside backticks, e.g. `reverse-engineering/RE-INDEX.md`.
+# Bare relative paths inside backticks, e.g. `docs/MOD-AUTHOR-QUICKSTART.md`.
 BACKTICK_PATH_RE = re.compile(r"`([^`\n]*?\.md)`", re.IGNORECASE)
+SUBMODULE_PATH_RE = re.compile(r"^\s*path\s*=\s*(.+?)\s*$")
 
 DEFAULT_ROOTS = ("CLAUDE.md", "AGENTS.md", "README.MD")
 
@@ -55,9 +57,12 @@ EXCLUDE_PREFIXES = (
     ".git/",
     ".venv/",
     ".pytest_cache/",
+    ".worktrees/",
     "node_modules/",
     "release/artifacts/",
     ".artifacts/",
+    "local-",
+    "references/",
     "wave_",
 )
 
@@ -81,6 +86,20 @@ def include_markdown_path(path: Path) -> bool:
     return True
 
 
+def submodule_prefixes() -> tuple[str, ...]:
+    gitmodules = REPO_ROOT / ".gitmodules"
+    if not gitmodules.is_file():
+        return ()
+    prefixes: list[str] = []
+    for line in gitmodules.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = SUBMODULE_PATH_RE.match(line)
+        if m:
+            path = m.group(1).strip().strip("/").replace("\\", "/")
+            if path:
+                prefixes.append(path + "/")
+    return tuple(prefixes)
+
+
 def tracked_markdown_files() -> List[Path]:
     try:
         result = subprocess.run(
@@ -97,7 +116,7 @@ def tracked_markdown_files() -> List[Path]:
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     return sorted(
-        (p for p in REPO_ROOT.rglob("*.md") if include_markdown_path(p)),
+        (p for p in REPO_ROOT.rglob("*.md", case_sensitive=False) if include_markdown_path(p)),
         key=lambda x: x.as_posix(),
     )
 
@@ -120,18 +139,29 @@ def is_external_target(t: str) -> bool:
 
 def normalize_target(t: str) -> str:
     t = t.strip()
-    if t.startswith("<") and t.endswith(">"):
-        t = t[1:-1].strip()
+    if t.startswith("<"):
+        close = t.find(">")
+        if close > 0:
+            t = t[1:close].strip()
+    else:
+        # Strip optional markdown link title, e.g. path/to/file.md "Title".
+        title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
+        if title_match:
+            t = title_match.group(1)
     for sep in ("#", "?"):
         if sep in t:
             t = t.split(sep, 1)[0]
-    return t.strip()
+    return unquote(t).strip()
 
 
-def resolve_local_target(md_path: Path, target: str) -> Path:
+def resolve_local_target(md_path: Path, target: str) -> Path | None:
     if target.startswith("/"):
-        return (REPO_ROOT / target.lstrip("/")).resolve()
-    return (md_path.parent / target).resolve()
+        resolved = (REPO_ROOT / target.lstrip("/")).resolve()
+    else:
+        resolved = (md_path.parent / target).resolve()
+    if not resolved.is_relative_to(REPO_ROOT):
+        return None
+    return resolved
 
 
 def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path]:
@@ -154,11 +184,13 @@ def outgoing_markdown_targets(md_path: Path, follow_backticks: bool) -> Set[Path
         if not target:
             continue
         resolved = resolve_local_target(md_path, target)
+        if resolved is None:
+            continue
         if resolved.is_dir():
             for base in INDEX_BASENAMES:
-                cand = resolved / base
-                if cand.is_file():
-                    out.add(cand.resolve())
+                cand = (resolved / base).resolve()
+                if cand.is_file() and cand.is_relative_to(REPO_ROOT):
+                    out.add(cand)
             continue
         if resolved.is_file() and resolved.suffix.lower() == ".md":
             out.add(resolved)
@@ -247,9 +279,12 @@ def main() -> int:
 
     # Untracked-but-present markdown that IS linked from tracked docs is a
     # separate hazard: the link resolves locally and breaks in a fresh clone.
+    # Files inside tracked Git submodules (.gitmodules) are submodule-tracked, not untracked.
+    submodules = submodule_prefixes()
     tracked_rels = {rel(p) for p in all_set}
     reachable_untracked = sorted(
-        rel(p) for p in reachable if rel(p) not in tracked_rels
+        r for r in (rel(p) for p in reachable)
+        if r not in tracked_rels and not any(r.startswith(pfx) for pfx in submodules)
     )
 
     payload: Dict[str, Any] = {
@@ -291,6 +326,10 @@ def main() -> int:
         for o in orphans:
             print(f"  - {o}")
 
+    if missing_roots:
+        if not args.json:
+            print("Markdown reachability check: FAIL (missing root file)")
+        return 1
     if args.fail_on_orphans and orphans:
         if not args.json:
             print("Markdown reachability check: FAIL")

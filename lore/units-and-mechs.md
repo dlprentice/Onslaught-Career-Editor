@@ -7,8 +7,8 @@
   the resolved PhysicsScript value-id tables
   ([physics-round-value-ids-2026-07-25.md](https://github.com/dlprentice/onslaught-preservation/blob/main/formats/physics-round-value-ids.md),
   raw tables retained in the private RE archive), the exact
-  777-record framing of the pristine `default physics.dat`, and the tracked
-  source synthesis under `reverse-engineering/source-code/`.
+  777-record framing of the pristine `default physics.dat`, and the source
+  synthesis in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation).
   In-universe flavor (who pilots what, what a faction calls its own machines)
   is carried from [world-lore.md](world-lore.md) and [characters.md](characters.md)
   and is marked as fiction. Where this page and a measurement disagree, the
@@ -292,8 +292,8 @@ puts all of them on the unit-statement surface. It does not silently narrow
 - Behaviour-type/unit/component value tables (static, byte-read):
   [physics-round-value-ids-2026-07-25.md](https://github.com/dlprentice/onslaught-preservation/blob/main/formats/physics-round-value-ids.md)
   (raw value-id tables retained in the private RE archive).
-- Tracked source synthesis: `reverse-engineering/source-code/stuart-source-synthesis.md`
-  and the focused gameplay/system notes under that directory.
+- Source synthesis: maintained in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation)
+  (and prior snapshots in Git history).
 - Exact statement framing reused by the materializer:
   onslaught-godot's `rebuild/tools/materialize_retail_assets.py` (`_physics_records`).
 - Boss exclusivity windows: TTD deep-mine report and batches 1-10

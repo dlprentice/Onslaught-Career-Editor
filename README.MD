@@ -1,7 +1,7 @@
 # Onslaught Modding & Content Toolkit
 
 Status: active — the project overview
-Last updated: 2026-11-21 (repurposed into the Onslaught Modding & Content Toolkit; standalone Companion GUI and frozen reverse-engineering copy retired)
+Last updated: 2026-11-27 (updated tool overview and setup prerequisites for Level 888, PS2 disc/mesh tools and `npm run test:tools`)
 Summary: what this repository holds (the JSON Content Catalogue, Content Inventory, live asset/format decoders, mod-staging tools and lore), how to run checks on a public clone, and where the rest of the Onslaught ecosystem lives.
 
 The **Onslaught Modding & Content Toolkit** (repository name `Onslaught-Career-Editor`) is the public modding, content-cataloguing, format-inspection and lore repository for *Battle Engine Aquila* (2003, Lost Toys).
@@ -29,7 +29,7 @@ To contribute to any part of the project, start with [Where to contribute](CONTR
 
 - **JSON Content Catalogue (`tools/content_catalog.py`, `content_catalog.schema.json`, `content_catalog_gate.py`).** Surveys every file of a user-supplied PC installation and builds a verified JSON catalogue of textures, meshes, animations, imposters, levels, placed things, waypoint paths, compiled mission scripts, physics definitions, goodies, particles, audio banks, films, archives and text tables, with cross-asset relationships derived from loader rules in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp).
 - **Byte-Level Content Inventory (`tools/content_inventory.py`, `content_inventory.schema.json`, `content_inventory_gate.py`).** Accounts for every byte of a selected PC installation (decoded, referenced or unknown) and emits `asset-metadata.jsonl` for offline asset pipelines such as HD texture/model inspection or upscaling.
-- **Modding, Format & World Tools (`tools/`).** Pure-Python decoders, round-trip encoders, inspectors and mod stagers for AYA archives, CMSH meshes and animations, DDS textures, XAP sample banks, Goodie archives, particle sets, physics scripts, language tables, battle engine configurations, world headers, world bodies (`world_resources_decode.py` / `world_resources_encode.py` / `world_mod_stage.py` / `world_edit_move.py` / `world_edit_preview.py` / `world_thing_index.py`), terrain heightfields (`heightfield_lookup.py`) and the Mission Script Language compiler (`msl_compile.py` / `msl_gate.py`).
+- **Modding, Format & World Tools (`tools/`).** Pure-Python decoders, round-trip encoders, inspectors and mod stagers for AYA archives, CMSH meshes and animations, DDS textures, XAP sample banks, Goodie archives, particle sets, physics scripts, language tables, battle engine configurations, world headers, world bodies (`world_resources_decode.py` / `world_resources_encode.py` / `world_mod_stage.py` / `inline_mesh_walk.py` / `mod_starter.py` / `world_edit_move.py` / `world_edit_preview.py` / `world_thing_index.py`), cut level 888 & PS2 disc/mesh importers (`level888_build.py` / `level888_ps2_import.py` / `ps2_disc.py` / `ps2_mesh.py`), terrain heightfields (`heightfield_lookup.py`) and the Mission Script Language compiler (`msl_compile.py` / `msl_gate.py`).
 - **Canonical Lore Library (`lore/`, `lore-book/`).** Offline narrative, characters, factions, weapons, worlds and development history of *Battle Engine Aquila*.
 - **Repository Safety & Documentation Gates (`tools/`).** Payload/secret/retail-byte guard (`public_allowlist_safety_check.py`), Markdown link and reachability checks (`md_link_check.py`, `md_reachability_check.py`), documentation header gate (`doc_header_check.py`) and tool test runner (`run_tool_tests.py`).
 
@@ -80,7 +80,7 @@ All authored Toolkit tests and documentation/safety checks run on Linux (or WSL2
 Prerequisites:
 
 - Git, including the pinned public reference submodules for the full safety scan (`git submodule update --init --recursive`)
-- Python 3.12 or newer (tested on Python 3.14) with `numpy`, `Pillow` and `jsonschema` for the full tool and schema suites (documentation and safety checks use the standard library only; see [Python prerequisites](tools/README.md#python-prerequisites))
+- Python 3.12 or newer (tested on Python 3.14) with `numpy`, `Pillow` and `jsonschema` for the full tool and schema suites (documentation and safety checks use the standard library only; see [Python prerequisites](tools/README.md#python-prerequisites)). Note that the full `npm run test:tools` runner also executes `worldheaders_decode.py --self-test`, which reads `$BEA_GAME/data/worldheaders.dat` (or a default Steam install); individual authored `*_tests.py` suites run with zero game files.
 - Optionally, Node.js/npm for the convenience scripts in [`package.json`](package.json); equivalent `python3` commands work without Node
 
 ```bash
