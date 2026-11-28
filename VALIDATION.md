@@ -1,7 +1,7 @@
 # Validation
 
 Status: active — the gate-selection table
-Last updated: 2026-11-21 (updated for the repurposed Onslaught Modding & Content Toolkit; retired Companion and rebuild gates removed)
+Last updated: 2026-11-28 (updated `npm run test:tools` retail-skip note for `worldheaders_decode.py --self-test`)
 Summary: choosing the smallest local check that proves the contract you changed. Root [`package.json`](package.json) owns the npm shortcuts.
 
 Validation is proportional to the contract changed. The commands below are options, not a required sequence.
@@ -21,6 +21,6 @@ Documentation, safety and authored tool tests use the [public prerequisites](REA
 Notes on `npm run test:tools`:
 
 - `run_tool_tests.py --self-test` fails if any `*_tests.py` (or `test_*.py`) file in the repository is neither registered in `SUITES` nor listed with a reason in `NOT_IN_THIS_GATE`, so a new test suite cannot silently fall outside the gate.
-- `worldheaders_decode.py --self-test` reads `$BEA_GAME/data/worldheaders.dat` (or the default Steam install path); without a local install, run individual authored `*_tests.py` suites (such as `worldheaders_decode_tests.py`, `content_catalog_tests.py` and `content_inventory_tests.py`) instead.
+- `worldheaders_decode.py --self-test` runs when `$BEA_GAME` is set or the default Steam install provides `data/worldheaders.dat`; when `BEA_GAME` is unset and no default Steam install is present, `run_tool_tests.py` reports it as a named `SKIP` (never counted as a pass) so public clones with no retail files still pass `npm run test:tools`. The authored `worldheaders_decode_tests.py` suite always runs with zero game files.
 - Check individual suite output for any `SKIP` lines (for example when `jsonschema` is not installed); never cite a skipped check as a pass.
 - Game documentation changes belong in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation); native port changes belong in [Onslaught CE](https://github.com/dlprentice/onslaught-ce); Godot rebuild changes belong in [onslaught-godot](https://github.com/dlprentice/onslaught-godot).

@@ -278,6 +278,26 @@ class MetadataCliTests(unittest.TestCase):
         self.assertEqual(2, proc.returncode)
         self.assertIn("BEA_GAME", proc.stderr)
 
+    def test_default_path_stays_linux_on_non_windows_when_steam_absent(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            env = {k: v for k, v in os.environ.items() if k != "BEA_GAME"}
+            env["HOME"] = temporary
+            with patch.dict(os.environ, env, clear=True), patch.object(headers.sys, "platform", "linux"):
+                resolved = headers.default_path()
+            self.assertEqual(
+                Path(temporary) / ".local/share/Steam/steamapps/common/Battle Engine Aquila/data/worldheaders.dat",
+                resolved,
+            )
+            self.assertNotIn("C:\\", str(resolved))
+
+    def test_empty_path_arguments_are_refused(self) -> None:
+        for argv in (("",), ("--metadata-json", "--configurations", "")):
+            with self.subTest(argv=argv):
+                proc = self.run_tool(*argv)
+                self.assertEqual(2, proc.returncode)
+                self.assertIn("non-empty path", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

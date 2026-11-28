@@ -13,7 +13,7 @@
   is carried from [world-lore.md](world-lore.md) and [characters.md](characters.md)
   and is marked as fiction. Where this page and a measurement disagree, the
   measurement wins.
-- **Last updated:** 2026-11-21 (replaced private lab paths with archive pointers)
+- **Last updated:** 2026-11-28 (repointed source-synthesis citations to `onslaught-preservation`)
 - **Summary:** all 160 literal top-level unit-record names, all 25 resolved
   behaviour-type ids, and the major runtime class families that turn those
   records into the player's machine, armies, bosses, and infrastructure.

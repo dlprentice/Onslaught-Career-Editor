@@ -6,11 +6,11 @@
   [discord-archive-extract-2026-03.md](https://github.com/dlprentice/onslaught-preservation/blob/main/history/community-history.md); the
   raw channel dumps were retired after extraction, so those cannot be
   re-verified from this repository. Where this file disagrees with a measurement
-  under [`reverse-engineering/`](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
+  in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
   measurement wins**. Five changes landed 2026-07-28, each marked at the line it
   affects: three corrections (`CORRECTED 2026-07-28`), one qualifier added to a
   claim that was true but unbounded, and one cross-reference note.
-- **Last updated:** 2026-07-28
+- **Last updated:** 2026-11-28 (repointed RE reference wording and post-repurpose pointers)
 - **Summary:** the project timeline, the Ben Carter post-mortem, the in-house PC
   retail port, and why the pinned GPL source does not match the shipped retail
   game.

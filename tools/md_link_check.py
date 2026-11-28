@@ -154,20 +154,21 @@ def iter_filesystem_markdown_files() -> List[Path]:
 
 def include_markdown_path(path: Path) -> bool:
     rel = path.relative_to(REPO_ROOT).as_posix()
-    if rel.startswith(".git/"):
-        return False
-    if rel.startswith(".venv/"):
-        return False
-    if rel.startswith(".pytest_cache/"):
-        return False
-    if rel.startswith("node_modules/"):
-        return False
-    if rel.startswith("release/artifacts/"):
-        return False
-    if rel.startswith(".artifacts/"):
-        return False
-    if rel.startswith("wave_"):
-        return False
+    for prefix in (
+        ".git/",
+        ".venv/",
+        ".pytest_cache/",
+        ".worktrees/",
+        "node_modules/",
+        "release/artifacts/",
+        ".artifacts/",
+        "local-data/",
+        "local-lab/",
+        "references/",
+        "wave_",
+    ):
+        if rel.startswith(prefix):
+            return False
     if "/bin/" in rel or "/obj/" in rel:
         return False
     return True
@@ -225,18 +226,28 @@ def is_external_target(t: str) -> bool:
     return False
 
 
-def normalize_target(t: str) -> str:
+def _link_destination(t: str) -> str:
+    """Extract the URL/path destination from a raw Markdown link target, stripping <> and any optional title."""
     t = t.strip()
-    # strip optional surrounding <>
-    if t.startswith("<") and t.endswith(">"):
-        t = t[1:-1].strip()
+    if t.startswith("<"):
+        close = t.find(">")
+        if close > 0:
+            return t[1:close].strip()
+    title_match = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\))\s*$', t)
+    if title_match:
+        return title_match.group(1)
+    return t
+
+
+def normalize_target(t: str) -> str:
+    t = _link_destination(t)
     # drop anchor
     if "#" in t:
         t = t.split("#", 1)[0]
     # drop query
     if "?" in t:
         t = t.split("?", 1)[0]
-    return t.strip()
+    return unquote(t).strip()
 
 
 def resolve_local_target(md_path: Path, target: str, root: Path = REPO_ROOT) -> Path:
@@ -284,7 +295,8 @@ def anchors_in(text: str) -> Set[str]:
 
 def fragment_of(raw_target: str) -> str:
     """The percent-decoded fragment of a link target (up to a title or a query), or ''."""
-    _, hash_mark, rest = raw_target.partition("#")
+    dest = _link_destination(raw_target)
+    _, hash_mark, rest = dest.partition("#")
     if not hash_mark or not rest.split():
         return ""
     return unquote(rest.split()[0].split("?", 1)[0])
@@ -381,12 +393,14 @@ def self_test() -> int:
         (root / "a.md").write_text(
             "# A\n\n## Local heading\n\n[ok](b.md#target-heading) [ok2](b.md#Target-Heading) [ok3](#local-heading) [ok4](b.md)\n"
             "[bad](b.md#missing-heading) [bad2](#nope) [bad3](missing.md#x) [line](b.md#L12) [code](notes.txt#anything) [web](https://x.test/a#b)\n"
-            "[enc](b.md#target%2Dheading) [title](b.md#target-heading \"a title\") `[inline](b.md#not-checked)`\n\n```\n[fenced](b.md#not-checked)\n```\n"
+            "[enc](b.md#target%2Dheading) [title](b.md#target-heading \"a title\") [title2](b.md \"Title\") [title3](b.md \"A #hash in title\") "
+            "[space](my%20file.md) [angh](<b.md#target-heading> \"Angled\") `[inline](b.md#not-checked)`\n\n```\n[fenced](b.md#not-checked)\n```\n"
             "[ok5](#Local-Heading) [up](b.md#upper-name) [l1](b.md#L12C3) [l2](b.md#L12-L20) [l3](b.md#L12C3-L20C9) [q](b.md#target-heading?plain=1)\n"
             "[e](b.md#) [e2](#) [qp](b.md?plain=1) [ang](<b.md>) [root](/b.md) [dir](dir.md#x) `x`[after](b.md#bad-after)\n"
             "an odd ` tick\n[odd](b.md#odd-tick-missing)\nanother ` tick\n",
             encoding="utf-8")
         (root / "b.md").write_text("# B\n\n## Target heading\n\n<A NAME=\"Upper-Name\"></A>\n", encoding="utf-8")
+        (root / "my file.md").write_text("# Space\n", encoding="utf-8")
         (root / "dir.md").mkdir()
         (root / "notes.txt").write_text("text", encoding="utf-8")
         (root / "VALIDATION.md").write_text("# Gate table\n", encoding="utf-8")
@@ -402,10 +416,18 @@ def self_test() -> int:
                        ("../VALIDATION.md#no-such-entry", "anchor"), ("VALIDATION.md#moved-entry", "anchor")])
         if got != want:
             failures.append(f"check_links found {got}, expected {want}")
-        if total != 28:
-            failures.append(f"check_links counted {total} links, expected 28")
+        if total != 32:
+            failures.append(f"check_links counted {total} links, expected 32")
         if skipped:
             failures.append(f"check_links skipped {skipped} with no submodule declared")
+    for excluded in (
+        REPO_ROOT / ".worktrees" / "a.md",
+        REPO_ROOT / "local-data" / "a.md",
+        REPO_ROOT / "local-lab/" / "a.md",
+        REPO_ROOT / "references" / "Onslaught" / "README.md",
+    ):
+        if include_markdown_path(excluded):
+            failures.append(f"include_markdown_path should exclude {excluded.relative_to(REPO_ROOT).as_posix()}")
     with tempfile.TemporaryDirectory() as tmp:
         # Links into rebuild/ from a frozen page: accepted only for the exact (page, target) pairs on the list. A moved file also
         # needs its new home; an archived path needs nothing more. The same target from another page, another path from a listed
@@ -475,12 +497,19 @@ def self_test() -> int:
     return 0 if not failures else 1
 
 
+def _nonempty_str(value: str) -> str:
+    if not value or not value.strip():
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return value
+
+
 def main() -> int:
     if "--self-test" in sys.argv[1:]:
         return self_test()
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--out-dir",
+        type=_nonempty_str,
         default=".artifacts/md-link-check",
         help="Output dir (workspace-relative)",
     )
@@ -547,8 +576,9 @@ def main() -> int:
                 "**git-tracked markdown only** (`git ls-files '*.md'`). Gitignored "
                 "trees are structurally invisible to this check — including "
                 "`local-lab/` — and `include_markdown_path()` additionally drops "
-                "`.git/`, `.venv/`, `.pytest_cache/`, `node_modules/`, "
-                "`release/artifacts/`, `.artifacts/`, `wave_*`, and any `/bin/` or "
+                "`.git/`, `.venv/`, `.pytest_cache/`, `.worktrees/`, `node_modules/`, "
+                "`release/artifacts/`, `.artifacts/`, `local-data/`, `local-lab/`, "
+                "`references/`, `wave_*`, and any `/bin/` or "
                 "`/obj/` path. A `0` above is a result about that set, not about "
                 "the repository"
             )

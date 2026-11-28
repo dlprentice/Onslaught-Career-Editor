@@ -474,10 +474,23 @@ def check_function_note(doc: Doc) -> list[Violation]:
     dated = _one_of(doc, ("last updated", "date"))
     if dated is None:
         bad.append(Violation(doc.rel, "Last Updated", "missing `Last updated:`"))
-    elif not ISO_DATE_RE.search(dated[1]):
-        bad.append(
-            Violation(doc.rel, "Last Updated", f"`{dated[0]}:` has no ISO date")
-        )
+    else:
+        match = ISO_DATE_RE.search(dated[1])
+        if not match:
+            bad.append(
+                Violation(doc.rel, "Last Updated", f"`{dated[0]}:` has no ISO date")
+            )
+        else:
+            try:
+                _dt.date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            except ValueError:
+                bad.append(
+                    Violation(
+                        doc.rel,
+                        "Last Updated",
+                        f"`{dated[0]}:` date is not a real calendar date ({match.group(0)})",
+                    )
+                )
     return bad
 
 

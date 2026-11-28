@@ -55,6 +55,8 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/named_things_tests.py",),
     ("tools/game_tables_decode_tests.py",),
     ("tools/export_asset_catalog_tests.py",),
+    ("tools/export_video_manifest.py", "--self-test"),
+    ("tools/export_language_corpus.py", "--self-test"),
     # World codec, mod staging, terrain and MSL compiler/inspector suites.
     ("tools/world_resources_encode_tests.py",),
     ("tools/inline_mesh_walk_tests.py",),
@@ -120,11 +122,32 @@ WINDOWS_ONLY: dict[str, str] = {}
 # submodule checkout is absent is reported as a named SKIP rather than a pass or failure.
 NEEDS_SUBMODULES: dict[str, tuple[str, ...]] = {}
 
+# Suites that check a local retail file when available. When BEA_GAME is unset and the default Steam install
+# does not provide the file, report a named SKIP so public clones with zero game files pass npm run test:tools
+# without claiming the retail check passed. When BEA_GAME is explicitly set (including empty), never skip.
+NEEDS_RETAIL_FILE: dict[tuple[str, ...], str] = {
+    ("tools/worldheaders_decode.py", "--self-test"): "data/worldheaders.dat",
+}
+
 
 def missing_submodules(path: str, root: pathlib.Path = ROOT) -> list[str]:
     """The submodules a suite needs whose checkout is absent (an initialised submodule has a .git entry)."""
 
     return [name for name in NEEDS_SUBMODULES.get(path, ()) if not (root / name / ".git").exists()]
+
+
+def missing_retail_file(command: tuple[str, ...], host_os: str) -> pathlib.Path | None:
+    """The absent default-Steam retail file for a retail self-test when BEA_GAME is unset, or None when it can run."""
+
+    rel = NEEDS_RETAIL_FILE.get(command)
+    if rel is None or "BEA_GAME" in os.environ:
+        return None
+    if host_os == "nt":
+        game = pathlib.Path(r"C:\Program Files (x86)\Steam\steamapps\common\Battle Engine Aquila")
+    else:
+        game = pathlib.Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
+    candidate = game / rel
+    return None if candidate.is_file() else candidate
 
 
 def skip_reason(command: tuple[str, ...], host_os: str, root: pathlib.Path = ROOT) -> str | None:
@@ -135,6 +158,12 @@ def skip_reason(command: tuple[str, ...], host_os: str, root: pathlib.Path = ROO
     missing = missing_submodules(command[0], root)
     if missing:
         return "submodule not initialised: " + ", ".join(missing) + " (git submodule update --init " + " ".join(missing) + ")"
+    absent_retail = missing_retail_file(command, host_os)
+    if absent_retail is not None:
+        return (
+            f"retail file not found at {absent_retail} "
+            "(set BEA_GAME to a retail install to run this retail self-test)"
+        )
     return None
 
 
@@ -236,6 +265,7 @@ class RunToolTestsSelfTest(unittest.TestCase):
             with self.subTest(suite=command[0]):
                 self.assertTrue((ROOT / command[0]).is_file(), command[0])
         self.assertTrue(set(WINDOWS_ONLY) <= {command[0] for command in SUITES})
+        self.assertTrue(set(NEEDS_RETAIL_FILE) <= set(SUITES))
 
     def test_every_test_file_is_registered_or_excluded_with_a_reason(self) -> None:
         # The converse of the check above: a gate also fails when a suite that exists is silently outside it.
@@ -324,6 +354,35 @@ class RunToolTestsSelfTest(unittest.TestCase):
                 mock.patch(__name__ + ".missing_submodules", return_value=["references/AYAResourceExtractor"]), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(0, run_all((("tools/needs_submodule_tests.py",),), host_os="posix"))
+
+    def test_retail_worldheaders_self_test_skips_cleanly_without_install_and_runs_when_present_or_configured(self) -> None:
+        import tempfile
+
+        suite = ("tools/worldheaders_decode.py", "--self-test")
+        with tempfile.TemporaryDirectory() as temporary:
+            clean_env = {k: v for k, v in os.environ.items() if k != "BEA_GAME"}
+            clean_env["HOME"] = temporary
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                reason = skip_reason(suite, "posix")
+                self.assertIsNotNone(reason)
+                self.assertIn("retail file not found", reason)
+                captured = io.StringIO()
+                with mock.patch(__name__ + ".run_suite", side_effect=AssertionError("should skip")) as run, \
+                        contextlib.redirect_stdout(captured):
+                    self.assertEqual(0, run_all((suite,), host_os="posix"))
+                run.assert_not_called()
+                self.assertIn("0 passed, 0 failed, 0 run, 1 skipped", captured.getvalue())
+                # When default Steam worldheaders.dat exists, the suite runs.
+                steam_file = (
+                    pathlib.Path(temporary)
+                    / ".local/share/Steam/steamapps/common/Battle Engine Aquila/data/worldheaders.dat"
+                )
+                steam_file.parent.mkdir(parents=True)
+                steam_file.write_bytes(b"placeholder")
+                self.assertIsNone(skip_reason(suite, "posix"))
+            # Explicit BEA_GAME (even empty) must never be silently skipped.
+            with mock.patch.dict(os.environ, {**clean_env, "BEA_GAME": ""}, clear=True):
+                self.assertIsNone(skip_reason(suite, "posix"))
 
 
 def main(argv: list[str] | None = None) -> int:

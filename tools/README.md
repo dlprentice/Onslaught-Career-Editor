@@ -1,7 +1,7 @@
 # Tools
 
 Status: active — the Onslaught Modding & Content Toolkit surface
-Last updated: 2026-11-24 (added Level 888 builder, PS2 disc/mesh importers, inline-mesh walker and `world_mod_stage.py` `files=` / added-archive support)
+Last updated: 2026-11-28 (updated `npm run test:tools` prerequisites and `safe_generated_output.py` writer list)
 Summary: what each tool in `tools/` does, Python prerequisites, how to run the JSON Content Catalogue and Content Inventory, and the safety and documentation gates.
 
 `tools/` is the executable core of the **Onslaught Modding & Content Toolkit**: the `src/`-verified JSON Content Catalogue, byte-level Content Inventory, read-only format decoders, round-trip world and Mission Script Language tools, Onslaught CE mod stagers, and repository safety/documentation gates.
@@ -26,7 +26,7 @@ Python 3.12 or newer (tested on Python 3.14). Required third-party packages depe
 | Authored catalogue, world, mod-staging and MSL suites (`content_catalog_tests.py`, `world_resources_encode_tests.py`, `msl_compile_tests.py`, etc.) | Standard library; `jsonschema` enables JSON Schema assertions (without `jsonschema`, schema tests report `SKIP`) |
 | DDS census (`dds_census.py`, `dds_census_tests.py`, `dds_metadata_tests.py`) | `numpy` |
 | Content inventory gate (`content_inventory_gate.py`, `content_inventory_tests.py`) | `Pillow` (image checks) and `jsonschema` (row schema validation) |
-| Full `npm run test:tools` | `numpy`, `Pillow` and `jsonschema`, plus `$BEA_GAME/data/worldheaders.dat` (or default Steam install) for `worldheaders_decode.py --self-test` |
+| Full `npm run test:tools` | `numpy`, `Pillow` and `jsonschema` (`worldheaders_decode.py --self-test` runs when `$BEA_GAME` or a default Steam install provides `data/worldheaders.dat` and reports a named `SKIP` otherwise) |
 
 In a virtual environment:
 

@@ -116,7 +116,7 @@ def tracked_markdown_files() -> List[Path]:
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     return sorted(
-        (p for p in REPO_ROOT.rglob("*.md", case_sensitive=False) if include_markdown_path(p)),
+        (p for p in REPO_ROOT.rglob("*.md", case_sensitive=False) if p.is_file() and include_markdown_path(p)),
         key=lambda x: x.as_posix(),
     )
 

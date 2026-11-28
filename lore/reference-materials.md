@@ -1,10 +1,10 @@
 # Reference Materials
 
 - **Status:** live source register for the lore corpus. Preservation record —
-  where an entry here disagrees with a measurement under
-  [`reverse-engineering/`](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), the measurement
+  where an entry here disagrees with a measurement in
+  [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), the measurement
   wins.
-- **Last updated:** 2026-07-28
+- **Last updated:** 2026-11-28 (repointed RE reference wording to `onslaught-preservation`)
 - **Summary:** where the claims in this directory came from — maintainer-local
   reference material, external archives, publications, presentations, interviews
   and primary sources.

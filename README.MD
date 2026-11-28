@@ -1,7 +1,7 @@
 # Onslaught Modding & Content Toolkit
 
 Status: active — the project overview
-Last updated: 2026-11-27 (updated tool overview and setup prerequisites for Level 888, PS2 disc/mesh tools and `npm run test:tools`)
+Last updated: 2026-11-28 (updated public test-runner note: `worldheaders_decode.py --self-test` reports a named SKIP when no retail install is present)
 Summary: what this repository holds (the JSON Content Catalogue, Content Inventory, live asset/format decoders, mod-staging tools and lore), how to run checks on a public clone, and where the rest of the Onslaught ecosystem lives.
 
 The **Onslaught Modding & Content Toolkit** (repository name `Onslaught-Career-Editor`) is the public modding, content-cataloguing, format-inspection and lore repository for *Battle Engine Aquila* (2003, Lost Toys).
@@ -80,7 +80,7 @@ All authored Toolkit tests and documentation/safety checks run on Linux (or WSL2
 Prerequisites:
 
 - Git, including the pinned public reference submodules for the full safety scan (`git submodule update --init --recursive`)
-- Python 3.12 or newer (tested on Python 3.14) with `numpy`, `Pillow` and `jsonschema` for the full tool and schema suites (documentation and safety checks use the standard library only; see [Python prerequisites](tools/README.md#python-prerequisites)). Note that the full `npm run test:tools` runner also executes `worldheaders_decode.py --self-test`, which reads `$BEA_GAME/data/worldheaders.dat` (or a default Steam install); individual authored `*_tests.py` suites run with zero game files.
+- Python 3.12 or newer (tested on Python 3.14) with `numpy`, `Pillow` and `jsonschema` for the full tool and schema suites (documentation and safety checks use the standard library only; see [Python prerequisites](tools/README.md#python-prerequisites)). Under `npm run test:tools`, `worldheaders_decode.py --self-test` runs automatically when `$BEA_GAME` or a default Steam install provides `data/worldheaders.dat`, and reports a named `SKIP` (never counted as a pass) when no local install is present.
 - Optionally, Node.js/npm for the convenience scripts in [`package.json`](package.json); equivalent `python3` commands work without Node
 
 ```bash
@@ -133,7 +133,7 @@ The tracked regression fixture [`tests_shared/fixtures/gold_career_save.bin`](te
 | Path | Licence |
 | --- | --- |
 | Code, schemas and configuration: `tools/` scripts, `package.json`, build/config files | GPL-3.0-only ([`LICENSE`](LICENSE)) |
-| Documentation (`*.md`, `*.MD`, `.github/`), `tools/format_contracts/*.tsv`, `lore/` and `lore-book/` | CC BY-SA 4.0 ([`LICENSES/CC-BY-SA-4.0.txt`](LICENSES/CC-BY-SA-4.0.txt)) |
+| Documentation (`*.md`, `*.MD`, `docs/`, `tools/**/*.md`, `tests_shared/fixtures/README.md`, `.github/`), `tools/format_contracts/*.tsv`, `lore/` and `lore-book/` | CC BY-SA 4.0 ([`LICENSES/CC-BY-SA-4.0.txt`](LICENSES/CC-BY-SA-4.0.txt)) |
 | `tests_shared/fixtures/gold_career_save.bin` | `LicenseRef-Retail-Save-Fixture` ([`LICENSES/LicenseRef-Retail-Save-Fixture.txt`](LICENSES/LicenseRef-Retail-Save-Fixture.txt)) |
 | `references/` submodules | Their own licences |
 

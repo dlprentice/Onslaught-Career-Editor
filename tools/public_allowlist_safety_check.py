@@ -13,10 +13,9 @@ It also guards the one thing file types cannot show: original-game bytes and pri
 tracked text. Three rules fail any live text file (comments, docs and code alike): a run of four or more
 space-separated hex byte tokens, a contiguous hex string of sixteen or more digits that is not a SHA-1 or SHA-256
 identity, and the private path markers ``local-lab/``, ``/srv/archive``, ``~/Projects/`` and ``/home/<user>``.
-The frozen copy (``reverse-engineering/``) keeps the text it was frozen with: the three rules
-do not read it, and every other rule still does. ``rebuild/`` is no longer frozen text: the frozen rebuild copy was removed on
-2026-11-11, so its pointer page is read like any other file, and the denied roots for locally materialized retail assets
-under ``rebuild/`` stay as a guard. Reviewed exceptions are RETAIL_TEXT_ALLOW (an exact token in an
+The former frozen copies (``rebuild/``, removed 2026-11-11, and ``reverse-engineering/``, removed 2026-11-21)
+are no longer exempt: every tracked file is read by the three rules, while denied roots for locally materialized
+retail assets under ``rebuild/`` stay as a guard. Reviewed exceptions are RETAIL_TEXT_ALLOW (an exact token in an
 exact file), RETAIL_TEXT_ALLOW_PREFIX (a ``local-lab/`` prefix in a document that names the lab folder) and
 RETAIL_TEXT_ALLOW_RULE (one rule in a generated file), each with a reason; an entry that no longer matches anything
 fails as stale, so the lists cannot outlive the text they excuse.
@@ -237,10 +236,9 @@ RETAIL_TEXT_ALLOW_ANY_FILE: dict[str, str] = {
     "0123456789ABCDEF": "the upper-case hex digit alphabet",
     "0123456789abcdefABCDEF": "the mixed-case hex digit alphabet",
 }
-# The frozen copy keeps the text it was frozen with (the reverse-engineering notes quote bytes by design): the three rules
-# do not read it. Every other rule (payload roots, secrets, size) still does. rebuild/ was frozen text until 2026-11-11 and is
-# read like any other folder now.
-RETAIL_TEXT_FROZEN_PREFIXES = ("reverse-engineering/",)
+# Both former frozen copies (rebuild/ removed 2026-11-11, reverse-engineering/ removed 2026-11-21) have been retired,
+# so no path prefix is exempt from the three retail-text rules.
+RETAIL_TEXT_FROZEN_PREFIXES: tuple[str, ...] = ()
 
 # A token is named by its text; a hex token that could be game bytes is named by "sha256:" and the SHA-256 of the token
 # (see token_digest), so that this list does not quote it.
@@ -934,8 +932,8 @@ def retail_text_self_test() -> list[str]:
         for rule in rules:
             if rule not in (run, long_hex, path_rule):
                 failures.append(f"a rule allowance for a rule that is not one of the three: {path}: {rule}")
-    if RETAIL_TEXT_FROZEN_PREFIXES != ("reverse-engineering/",):
-        failures.append(f"the frozen copy is reverse-engineering/ and nothing else: {RETAIL_TEXT_FROZEN_PREFIXES!r}")
+    if RETAIL_TEXT_FROZEN_PREFIXES != ():
+        failures.append(f"no frozen copy prefix should remain exempt: {RETAIL_TEXT_FROZEN_PREFIXES!r}")
     if token_digest("abc") != "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad":
         failures.append("token_digest is not the SHA-256 of the token")
 
@@ -951,10 +949,9 @@ def retail_text_self_test() -> list[str]:
         (root / "data.json").write_text('{"a": "' + dump + '"}\n', encoding="utf-8")
         (root / "long.md").write_text("body " + digits[:34] + "\n", encoding="utf-8")
         (root / "paths.md").write_text("see local-lab/x and /home/alice/y\n", encoding="utf-8")
-        for frozen in RETAIL_TEXT_FROZEN_PREFIXES:
-            (root / frozen).mkdir(parents=True)
-            (root / frozen / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
-            (root / frozen / "bad.exe").write_bytes(b"MZ")
+        (root / "reverse-engineering").mkdir(parents=True)
+        (root / "reverse-engineering" / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
+        (root / "reverse-engineering" / "bad.exe").write_bytes(b"MZ")
         (root / "tools").mkdir()
         (root / "tools" / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
         (root / "rebuild").mkdir()
@@ -985,18 +982,16 @@ def retail_text_self_test() -> list[str]:
         leaked = [f for f in found if f.path.startswith("references/upstream/")]
         if leaked:
             failures.append(f"retail-text rules were applied to a submodule's files: {leaked!r}")
-        # the frozen copy is not read by the three rules (the same text in tools/ is), but every other rule still reads it
+        # neither retired frozen copy is exempt from the three rules, and binary rules still apply
         retail_labels = (run, long_hex, path_rule)
-        frozen_hits = [f for f in found if f.path.startswith(RETAIL_TEXT_FROZEN_PREFIXES) and f.label in retail_labels]
-        if frozen_hits:
-            failures.append(f"retail-text rules were applied to a frozen copy: {frozen_hits!r}")
         if {f.label for f in found if f.path == "tools/notes.md"} != set(retail_labels):
             failures.append("the same text outside the frozen copy did not fail all three rules")
         if {f.label for f in found if f.path == "rebuild/notes.md"} != set(retail_labels):
             failures.append("rebuild/ is no longer a frozen copy, but text in it did not fail all three rules")
-        for frozen in RETAIL_TEXT_FROZEN_PREFIXES:
-            if not any(f.path == f"{frozen}bad.exe" for f in found):
-                failures.append(f"the other rules no longer read the frozen copy {frozen}")
+        if {f.label for f in found if f.path == "reverse-engineering/notes.md"} != set(retail_labels):
+            failures.append("reverse-engineering/ is no longer a frozen copy, but text in it did not fail all three rules")
+        if not any(f.path == "reverse-engineering/bad.exe" for f in found):
+            failures.append("binary rules did not read reverse-engineering/bad.exe")
         # an allowance that matches nothing in the repository fails the whole check, and one that matches does not
         saved_tables = (dict(RETAIL_TEXT_ALLOW), dict(RETAIL_TEXT_ALLOW_PREFIX), dict(RETAIL_TEXT_ALLOW_RULE))
         try:

@@ -3,11 +3,11 @@
 - **Status:** live preservation record — this is the **developers' account** of
   the engine, from the post-mortem and from Jeremy Longley's cross-platform
   presentation. It is not a measurement of the shipped PC executable, and where
-  it disagrees with one under
-  [`reverse-engineering/`](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
+  it disagrees with one in
+  [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md), **the
   measurement wins**. One correction landed 2026-07-28 and is marked at the row
   it affects.
-- **Last updated:** 2026-07-28
+- **Last updated:** 2026-11-28 (repointed RE reference wording to `onslaught-preservation`)
 - **Summary:** the constraints the team worked under, their memory and resource
   systems, and the cross-platform architecture that let one codebase build for
   PC, Xbox and PS2.

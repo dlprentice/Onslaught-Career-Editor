@@ -3,9 +3,9 @@
 - **Status:** live preservation record. Graph links and world identities are
   measured; runtime notes are bounded observations from retained TTD openings;
   story names remain in [world-lore.md](world-lore.md). Where this page and a
-  measurement under [`reverse-engineering/`](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md)
+  measurement in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/blob/main/INDEX.md)
   disagree, the measurement wins.
-- **Last updated:** 2026-11-21 (replaced private lab path with archive pointer)
+- **Last updated:** 2026-11-28 (repointed RE reference wording and Toolkit language-data pointer)
 - **Summary:** all 43 career nodes and all 23 additional numeric worlds shipped
   in the pristine PC resource shelf, plus the two distinct PS2-only world
   containers, with an honest boundary between graph fact, observed mechanics,

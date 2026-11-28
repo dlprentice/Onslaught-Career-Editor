@@ -1,7 +1,7 @@
 # Current Capabilities
 
 Status: active — what the Onslaught Modding & Content Toolkit demonstrates today, and what it does not
-Last updated: 2026-11-27 (added mod starter, Level 888 builder, PS2 disc/mesh importers and inline-mesh walker)
+Last updated: 2026-11-28 (corrected lore article count wording)
 Summary: the demonstrated capabilities and measured boundaries of this repository's JSON Content Catalogue, Content Inventory, format/modding tools and lore library.
 
 This repository (`Onslaught-Career-Editor`) is the **Onslaught Modding & Content Toolkit**. Its player-facing Companion GUI (`companion/`) was retired on 2026-11-21 in favour of [Onslaught CE](https://github.com/dlprentice/onslaught-ce)'s native Career, Service Record, Backups, Goodies, Audio/Lore, Mods and 3D Editor screens. The frozen `reverse-engineering/` copy was removed in the same pass: live game documentation is owned by [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation), the byte-matching decompilation (5,482/5,482 mapped functions matched purely from source, 0 concessions, 0 aliases; 5,449/5,482 in the public export excluding DirectX SDK sample files) by [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp), and the Godot rebuild by [onslaught-godot](https://github.com/dlprentice/onslaught-godot). Prior standalone Companion, WinUI, AppCore and frozen-rebuild snapshots remain in Git history.
@@ -37,7 +37,7 @@ All format and modding tools under [`tools/`](tools/README.md) operate read-only
 
 ## Lore & Repository Gates
 
-- **Canonical Lore (`lore/`, `lore-book/`):** 17 narrative/reference articles and reading guide covering Allium, factions, characters, weapons, units, worlds and development history, with technical citations pointing to [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation).
+- **Canonical Lore (`lore/`, `lore-book/`):** 16 narrative/reference articles (plus [`lore/_index.md`](lore/_index.md)) and a reading guide ([`lore-book/BOOK.md`](lore-book/BOOK.md)) covering Allium, factions, characters, weapons, units, worlds and development history, with technical citations pointing to [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation).
 - **Safety & Documentation Gates:** `npm run test:safety` enforces payload, secret, retail-byte and private-path boundaries across the repository and pinned reference submodules; `npm run test:docs` checks every local Markdown link, heading anchor and documentation header (zero backlog entries); `npm run test:tools` runs all registered tool test suites.
 
 ## Retired Surfaces (Historical Reference)

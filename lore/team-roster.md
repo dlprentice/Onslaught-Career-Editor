@@ -9,7 +9,7 @@
   merge, infer or extend an identity here without a source that states it. One
   correction and one explicitly-inferred lead landed 2026-07-28 and are marked
   at the lines they affect.
-- **Last updated:** 2026-07-28
+- **Last updated:** 2026-11-28 (updated `references/Onslaught` pin citation)
 - **Summary:** the credited development team, the 2003 PC port team, and where
   the people traced so far are now.
 

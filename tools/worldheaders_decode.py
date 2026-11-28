@@ -104,8 +104,9 @@ def default_path() -> Path:
     game = os.environ.get("BEA_GAME")
     if game:
         return Path(game) / "data" / "worldheaders.dat"
-    linux = LINUX_STEAM_GAME / "data" / "worldheaders.dat"
-    return linux if sys.platform != "win32" and linux.is_file() else WINDOWS_DEFAULT_PATH
+    if sys.platform == "win32":
+        return WINDOWS_DEFAULT_PATH
+    return Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila" / "data" / "worldheaders.dat"
 
 
 DEFAULT_PATH = default_path()
@@ -597,6 +598,12 @@ def _print_record(r: WorldHeaderRecord) -> None:
     )
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         description="Byte-exact decoder for BEA data/worldheaders.dat "
@@ -604,7 +611,7 @@ def main(argv: list[str]) -> int:
     )
     ap.add_argument(
         "path",
-        type=Path,
+        type=_nonempty_path,
         nargs="?",
         default=None,
         help="Path to worldheaders.dat (default: BEA_GAME/data/worldheaders.dat or Steam install)",
@@ -623,7 +630,7 @@ def main(argv: list[str]) -> int:
                     help="Private source-free level metadata with exact input/record hashes; stdout only")
     ap.add_argument("--source-path", default="data/worldheaders.dat",
                     help="Logical relative source label used only by --metadata-json")
-    ap.add_argument("--configurations", type=Path,
+    ap.add_argument("--configurations", type=_nonempty_path,
                     help="Optional selected configuration input for exact case-sensitive name membership")
     ap.add_argument("--configuration-source-path", default="data/battle engine configurations.dat",
                     help="Logical relative label for the optional configuration input")
