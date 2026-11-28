@@ -284,6 +284,9 @@ def walk_install(game: Path) -> list[dict]:
     among the directories and does not enter), is a non-regular row: it is listed, never followed. A folder that cannot
     be listed, or lists its names but cannot be searched, is refused (CatalogInputError) rather than its files silently
     left out."""
+    if game.is_symlink() or not game.is_dir():
+        raise CatalogInputError("the selected folder is a link or is not a directory")
+
     def unlistable(error: OSError) -> None:
         where = Path(error.filename) if error.filename else game
         name = where.relative_to(game).as_posix() if where.is_relative_to(game) else "the selected folder"
@@ -530,6 +533,27 @@ def expected_texture_file(name: str, frame: int, tex_format: int, compressible: 
     return f"data/resources/{shelf}/{file_part}"
 
 
+def _find_walked_file(game: Path, files: list[dict] | None, target_lower: str) -> Path | None:
+    """Resolve one install file case-insensitively without following symlinks."""
+    if files is not None:
+        for row in files:
+            if row.get("size") is not None and row["path"].casefold() == target_lower:
+                return game / row["path"]
+        return None
+    here = game
+    if here.is_symlink() or not here.is_dir():
+        return None
+    parts = target_lower.split("/")
+    for index, part in enumerate(parts):
+        match = next((p for p in here.iterdir() if p.name.casefold() == part), None)
+        if match is None or match.is_symlink():
+            return None
+        if index < len(parts) - 1 and not match.is_dir():
+            return None
+        here = match
+    return here if here.is_file() else None
+
+
 def parse_text_record(payload: bytes) -> dict:
     texture = packed.parse_serialized_texture(payload, platform="PC")
     u8 = lambda o: payload[o]
@@ -542,7 +566,8 @@ def parse_text_record(payload: bytes) -> dict:
         "levels": i32(TEXT_OBJECT + 0x148), "resourceLevels": i16(TEXT_OBJECT + 0x156),
         "compressible": u8(TEXT_OBJECT + 0x154), "mipFilter": i32(TEXT_OBJECT + 0x13C),
         "blendMode": i32(TEXT_CORE + 0x80), "lit": i32(TEXT_CORE + 0xAC),
-        "uvTransform": list(struct.unpack_from("<4f", payload, TEXT_CORE + 0x84)),
+        "uvTransform": [v if v == v and abs(v) != float("inf") else None
+                        for v in struct.unpack_from("<4f", payload, TEXT_CORE + 0x84)],
     }
 
 
@@ -726,8 +751,9 @@ def uv_ranges(mesh) -> dict[int, list[float]]:
             for index in set(group.indices):
                 if index < len(part.vertices) and part.vertices[index].uv is not None:
                     u, v = part.vertices[index].uv
-                    us.append(u)
-                    vs.append(v)
+                    if u == u and abs(u) != float("inf") and v == v and abs(v) != float("inf"):
+                        us.append(u)
+                        vs.append(v)
             if not us:
                 continue
             for slot in slots:
@@ -830,7 +856,7 @@ def catalog_mesh(stream: bytes, *, asset_id: str, name: str, container: str, con
                            sha_scope="36-byte CAMD record", chunk_path=chunk_path,
                            parser="tools/cmsh_animation_usage_census.py:_animation_metadata")
         anim["animation"] = {"mode": row["mode"], "startFrame": row["start"], "lastFrame": row["last"],
-                             "frameCount": row["last"] - row["start"] + 1, "frameScaler": row["frameScaler"],
+                             "frameCount": abs(row["last"] - row["start"]) + 1, "frameScaler": row["frameScaler"],
                              "rate": rate, "rateBits": row["rateBits"], "rateSemantics": row["rateSemantics"],
                              "skeleton": {"mesh": asset_id, "parts": rec["mesh"]["parts"],
                                           "animatedParts": moving},
@@ -917,25 +943,32 @@ def apply_tiling(meshes: list[dict], descriptors: list[dict], textures: list[dic
     """Carry mesh UV ranges to the descriptor and then to its pixel files (data evidence for wrap/tiling)."""
     desc_by_id = {d["id"]: d for d in descriptors}
     tex_by_id = {t["id"]: t for t in textures}
+    uv_meshes_seen: dict[str, set[str]] = collections.defaultdict(set)
     for mesh in meshes:
         uv_by_slot = {s["slot"]: s["uvRange"] for s in mesh["mesh"]["textures"]}
         for rel in mesh["relationships"]:
             if rel["type"] != "uses-texture":
                 continue
             uv = uv_by_slot.get(rel["slot"])
+            valid_uv = (uv is not None and len(uv) == 4
+                        and all(isinstance(v, (int, float)) and v == v and abs(v) != float("inf") for v in uv))
             for target in ([rel["target"]] if rel["target"] else rel.get("targets") or []):
                 desc = desc_by_id[target]
-                desc.setdefault("referencedBy", []).append(mesh["id"])
+                drefs = desc.setdefault("referencedBy", [])
+                if mesh["id"] not in drefs:
+                    drefs.append(mesh["id"])
                 for prel in desc["relationships"]:
                     if prel["type"] == "pixels-from" and prel["target"]:
                         tex = tex_by_id[prel["target"]]
                         refs = tex.setdefault("referencedBy", [])
                         if mesh["id"] not in refs:
                             refs.append(mesh["id"])
-                        tiling = tex["upscale"]["tiling"]
-                        tiling["meshes"] += 1
-                        if uv is None:
+                        if not valid_uv:
                             continue
+                        tiling = tex["upscale"]["tiling"]
+                        if mesh["id"] not in uv_meshes_seen[tex["id"]]:
+                            uv_meshes_seen[tex["id"]].add(mesh["id"])
+                            tiling["meshes"] += 1
                         r = tiling["uvRange"] or list(uv)
                         tiling["uvRange"] = [min(r[0], uv[0]), min(r[1], uv[1]), max(r[2], uv[2]), max(r[3], uv[3])]
     for tex in textures:
@@ -1009,6 +1042,8 @@ def ogg_metadata(data: bytes) -> dict:
     channels = packet[11]
     rate = struct.unpack_from("<I", packet, 12)[0]
     nominal = struct.unpack_from("<i", packet, 20)[0]
+    if channels == 0 or rate == 0:
+        raise ValueError("Vorbis identification header has zero channels or sample rate")
     last = data.rfind(b"OggS")
     granule = None
     while last >= 0:
@@ -1019,8 +1054,8 @@ def ogg_metadata(data: bytes) -> dict:
                 granule = struct.unpack_from("<q", data, last + 6)[0]
                 break
         last = data.rfind(b"OggS", 0, last)
-    if granule is None or rate == 0:
-        raise ValueError("no final Ogg page ends exactly at the end of the file")
+    if granule is None or granule < 0:
+        raise ValueError("no final Ogg page with a valid granule ends at the end of the file")
     return {"codec": "vorbis", "channels": channels, "sampleRate": rate, "nominalBitrate": nominal,
             "samples": granule, "seconds": round(granule / rate, 3)}
 
@@ -1228,15 +1263,19 @@ def collect_chunk(collect: dict, rel: str, rec: dict, source_sha: str, chunk, pa
         elif tag == "PLAT":
             collect["platform"].append({"archive": rel, "descriptors": ids})
         else:
+            if len(payload) < 16:
+                stats["goodieUnparsed"] += 1
+                return
             number, gtype = struct.unpack_from("<ii", payload, 8)
             mesh_name = None
             at = payload.find(b"PMSH")
-            if at >= 0:
+            if at >= 0 and at + 8 <= len(payload):
                 size = struct.unpack_from("<I", payload, at + 4)[0]
-                try:
-                    _k, mesh_name, _m = cross.logical_key("MESH", payload[at:at + 8 + size])
-                except ValueError:
-                    mesh_name = None
+                if at + 8 + size <= len(payload):
+                    try:
+                        _k, mesh_name, _m = cross.logical_key("MESH", payload[at:at + 8 + size])
+                    except ValueError:
+                        mesh_name = None
             collect["goodies"].append({"archive": rel, "archiveRec": rec, "sha": source_sha, "chunk": chunk.index,
                                        "number": number, "type": gtype, "descriptors": ids, "meshName": mesh_name})
         return
@@ -1523,7 +1562,8 @@ def level_registry(registry: dict, thing_rid: dict, runtime: list[dict], undecod
             row["keep"] = e["keep"]
         entries.append(row)
     counts = collections.Counter(e["name"] for e in registry["entries"])
-    not_joined = collections.Counter(o.get("reason") for o in registry["outcomes"].values() if not o["joins"])
+    not_joined = collections.Counter(o.get("reason") or "empty squad" for o in registry["outcomes"].values()
+                                     if not o["joins"])
     return {"entries": entries, "baseEntries": sum(1 for e in entries if e["conditional"]),
             "realEntries": sum(1 for e in entries if not e["conditional"]), "names": len(counts),
             "namesOnSeveralEntries": sorted(n for n, c in counts.items() if c > 1),
@@ -1597,14 +1637,14 @@ def names_thing_relation(name: str, natives: list[str], entries: list[dict], thi
 
 
 def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], script_ids: set[str],
-                  text: dict, stats: collections.Counter) -> dict:
+                  text: dict, stats: collections.Counter, files: list[dict] | None = None) -> dict:
     """WRES world bodies decoded in CWorld::LoadWorld's order: definitions (all 9 physics statement kinds),
     placements (things naming a physics definition), markers (every other thing), waypoint paths and the compiled
     mission scripts, with their joins."""
     out = {"definitions": [], "defByKindName": {}, "defByKindFold": {}, "physicsStatements": [],
            "placements": [], "markers": [], "paths": [], "scripts": [], "worlds": {}, "registries": {}}
-    physics_path = game / "data" / "default physics.dat"
-    if not physics_path.is_file():
+    physics_path = _find_walked_file(game, files, "data/default physics.dat")
+    if physics_path is None:
         return out
     physics_bytes = read_install_file(physics_path)
     physics = meshcensus._physics_mesh_definitions(physics_bytes)
@@ -2171,7 +2211,11 @@ def catalog_particles(game: Path, files: list[dict], dindex: DescriptorIndex, lo
             for line in lines:
                 key, _, value = line.partition(" ")
                 if key == "Particle_Descriptor_Type":
-                    kind = int(value)
+                    try:
+                        kind = int(value)
+                    except ValueError:
+                        current = None
+                        continue
                     current = {"ordinal": len(blocks), "offset": None, "length": 0, "type": kind,
                                "typeName": psw.TYPES.get(kind, (str(kind), ()))[0], "name": "", "blendMode": None,
                                "textures": [], "meshes": [], "references": [], "floatReferences": []}
@@ -2180,7 +2224,10 @@ def catalog_particles(game: Path, files: list[dict], dindex: DescriptorIndex, lo
                     if key == "Particle_Descriptor_Name":
                         current["name"] = value
                     elif key == "Blend_Mode":
-                        current["blendMode"] = int(value)
+                        try:
+                            current["blendMode"] = int(value)
+                        except ValueError:
+                            current["blendMode"] = None
                     elif key == "Texture":
                         bm = current["blendMode"]
                         current["textures"].append({"path": value, "blendMode": 0 if bm is None else bm,
@@ -2837,8 +2884,8 @@ def catalog_levels(archives: list[dict], placements: list[dict], videos: list[di
                    worlds: dict | None = None, payloads: list[dict] | None = None,
                    registries: dict | None = None) -> list[dict]:
     headers = {}
-    wh_path = game / "data" / "worldheaders.dat"
-    if wh_path.is_file():
+    wh_path = _find_walked_file(game, files, "data/worldheaders.dat")
+    if wh_path is not None:
         for r in worldheaders_decode.parse_worldheaders(read_install_file(wh_path)).records:
             headers[r.world_id] = r.configs
     folders = collections.Counter()
@@ -3361,7 +3408,7 @@ def build_catalog(game: Path, decomp: Path | None = None) -> dict:
                archive_stats)
     goodies = catalog_goodies(collect, game, loose, dindex, {v["id"]: v["id"] for v in video}, text)
     script_ids = {"script:" + r["path"].casefold() for r in files if r["family"] == "mission-script-msl"}
-    world = catalog_world(collect, game, loose, archives, script_ids, text, archive_stats)
+    world = catalog_world(collect, game, loose, archives, script_ids, text, archive_stats, files=files)
     definitions, placements = world["definitions"], world["placements"]
     effects = catalog_particles(game, files, dindex, loose, archive_stats)
     mainset_effects, frontend_effects = effect_index_by_set(effects)
@@ -3384,6 +3431,13 @@ def build_catalog(game: Path, decomp: Path | None = None) -> dict:
     payloads = catalog_payloads(collect, world["registries"])
     levels = catalog_levels(archives, placements, video, game, files, world["worlds"], collect["payloads"],
                             world["registries"])
+    level_ids = {lvl["id"] for lvl in levels}
+    for rec in (*video, *goodies):
+        for rel in rec["relationships"]:
+            if rel["type"] in ("briefing-for-level", "opens-level") and rel["target"] and rel["target"] not in level_ids:
+                rel["targetName"] = rel["target"]
+                rel["target"] = None
+                rel["status"] = "unresolved"
     link_level_configurations(levels, world["worlds"], config_meta, archive_stats)
     terrain = {lvl["level"]["number"]: d for lvl in levels for d in [next(
         (p["decoded"] for p in collect["payloads"] if p["tag"] == "ERES" and p["decoded"]["status"] == "decoded"
@@ -3641,10 +3695,10 @@ def write_outputs(out: Path, game: Path, catalog: dict, coverage: dict, *, decom
                 "assetCount": len(catalog["assets"]),
                 "boundary": "retail-derived metadata including names, sizes, hashes and numeric summaries; "
                             "no retail payload bytes; never commit"}
-    outputs = {"manifest.json": json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-               "survey.json": json.dumps(catalog["survey"], indent=2, sort_keys=True) + "\n",
-               "coverage.json": json.dumps(coverage, indent=2, sort_keys=True) + "\n",
-               "assets.jsonl": "".join(json.dumps({**a, GENERATED_MARKER: True}, sort_keys=True) + "\n"
+    outputs = {"manifest.json": json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
+               "survey.json": json.dumps(catalog["survey"], indent=2, sort_keys=True, allow_nan=False) + "\n",
+               "coverage.json": json.dumps(coverage, indent=2, sort_keys=True, allow_nan=False) + "\n",
+               "assets.jsonl": "".join(json.dumps({**a, GENERATED_MARKER: True}, sort_keys=True, allow_nan=False) + "\n"
                                        for a in catalog["assets"])}
     written = []
     protected = [game] + ([decomp] if decomp is not None else [])

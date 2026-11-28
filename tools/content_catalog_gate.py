@@ -64,7 +64,10 @@ KEEPS = {"all base things kept": lambda e: True, "no base thing kept": lambda e:
 
 def physics_of(game: Path) -> tuple[dict, dict]:
     """The definition lookups parse_world_body needs, and unit name -> behaviour (the first definition of a name)."""
-    data = cc.read_install_file(game / "data" / "default physics.dat")
+    path = find_file(game, "data/default physics.dat")
+    if path is None:
+        raise wre.EncodeError("missing data/default physics.dat")
+    data = cc.read_install_file(path)
     names = cc.physics_names(data)
     behaviours = nt.first_behaviours(meshcensus._physics_mesh_definitions(data)["unitDefinitions"])
     lookup = {"units": set(names["unit"]), "features": set(names["feature"]), "hazards": set(names["hazard"]),
@@ -184,30 +187,30 @@ def check_named_things(level: int, worlds: dict, behaviours: dict, counts: colle
             "literals": dict(sorted(statuses.items()))}
 
 
+def find_dir(game: Path, rel: str) -> Path | None:
+    """A plain directory of the game folder by its path, in any letter case, never following links."""
+    here = game
+    if here.is_symlink() or not here.is_dir():
+        return None
+    for part in rel.split("/"):
+        matches = [p for p in here.iterdir() if p.name.casefold() == part.casefold() and not p.is_symlink() and p.is_dir()]
+        if len(matches) != 1:
+            return None
+        here = matches[0]
+    return here
+
+
 def resource_archives(game: Path) -> list[Path]:
-    folder = next((p for p in game.joinpath("data").iterdir() if p.name.casefold() == "resources"), None) \
-        if game.joinpath("data").is_dir() else None
+    folder = find_dir(game, "data/resources")
     if folder is None:
         return []
-    return sorted(p for p in folder.iterdir() if p.name.casefold().endswith("_res_pc.aya") and p.is_file())
+    return sorted(p for p in folder.iterdir()
+                  if p.name.casefold().endswith("_res_pc.aya") and not p.is_symlink() and p.is_file())
 
 
 def level_archives_checked(game: Path) -> dict[int, Path]:
     """Keep every selected level visible; refuse case collisions instead of overwriting a dictionary entry."""
-    data = game / "data"
-    folders = [p for p in data.iterdir() if p.name.casefold() == "resources"] if data.is_dir() else []
-    if len(folders) != 1 or not folders[0].is_dir():
-        raise wre.EncodeError("missing or ambiguous resources folder")
-    found: dict[int, Path] = {}
-    for path in sorted(folders[0].iterdir()):
-        match = wre.LEVEL_ARCHIVE_RE.match(path.name)
-        if not match:
-            continue
-        level = int(match.group(1))
-        if level in found:
-            raise wre.EncodeError(f"ambiguous level archive for level {level:03d}")
-        found[level] = path
-    return found
+    return wre.level_archives(game)
 
 
 def check_payloads(path: Path, counts: collections.Counter, failures: list[str]) -> None:
@@ -286,11 +289,10 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
                 failures.append(f"default physics.dat has {vstatus['mis-sized']} mis-sized value(s)")
             if parsed["trailingBytes"]:
                 failures.append(f"default physics.dat has {parsed['trailingBytes']} trailing byte(s)")
-    data_dir = game / "data"
-    par_dir = next((p for p in data_dir.iterdir() if p.is_dir() and p.name.casefold() == "particlesets"), None) \
-        if data_dir.is_dir() else None
+    par_dir = find_dir(game, "data/particlesets")
     if par_dir is not None:
-        for par in sorted(p for p in par_dir.iterdir() if p.is_file() and p.name.casefold().endswith(".par")):
+        for par in sorted(p for p in par_dir.iterdir()
+                          if not p.is_symlink() and p.is_file() and p.name.casefold().endswith(".par")):
             try:
                 walked = particle_set_walk.walk_descriptors(cc.read_install_file(par))
             except particle_set_walk.ParticleSetError as error:
@@ -305,20 +307,29 @@ def check_physics_and_particles(game: Path, counts: collections.Counter, failure
 
 
 def find_file(game: Path, rel: str) -> Path | None:
-    """A file of the game folder by its path, in any letter case (a Windows install's names)."""
+    """A plain file of the game folder by its path, in any letter case (a Windows install's names), without following links."""
     here = game
-    for part in rel.split("/"):
-        if not here.is_dir():
+    if here.is_symlink() or not here.is_dir():
+        return None
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        if here.is_symlink() or not here.is_dir():
             return None
         here = next((p for p in here.iterdir() if p.name.casefold() == part.casefold()), None)
-        if here is None:
+        if here is None or here.is_symlink():
+            return None
+        if index < len(parts) - 1 and not here.is_dir():
             return None
     return here if here.is_file() else None
 
 
 def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter, failures: list[str]) -> None:
     """The configurations and the sound effect table: decoded, and what they name counted."""
-    physics = cc.physics_names(cc.read_install_file(game / "data" / "default physics.dat"))
+    phys_path = find_file(game, "data/default physics.dat")
+    if phys_path is None:
+        failures.append("no data/default physics.dat")
+        return
+    physics = cc.physics_names(cc.read_install_file(phys_path))
     path = find_file(game, "data/battle engine configurations.dat")
     records = []
     if path is None:
@@ -341,8 +352,11 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     headers_path = find_file(game, "data/worldheaders.dat")
     pages = {}
     if headers_path is not None:
-        pages = {r.world_id: r.configs for r in
-                 worldheaders_decode.parse_worldheaders(cc.read_install_file(headers_path)).records}
+        try:
+            pages = {r.world_id: r.configs for r in
+                     worldheaders_decode.parse_worldheaders(cc.read_install_file(headers_path)).records}
+        except (worldheaders_decode.WorldHeadersError, ValueError, struct.error) as error:
+            failures.append(f"worldheaders.dat does not decode: {error}")
     for level, worlds in sorted(worlds_by_level.items()):
         header = worlds.get("RLWD", {}).get("header", {}).get("battleEngineConfigurations")
         if header is None or level not in pages:
@@ -366,9 +380,14 @@ def check_tables(game: Path, worlds_by_level: dict, counts: collections.Counter,
     counts["sound effects chained to an earlier one"] += table["chained"]
     if table["trailingBytes"]:
         counts["sounds.sfx bytes after the last effect"] += table["trailingBytes"]
-    banks = sorted(p for p in path.parent.iterdir() if p.name.casefold().endswith("_pc.xap") and p.is_file())
+    banks = sorted(p for p in path.parent.iterdir()
+                   if p.name.casefold().endswith("_pc.xap") and not p.is_symlink() and p.is_file())
     for bank in banks:
-        _magic, samples = xap_bank_walk.read_bank(cc.read_install_file(bank))
+        try:
+            _magic, samples = xap_bank_walk.read_bank(cc.read_install_file(bank))
+        except (xap_bank_walk.BankError, ValueError, struct.error) as error:
+            failures.append(f"{bank.name}: sample bank does not decode: {error}")
+            continue
         names = {gtd.stricmp_key(name) for name, _size, _data in samples}
         missing = sum(1 for e in table["effects"] if gtd.stricmp_key(e["sample"]) not in names)
         counts[f"sound effects whose sample {bank.name} lacks"] += missing
@@ -381,14 +400,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--table", action="store_true", help="print one tab-separated row per level")
     parser.add_argument("--level", type=int, help="only the archive of this level")
     args = parser.parse_args(argv)
-    game = wre.selected_game_root(args.game)
     try:
+        game = wre.selected_game_root(args.game)
         archives = level_archives_checked(game)
-    except (wre.EncodeError, OSError) as error:
+        lookup, behaviours = physics_of(game)
+    except (wre.EncodeError, cc.CatalogInputError, OSError) as error:
         print(f"FAIL {error}")
         print("content catalogue gate: failed (1 failures)")
         return 1
-    lookup, behaviours = physics_of(game)
     counts: collections.Counter = collections.Counter()
     failures: list[str] = []
     rows = []

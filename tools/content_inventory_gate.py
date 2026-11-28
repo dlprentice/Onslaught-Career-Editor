@@ -87,6 +87,9 @@ def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
     """Every regular file below the folder and its size, and every other entry: a link (to a directory too, which
     os.walk lists among the directories and does not enter) or a special file, which no account can hold. A folder
     that cannot be listed, or lists its names but cannot be searched, raises WalkError instead of dropping its files."""
+    if game.is_symlink() or not game.is_dir():
+        raise WalkError("the selected folder is a link or is not a directory")
+
     def unlistable(error: OSError) -> None:
         where = Path(error.filename) if error.filename else game
         name = where.relative_to(game).as_posix() if where.is_relative_to(game) else "the selected folder"
@@ -155,16 +158,27 @@ def check_files(game: Path, rows: list[dict], walked: tuple[dict[str, int], list
         if found[path] != listed[path]:
             report.fail(f"{path}: the run's size differs from the folder's")
     for row in rows:
-        path = game / row["path"]
-        if path.is_file():
+        rel = row["path"]
+        if rel not in found:
+            continue
+        path = game / rel
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags)
             try:
-                data = path.read_bytes()
-            except OSError as error:
-                report.fail(f"{row['path']}: a file the gate cannot read ({error.strerror})")
-                continue
-            if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                report.fail(f"{row['path']}: the file changed after the run")
-            yield row, data
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    report.fail(f"{rel}: a link or special file, which no account holds")
+                    continue
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    data = handle.read()
+            finally:
+                os.close(fd)
+        except OSError as error:
+            report.fail(f"{rel}: a file the gate cannot read ({error.strerror})")
+            continue
+        if hashlib.sha256(data).hexdigest() != row["sha256"]:
+            report.fail(f"{rel}: the file changed after the run")
+        yield row, data
 
 
 def check_account(row: dict, report: "Report") -> None:
@@ -199,8 +213,9 @@ def check_records(row: dict, raw: bytes, records: list[dict], report: "Report") 
     unknown = [span[:2] for span in row["unknownSpans"]]
     for record in records:
         source = record["source"]
-        start, end = source["offset"], source["offset"] + source["length"]
-        if end > len(raw):
+        start, length = source["offset"], source["length"]
+        end = start + length
+        if start < 0 or length < 0 or end > len(raw):
             report.fail(f"{record['id']}: its coordinates run past its stream")
         elif hashlib.sha256(raw[start:end]).hexdigest() != record["sha256"]:
             report.fail(f"{record['id']}: the bytes at its coordinates do not hash to its SHA-256")
@@ -277,6 +292,43 @@ PARSED_STATUS = {"dds-file": ("ddsStatus", "valid"), "descriptor-text": ("descri
                  "music": ("audioStatus", "parsed"), "video": ("videoStatus", "parsed")}
 
 
+DESCRIPTOR_VIAS = frozenset({"gdie", "imps", "plat", "text"})
+
+
+def _descriptor_vias(form: str) -> tuple[str, ...] | None:
+    """Return sorted via tags for 'descriptor-<via>[+<via>...]', else None."""
+    if not isinstance(form, str) or not form.startswith("descriptor-"):
+        return None
+    parts = form[len("descriptor-"):].split("+")
+    if not parts or any(p not in DESCRIPTOR_VIAS for p in parts) or parts != sorted(set(parts)):
+        return None
+    return tuple(parts)
+
+
+def form_home(form: str) -> Home | None:
+    direct = FORM_HOMES.get(form)
+    if direct is not None:
+        return direct
+    vias = _descriptor_vias(form)
+    if vias is not None:
+        tags = tuple(v.upper() for v in vias)
+        return home("texture", (ARCHIVE,), r"lvlr-chunk\((?:" + "|".join(tags) + r")\)", "inflated",
+                    chunk=tags, magic=b"DXTX")
+    return None
+
+
+def record_type_for_form(form: str) -> str | None:
+    if form in RECORD_TYPES:
+        return RECORD_TYPES[form]
+    return "texture-descriptor" if _descriptor_vias(form) is not None else None
+
+
+def parsed_status_for_form(form: str) -> tuple[str, str] | None:
+    if form in PARSED_STATUS:
+        return PARSED_STATUS[form]
+    return ("descriptorStatus", "parsed") if _descriptor_vias(form) is not None else None
+
+
 def check_metadata_rows(items: list[dict], metadata: list[dict], records: dict[str, dict], report: "Report") -> None:
     """Exactly one asset-metadata row per texture, image, model, animation, sound and film item, and no other; each row
     says what its item says, and what the catalogue's record says where the catalogue lists the asset."""
@@ -318,7 +370,7 @@ def check_against_item(asset: dict, item: dict, record: dict | None, by_id: dict
         owner = by_id.get(item["owner"])
         if owner is None or owner["file"] != item["file"] or owner["form"] not in ("loose-mesh", "embedded-mesh"):
             report.fail(f"{name}: its owner is not a mesh of the same file")
-    wanted_type = RECORD_TYPES.get(form)
+    wanted_type = record_type_for_form(form)
     if record is None and wanted_type is not None:
         report.fail(f"{name}: a {form} the catalogue does not list")
     elif record is not None and wanted_type is None:
@@ -365,9 +417,21 @@ def dds_chain(dds: bytes) -> tuple[str, int, int, list[tuple[int, int, int, int]
     legacy DDS header and pixel format; the levels must fill the file exactly."""
     if len(dds) < 128 or dds[:4] != b"DDS ":
         raise Unreadable("not a DDS file")
-    flags, height, width = struct.unpack_from("<3I", dds, 8)
-    count = u32(dds, 28)
-    pf_flags, fourcc, bits, *masks = struct.unpack_from("<I4s5I", dds, 80)
+    size, flags, height, width, _pitch, depth, count = struct.unpack_from("<7I", dds, 4)
+    pf_size, pf_flags, fourcc, bits, *masks = struct.unpack_from("<2I4s5I", dds, 76)
+    caps1, caps2 = struct.unpack_from("<2I", dds, 108)
+    if size != 124 or pf_size != 32 or not width or not height:
+        raise Unreadable("invalid DDS header or zero dimension")
+    if flags & 0x1007 != 0x1007 or not caps1 & 0x1000 or caps2 or depth > 1 or flags & 0x800000:
+        raise Unreadable("unsupported DDS surface flags or caps")
+    if flags & 0x20000:
+        if not count:
+            raise Unreadable("DDS declares a mip count of zero")
+    elif count > 1:
+        raise Unreadable("DDS mip count lacks its header flag")
+    mip_count = max(1, count) if flags & 0x20000 else 1
+    if mip_count > max(width, height).bit_length():
+        raise Unreadable("DDS mip count repeats levels below 1x1")
     if pf_flags & 0x4:
         layout = fourcc.decode("latin-1")
     elif pf_flags & 0x40 and (bits, *masks) == (16, 0x7C00, 0x3E0, 0x1F, 0x8000):
@@ -379,13 +443,15 @@ def dds_chain(dds: bytes) -> tuple[str, int, int, list[tuple[int, int, int, int]
     if layout not in DDS_BLOCK_BYTES and layout not in DDS_TEXEL_BYTES:
         raise Unreadable("a pixel format the inventory does not admit")
     levels, at, side_w, side_h = [], 128, width, height
-    for _ in range(max(1, count) if flags & 0x20000 else 1):  # DDSD_MIPMAPCOUNT
+    for _ in range(mip_count):
         if layout in DDS_BLOCK_BYTES:
             length = max(1, (side_w + 3) // 4) * max(1, (side_h + 3) // 4) * DDS_BLOCK_BYTES[layout]
         else:
             length = side_w * side_h * DDS_TEXEL_BYTES[layout]
         levels.append((side_w, side_h, at, length))
         at += length
+        if at > len(dds):
+            raise Unreadable("the mip levels run past the file")
         side_w, side_h = max(1, side_w // 2), max(1, side_h // 2)
     if at != len(dds):
         raise Unreadable("the mip levels do not fill the file")
@@ -432,23 +498,37 @@ def texture_record_fields(asset: dict, record: bytes, report: "Report") -> dict:
     """A texture record's row: the PC record's own width, height, frame count and format (at the offsets
     tools/aya_texture_fidelity_census.py states) and each frame's mip count. Its format is the one the record names."""
     layout = texture_layout
-    if record[:4] != b"DXTX" or record[layout.CTEX_START:layout.CTEX_START + 4] != b"CTEX" or len(record) < layout.CTEX_END:
+    if (len(record) < layout.CTEX_END or record[:4] != b"DXTX" or u32(record, 4) != len(record) - 8
+            or record[layout.CTEX_START:layout.CTEX_START + 4] != b"CTEX"
+            or u32(record, layout.CTEX_START + 4) != layout.CTEX_BODY_SIZE):
         raise Unreadable("not a PC texture record")
+    name_slice = record[layout.CTEX_NAME_OFFSET:layout.CTEX_NAME_OFFSET + layout.CTEX_NAME_LENGTH]
+    nul = name_slice.find(b"\0")
+    if nul <= 0 or any(not 0x20 <= b < 0x7F for b in name_slice[:nul]):
+        raise Unreadable("invalid PC texture name")
     width = struct.unpack_from("<i", record, layout.CTEX_WIDTH_OFFSET)[0]
     height = struct.unpack_from("<h", record, layout.CTEX_HEIGHT_OFFSET)[0]
     frames = u32(record, layout.CTEX_FRAME_COUNT_OFFSET)
     code = struct.unpack_from("<i", record, layout.CTEX_FORMAT_OFFSET)[0]
+    if width <= 0 or height <= 0 or code not in inv.cc.TEX_FORMAT_NAMES:
+        raise Unreadable("invalid PC texture dimensions or format")
     if not 0 < frames <= 256:
         raise Unreadable("a frame count outside the parser's bound")
     per_frame, at = [], layout.CTEX_END
     for _ in range(frames):
         if record[at:at + 4] != b"TFRM" or at + 12 > len(record):
             raise Unreadable("a frame record is missing")
-        per_frame.append(u32(record, at + 8))
-        at += 8 + u32(record, at + 4)
+        tfrm_size = u32(record, at + 4)
+        mips = u32(record, at + 8)
+        if tfrm_size < 4 or mips == 0 or at + 8 + tfrm_size > len(record):
+            raise Unreadable("invalid TFRM record")
+        per_frame.append(mips)
+        at += 8 + tfrm_size
+    if at != len(record):
+        raise Unreadable("trailing bytes after TFRM records")
     if asset["details"].get("mipLevelsPerFrame") != per_frame:
         report.fail(f"{asset['id']}: its mips per frame are not its frame records'")
-    name = inv.cc.TEX_FORMAT_NAMES.get(code, "nk")
+    name = inv.cc.TEX_FORMAT_NAMES[code]
     return expect(format=name, width=width, height=height, mipLevels=per_frame[0] if len(set(per_frame)) == 1 else None,
                   channels=FORMAT_CHANNELS.get(name), frames=frames)
 
@@ -492,15 +572,27 @@ def jpeg_fields(data: bytes) -> dict:
     if data[:2] != b"\xff\xd8":
         raise Unreadable("no JPEG start of image")
     at = 2
-    while at + 4 <= len(data) and data[at] == 0xFF:
-        marker = data[at + 1]
-        if marker in JPEG_FRAMES and at + 10 <= len(data):
-            precision, height, width, components = struct.unpack_from(">BHHB", data, at + 4)
+    while at < len(data) and data[at] == 0xFF:
+        while at < len(data) and data[at] == 0xFF:
+            at += 1
+        if at >= len(data):
+            break
+        marker = data[at]
+        at += 1
+        if marker == 0xD9 or marker == 0xDA:
+            break
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            continue
+        if at + 2 > len(data):
+            break
+        seg_len = struct.unpack_from(">H", data, at)[0]
+        if seg_len < 2 or at + seg_len > len(data):
+            raise Unreadable("truncated JPEG segment")
+        if marker in JPEG_FRAMES and seg_len >= 8:
+            precision, height, width, components = struct.unpack_from(">BHHB", data, at + 2)
             return expect({"precision": precision, "process": JPEG_PROCESS_NAMES.get(marker, "other")},
                           format="jpeg", width=width, height=height, alpha="none", channels=components)
-        if marker == 0xDA:
-            break
-        at += 2 + struct.unpack_from(">H", data, at + 2)[0]
+        at += seg_len
     raise Unreadable("no frame header before the first scan")
 
 
@@ -532,17 +624,22 @@ def ogg_fields(asset: dict, data: bytes) -> dict:
         raise Unreadable("not an Ogg stream")
     lacing = data[27:27 + data[26]]
     packet = data[27 + len(lacing):27 + len(lacing) + sum(lacing)]
-    if packet[:7] != b"\x01vorbis" or len(packet) < 16:
+    if packet[:7] != b"\x01vorbis" or len(packet) < 28:
         raise Unreadable("the first packet is not a Vorbis identification header")
     channels, rate, nominal = packet[11], u32(packet, 12), struct.unpack_from("<i", packet, 20)[0]
-    at = granule = 0
+    if channels == 0 or rate == 0:
+        raise Unreadable("invalid Vorbis channels or sample rate")
+    at = 0
+    granule: int | None = None
     while at < len(data):
         if data[at:at + 4] != b"OggS" or at + 27 > len(data):
             raise Unreadable("a page does not start where the last one ends")
         segments = data[at + 26]
-        granule = struct.unpack_from("<q", data, at + 6)[0]
+        page_granule = struct.unpack_from("<q", data, at + 6)[0]
+        if page_granule >= 0:
+            granule = page_granule
         at += 27 + segments + sum(data[at + 27:at + 27 + segments])
-    if at != len(data) or not rate:
+    if at != len(data) or granule is None:
         raise Unreadable("the pages do not end at the end of the file")
     return expect({"samples": granule, "nominalBitrate": nominal}, format="vorbis", channels=channels, sampleRate=rate,
                   durationSeconds=round(granule / rate, 3))
@@ -642,9 +739,12 @@ def placed_fields(asset: dict, stream: bytes, start: int, length: int, report: "
             else:
                 stop = fi
                 break
+        has_frame = whole > 0
         return expect({"frameBytes": 256, "framesLoaded": loaded, "stoppingFrame": stop,
                        "maxFrames": 20, "transparencyKey": 4, "wholeFramesByLength": whole},
-                      format="one-byte indices", width=16, height=16, channels=1, frames=loaded)
+                      format="one-byte indices" if has_frame else None,
+                      width=16 if has_frame else None, height=16 if has_frame else None,
+                      channels=1 if has_frame else None, frames=loaded if has_frame else None)
     constants = {"terrain-heightfield": expect(format="heightfield"), "surface-strips": expect(format="surface strips"),
                  "static-shadow-maps": expect()}
     return constants.get(form)
@@ -678,7 +778,7 @@ def compare_fields(asset: dict, read, report: "Report", counted: str) -> None:
     bytes unparsed fails, and so does one that calls unreadable bytes parsed or claims fields for them. A failure names
     the field, never its value."""
     name, form = asset["id"], asset["form"]
-    status = PARSED_STATUS.get(form)
+    status = parsed_status_for_form(form)
     try:
         wanted, unreadable = read(), None
     except FIELD_READ_ERRORS as error:
@@ -766,7 +866,7 @@ def check_home(view: FileView, asset: dict, report: "Report") -> Home | None:
     """The form's home against the file: its kind, the file's family, the envelope and the stream. None, with the
     failures reported, when the file cannot hold the form."""
     name, form, row = asset["id"], asset["form"], view.row
-    home_of = FORM_HOMES.get(form)
+    home_of = form_home(form)
     if home_of is None:
         report.fail(f"{name}: a {form} row, whose place in a file the gate does not know")
         return None
@@ -818,7 +918,7 @@ def check_metadata_row(view: FileView, asset: dict, report: "Report", items: dic
         compare_fields(asset, lambda: unplaced_fields(asset), report,
                        "unplaced metadata rows whose fields follow their details")
         return
-    if start is None or not length:
+    if start is None or start < 0 or not length or length < 0:
         report.fail(f"{name}: a {form} row without coordinates")
         return
     stream = view.stream
@@ -833,10 +933,15 @@ def check_metadata_row(view: FileView, asset: dict, report: "Report", items: dic
     if home_of.magic is not None and not stream.startswith(home_of.magic, start):
         report.fail(f"{name}: its bytes do not open as a {form}'s do")
         return
-    if home_of.chunk is not None and row["family"] == ARCHIVE \
-            and view.chunk_tag(start, start + length) != home_of.chunk.encode("ascii"):
-        report.fail(f"{name}: its bytes do not lie in a {home_of.chunk} chunk of the archive")
-        return
+    if home_of.chunk is not None and row["family"] == ARCHIVE:
+        allowed_chunks = (
+            tuple(tag.encode("ascii") for tag in home_of.chunk)
+            if isinstance(home_of.chunk, tuple)
+            else (home_of.chunk.encode("ascii"),)
+        )
+        if view.chunk_tag(start, start + length) not in allowed_chunks:
+            report.fail(f"{name}: its bytes do not lie in a {home_of.chunk} chunk of the archive")
+            return
     if form in ("pe-icon", "pe-bitmap") and not check_resource(view, asset, start, length, report):
         return
     report.count("metadata rows whose form, envelope and place the gate re-derived from the file")
@@ -969,9 +1074,15 @@ def run(game: Path, inventory: Path, *, compose: bool = True) -> Report:
                     chunks = []
                 if compose:
                     for chunk_tag, at, size in chunks:
-                        if chunk_tag == b"MESH" and b"CMSH" in raw[at + 8:at + 8 + size]:
-                            stream, _offset = meshcensus._direct_embedded_cmsh_with_offset(raw[at + 8:at + 8 + size])
-                            check_compose(stream, totals, worst, report, row["path"])
+                        if chunk_tag == b"MESH":
+                            payload = raw[at + 8:at + 8 + size]
+                            if len(payload) > 16 and payload[16] == 0 and b"CMSH" in payload:
+                                try:
+                                    stream, _offset = meshcensus._direct_embedded_cmsh_with_offset(payload)
+                                except ValueError as error:
+                                    report.fail(f"{row['path']}: embedded MESH at {at} could not be unpacked: {error}")
+                                    continue
+                                check_compose(stream, totals, worst, report, row["path"])
             elif row["family"] == "cmsh-mesh" and compose:
                 check_compose(raw, totals, worst, report, row["path"])
         if row["family"] in inv.MEDIA_FAMILIES:

@@ -2467,7 +2467,7 @@ class FullAuditRegressionTests(unittest.TestCase):
         htext = "Help\0".encode("utf-16le")
         lang = (struct.pack("<III", 0xFFFFFFBB, 3, 2)
                 + struct.pack("<III", 0x00FE0572, 0, 0xFFFFFFFF)
-                + struct.pack("<III", 2302408, len(wtext), 0xFFFFFFFF)
+                + struct.pack("<III", 2302408, len(wtext) // 2, 0xFFFFFFFF)
                 + struct.pack("<I", len(wtext) + len(htext)) + wtext + htext + struct.pack("<I", 0))
         # Mesh with a '_Spark' effect emitter (CRTMesh::Init)
         em_payload = mesh_fixtures.mesh_fixtures.MeshEmitterBindingTests._payload(("_Spark", 1, 0))
@@ -2650,6 +2650,25 @@ class FullAuditRegressionTests(unittest.TestCase):
         for asset in cat["assets"]:
             self.assertEqual(sorted(validator.iter_errors({**asset, catalog.GENERATED_MARKER: True}), key=str), [],
                              asset["id"])
+
+    def test_symlink_game_root_ogg_validation_and_nan_sanitization(self) -> None:
+        import media_readers_tests as media_fixtures
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real"
+            real_game.mkdir()
+            link_game = root / "link"
+            link_game.symlink_to(real_game, target_is_directory=True)
+            with self.assertRaises(catalog.CatalogInputError):
+                catalog.walk_install(link_game)
+        with self.assertRaises(ValueError):
+            catalog.ogg_metadata(media_fixtures.page(6, 0, 0, [media_fixtures.identification(channels=0)]))
+        with self.assertRaises(ValueError):
+            catalog.ogg_metadata(media_fixtures.page(6, -2, 0, [media_fixtures.identification()]))
+        nan_tex = bytearray(text_record("meshtex\\nan.tga")[8:])
+        struct.pack_into("<f", nan_tex, catalog.TEXT_CORE + 0x84, float("nan"))
+        parsed = catalog.parse_text_record(bytes(nan_tex))
+        self.assertIn(None, parsed["uvTransform"])
 
 
 if __name__ == "__main__":

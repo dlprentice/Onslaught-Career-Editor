@@ -187,8 +187,9 @@ class Context:
     """What the readers share: the selected game, the lookups a world body needs and the per-run proofs."""
 
     def __init__(self, game: Path, *, media_results: dict | None = None, msl_verdicts: dict | None = None,
-                 msl_unread: dict[str, str] | None = None):
+                 msl_unread: dict[str, str] | None = None, files: list[dict] | None = None):
         self.game = game
+        self.files = files
         self.lookup: dict | None = None
         self.media = media_results if media_results is not None else {}
         self.msl = msl_verdicts if msl_verdicts is not None else {}
@@ -199,10 +200,31 @@ class Context:
         self.install_manifest: list[str] | None = None
         self.physics: dict | None = None
 
+    def _find_regular_file(self, target_lower: str) -> Path:
+        if self.files is not None:
+            for row in self.files:
+                if row.get("size") is not None and row["path"].casefold() == target_lower:
+                    return self.game / row["path"]
+            raise AccountError(f"missing {target_lower}")
+        here = self.game
+        if here.is_symlink() or not here.is_dir():
+            raise AccountError(f"missing {target_lower}")
+        parts = target_lower.split("/")
+        for index, part in enumerate(parts):
+            match = next((p for p in here.iterdir() if p.name.casefold() == part), None)
+            if match is None or match.is_symlink():
+                raise AccountError(f"missing {target_lower}")
+            if index < len(parts) - 1 and not match.is_dir():
+                raise AccountError(f"missing {target_lower}")
+            here = match
+        if not here.is_file():
+            raise AccountError(f"missing {target_lower}")
+        return here
+
     def world_lookup(self) -> dict:
         """The physics names parse_world_body needs (the same derivation as tools/content_catalog_gate.py)."""
         if self.lookup is None:
-            data = cc.read_install_file(self.game / "data" / "default physics.dat")
+            data = cc.read_install_file(self._find_regular_file("data/default physics.dat"))
             names = cc.physics_names(data)
             behaviours = nt.first_behaviours(meshcensus._physics_mesh_definitions(data)["unitDefinitions"])
             self.lookup = {"units": set(names["unit"]), "features": set(names["feature"]),
@@ -292,6 +314,8 @@ DECODE_ERRORS = (wrd.DecodeError, struct.error, ValueError)
 
 def chunks_in(data: bytes, start: int, end: int) -> list[tuple[str, int, int]]:
     """(tag, payload offset, payload size) of the chunks that fill [start, end) exactly."""
+    if start < 0 or end < start or end > len(data):
+        raise ValueError("chunk bounds out of range")
     rows, at = [], start
     while at < end:
         if at + 8 > end:
@@ -493,6 +517,8 @@ def read_imposters(raw: bytes, base: int, size: int, reading: Reading) -> None:
         elif tag == "BTXT":
             read_texture_record(raw, at, at + chunk_size, reading, "IMPS/atlas-texture")
         elif tag == "IMPO":
+            if chunk_size < 4:
+                raise ValueError("IMPO shorter than its count word")
             (count,) = struct.unpack_from("<I", raw, at)
             account.add(at, 4, DECODED, "IMPS/framing")
             records = chunks_in(raw, at + 4, at + chunk_size)
@@ -727,7 +753,11 @@ def decoder_agrees(result: dict | None, facts: dict, family: str) -> bool:
     if family == "bink-video":
         return streams.get("0", {}).get("frames") == facts["frames"] and len(streams) == 1 + facts["audioTracks"]
     if family in ("ogg-music", "ogg-voice"):
-        return streams.get("0", {}).get("bytes") == 2 * facts["channels"] * facts["samples"] and len(streams) == 1
+        samples = facts.get("samples")
+        channels = facts.get("channels")
+        if samples is None or samples < 0 or not channels:
+            return False
+        return streams.get("0", {}).get("bytes") == 2 * channels * samples and len(streams) == 1
     return len(streams) == 1
 
 
@@ -795,13 +825,14 @@ def read_tga(data: bytes, _ctx: Context, row: dict) -> Reading:
 
 def read_jpeg(data: bytes, ctx: Context, row: dict) -> Reading:
     reading = read_with_decoder(media.walk_jpeg, "jpeg", "tools/media_readers.py:walk_jpeg")(data, ctx, row)
-    agreed = reading.facts.get("decoder") == "agrees"
     facts = reading.facts
-    walked = "components" in facts
+    if "components" not in facts:
+        return reading
+    agreed = facts.get("decoder") == "agrees"
     metadata = found_metadata(WHOLE_FILE, WHOLE_FILE, format="jpeg", width=facts.get("width"), height=facts.get("height"),
-                              alpha="none" if walked else None, channels=facts.get("components"),
+                              alpha="none", channels=facts.get("components"),
                               details={"precision": facts.get("precision"),
-                                       "process": JPEG_PROCESSES.get(facts.get("frameMarker"), "other") if walked else None,
+                                       "process": JPEG_PROCESSES.get(facts.get("frameMarker"), "other"),
                                        "decoder": facts.get("decoder")})
     reading.items.append(asset_item("image", "jpeg", PurePosixPath(row["path"]).name, offset=0, length=len(data),
                                     sha=cc.sha256(data), status=DECODED if agreed else REFERENCED,
@@ -837,15 +868,25 @@ def read_byte_sprite(data: bytes, _ctx: Context, row: dict) -> Reading:
         reading.account.add(bytes_read, len(data) - bytes_read, REFERENCED, "byte-sprite/trailing-bytes")
     reading.facts = {"frameBytes": DIAL_FRAME, "wholeFrames": whole_frames, "framesLoaded": loaded_frames,
                      "stoppingFrame": stopping_frame, "bytesRead": bytes_read}
-    metadata = found_metadata(WHOLE_FILE, WHOLE_FILE, format="one-byte indices", width=16, height=16, channels=1,
-                              frames=loaded_frames,
+    if bytes_read == len(data):
+        status = DECODED
+    elif bytes_read == 0:
+        status = REFERENCED
+    else:
+        status = PARTIAL
+    has_frame = whole_frames > 0
+    metadata = found_metadata(WHOLE_FILE, WHOLE_FILE,
+                              format="one-byte indices" if has_frame else None,
+                              width=16 if has_frame else None, height=16 if has_frame else None,
+                              channels=1 if has_frame else None, frames=loaded_frames if has_frame else None,
                               details={"frameBytes": DIAL_FRAME, "framesLoaded": loaded_frames,
                                        "stoppingFrame": stopping_frame, "maxFrames": DIAL_MAX_FRAMES,
                                        "transparencyKey": DIAL_TRANSPARENCY_KEY,
                                        "wholeFramesByLength": whole_frames})
-    status = DECODED if bytes_read == len(data) and bytes_read > 0 else PARTIAL
     reading.items.append(asset_item("image", "byte-sprite", PurePosixPath(row["path"]).name, offset=0, length=len(data),
-                                    sha=cc.sha256(data), status=status, width=16, height=16, metadata=metadata))
+                                    sha=cc.sha256(data), status=status,
+                                    width=16 if has_frame else None, height=16 if has_frame else None,
+                                    metadata=metadata))
     return reading
 
 
@@ -1327,15 +1368,25 @@ def decode_media(path: Path, decoder: str) -> dict:
     except (OSError, subprocess.SubprocessError) as error:
         return {"clean": False, "streams": {}, "sha256": None, "error": type(error).__name__}
     streams: dict[str, dict] = {}
+    parse_error = False
     for line in run.stdout.splitlines():
-        if line.startswith(b"#"):
+        if not line.strip() or line.startswith(b"#"):
             continue
         fields = [field.strip() for field in line.split(b",")]
-        stream = streams.setdefault(fields[0].decode("ascii"), {"frames": 0, "bytes": 0})
+        if len(fields) < 5:
+            parse_error = True
+            continue
+        try:
+            stream_id = fields[0].decode("ascii")
+            nbytes = int(fields[4])
+        except (UnicodeDecodeError, ValueError):
+            parse_error = True
+            continue
+        stream = streams.setdefault(stream_id, {"frames": 0, "bytes": 0})
         stream["frames"] += 1
-        stream["bytes"] += int(fields[4])
-    return {"clean": run.returncode == 0 and not run.stderr, "streams": streams,
-            "sha256": hashlib.sha256(run.stdout).hexdigest(), "error": None}
+        stream["bytes"] += nbytes
+    return {"clean": run.returncode == 0 and not run.stderr and not parse_error, "streams": streams,
+            "sha256": hashlib.sha256(run.stdout).hexdigest(), "error": "malformed framecrc line" if parse_error else None}
 
 
 def decode_all_media(game: Path, files: list[dict], decoder: str, jobs: int) -> dict:
@@ -1351,17 +1402,23 @@ def shipped_scripts(game: Path, unread: dict[str, str]):
     worlds this reader (tools/world_resources_encode.py, with its member and size limits) cannot read goes into unread,
     its install path mapped to the reason, instead of stopping the run; read_mission_script then judges no level
     folder's source."""
-    for _level, path in wre.level_archives(game).items():
+    try:
+        archives = wre.level_archives(game)
+    except wre.EncodeError:
+        return
+    for _level, path in archives.items():
         try:
             raw = b"".join(wre.inflate(wre.read_members(wre.read_retail(path))))
             if not any(tag == "WRES" for tag, _at, _size in wre.chunks(raw)):
                 continue
             worlds = wre.level_worlds(raw)
+            if "realLevel" not in worlds:
+                raise wre.EncodeError("WRES/WRLD lacks WDAT")
             for tag, body in sorted(worlds["bodies"].items()):
                 folder = worlds["realLevel"] if tag == "RLWD" else worlds["baseLevel"]
                 for record in wre.read_world_model(body)["scripts"]:
                     yield folder, record
-        except (wre.EncodeError, ValueError, struct.error) as error:
+        except (wre.EncodeError, ValueError, KeyError, OSError, struct.error) as error:
             unread[path.relative_to(game).as_posix()] = f"{type(error).__name__}: {error}"
 
 
@@ -1516,12 +1573,8 @@ def join_physics(catalog: dict, ctx: Context, incoming: dict[str, set[str]]) -> 
     assets = catalog["assets"]
     particles: dict[str, str] = {}
     for asset in assets:
-        if asset["type"] == "effect":
-            key = psw.fold(asset["name"])
-            if asset["source"]["container"].casefold() == "data/particlesets/mainset.par":
-                particles[key] = asset["id"]
-            else:
-                particles.setdefault(key, asset["id"])
+        if asset["type"] == "effect" and asset["source"]["container"].casefold() == "data/particlesets/mainset.par":
+            particles.setdefault(psw.fold(asset["name"]), asset["id"])
     sounds: dict[bytes, list[str]] = collections.defaultdict(list)
     for asset in assets:
         if asset["type"] == "sound-effect":
@@ -1529,7 +1582,9 @@ def join_physics(catalog: dict, ctx: Context, incoming: dict[str, set[str]]) -> 
     icons: dict[str, list[str]] = collections.defaultdict(list)
     for asset in assets:
         if asset["type"] == "texture-descriptor":
-            icons[cc.fold(asset["name"])].append(asset["id"])
+            td = asset.get("textureDescriptor") or {}
+            if td.get("status") == "parsed" and td.get("levels") == -1:
+                icons[cc.fold(asset["name"])].append(asset["id"])
     outcome: collections.Counter = collections.Counter()
     unresolved: dict[str, list[str]] = collections.defaultdict(list)
 
@@ -2057,10 +2112,13 @@ def media_proofs(ctx: Context, rows: list[dict]) -> None:
 
 
 def build_inventory(game: Path, decomp: Path | None = None, *, decoder: str | None = None, jobs: int = 8) -> dict:
+    if jobs < 1:
+        raise AccountError("--jobs must be at least 1")
     catalog = cc.build_catalog(game, decomp)
     media_results = decode_all_media(game, catalog["files"], decoder, jobs) if decoder else {}
     unread: dict[str, str] = {}
-    ctx = Context(game, media_results=media_results, msl_verdicts=judge_mission_scripts(game, unread), msl_unread=unread)
+    ctx = Context(game, media_results=media_results, msl_verdicts=judge_mission_scripts(game, unread),
+                  msl_unread=unread, files=catalog["files"])
     ctx.proofs[MSL_UNREAD] = len(unread)  # recorded even when 0: the gate requires it to be 0
     rows, found = [], []
     for row in catalog["files"]:
@@ -2115,14 +2173,14 @@ def write_outputs(out: Path, game: Path, inventory: dict, *, decomp: Path | None
                 "itemCount": len(items), "assetMetadataCount": len(inventory["assets"]),
                 "boundary": "retail-derived metadata including names, sizes and hashes; no retail payload bytes; "
                             "never commit"}
-    outputs = {"manifest.json": json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-               "coverage.json": json.dumps(coverage, indent=2, sort_keys=True) + "\n",
-               "files.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True) + "\n" for row in rows),
-               "items.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True) + "\n" for row in items),
-               "asset-metadata.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True) + "\n"
+    outputs = {"manifest.json": json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
+               "coverage.json": json.dumps(coverage, indent=2, sort_keys=True, allow_nan=False) + "\n",
+               "files.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True, allow_nan=False) + "\n" for row in rows),
+               "items.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True, allow_nan=False) + "\n" for row in items),
+               "asset-metadata.jsonl": "".join(json.dumps({**row, GENERATED_MARKER: True}, sort_keys=True, allow_nan=False) + "\n"
                                                for row in inventory["assets"]),
                "records.jsonl": "".join(json.dumps({"id": asset["id"], "type": asset["type"], "source": asset["source"],
-                                                    "sha256": asset["sha256"], GENERATED_MARKER: True}, sort_keys=True) + "\n"
+                                                    "sha256": asset["sha256"], GENERATED_MARKER: True}, sort_keys=True, allow_nan=False) + "\n"
                                         for asset in inventory["catalog"]["assets"])}
     written = []
     protected = [game] + ([decomp] if decomp is not None else [])
@@ -2176,6 +2234,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.game:
         parser.error("--game (or BEA_GAME) is required")
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    if not args.no_media_decoder and args.media_decoder is not None and not str(args.media_decoder).strip():
+        parser.error("--media-decoder must be a non-empty path (or pass --no-media-decoder)")
     game = Path(os.path.abspath(args.game))
     out = Path(os.path.abspath(args.out))
     decomp = Path(os.path.abspath(args.decomp)) if args.decomp else None

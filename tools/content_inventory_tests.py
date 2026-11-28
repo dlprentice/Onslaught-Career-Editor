@@ -1037,11 +1037,8 @@ class MetadataGateTests(unittest.TestCase):
 
     def test_every_row_is_read_again_and_agrees(self):
         ids = {row["id"] for row in self.rows}
-        # The imposter atlas's catalogue record lies on the flatly framed IMPS the walk refuses: a records-check
-        # failure of this authored install, not a metadata one.
         about_rows = [line for line in self.report.failures
-                      if (line.split(": ")[0] in ids or line.startswith("asset-metadata.jsonl"))
-                      and not line.endswith("it lies on bytes the account calls unknown")]
+                      if line.split(": ")[0] in ids or line.startswith("asset-metadata.jsonl")]
         self.assertEqual(about_rows, [])
         counts = self.report.counts
         self.assertEqual(counts["metadata rows whose every field equals the gate's reading"]
@@ -1701,6 +1698,27 @@ class BoundaryTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 rows = [json.loads(line) for line in text.splitlines()] if path.suffix == ".jsonl" else [json.loads(text)]
                 self.assertTrue(all(row[inv.GENERATED_MARKER] for row in rows), path.name)
+
+    def test_symlink_game_root_decoder_none_and_byte_sprite_edges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real"
+            real_game.mkdir()
+            link_game = root / "link"
+            link_game.symlink_to(real_game, target_is_directory=True)
+            with self.assertRaises(gate.WalkError):
+                gate.walk_folder(link_game)
+        self.assertFalse(inv.decoder_agrees({"clean": True, "streams": {"0": {"bytes": 0}}}, {"channels": 1, "samples": None}, "ogg-voice"))
+        self.assertFalse(inv.decoder_agrees({"clean": True, "streams": {"0": {"bytes": 0}}}, {"channels": 1, "samples": -1}, "ogg-voice"))
+        empty_reading = inv.read_byte_sprite(b"", None, {"path": "data/Dial.raw"})
+        self.assertEqual((empty_reading.items[0]["status"], empty_reading.items[0]["width"], empty_reading.items[0]["metadata"]["fields"]["format"]),
+                         (inv.DECODED, None, None))
+        short_reading = inv.read_byte_sprite(b"\x00" * 10, None, {"path": "data/Dial.raw"})
+        self.assertEqual((short_reading.items[0]["status"], short_reading.items[0]["width"], short_reading.items[0]["metadata"]["fields"]["format"]),
+                         (inv.REFERENCED, None, None))
+        bad_jpg_reading = inv.read_jpeg(b"not-a-jpeg", None, {"path": "Manuals/Images/bad.jpg"})
+        self.assertEqual(bad_jpg_reading.items, [])
+        self.assertTrue(bad_jpg_reading.problems)
 
 
 if __name__ == "__main__":
