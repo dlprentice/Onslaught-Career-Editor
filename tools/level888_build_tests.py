@@ -363,6 +363,19 @@ class MeshTests(unittest.TestCase):
         self.assertEqual(names, probe["first_texture_names"])
         self.assertEqual(names, lvl.texture_names(stream))
 
+    def test_multiframe_texb_reads_name_from_end(self) -> None:
+        import aya_archive_inventory as inventory
+        texb = bytes(40) + b"meshtex\\anim.tga".ljust(128, b"\0")
+        msht = b"MSHT" + struct.pack("<I", len(texb) + 8) + b"TEXB" + struct.pack("<I", len(texb)) + texb
+        header = bytearray(372)
+        struct.pack_into("<I", header, 4, 1)
+        cmst = b"CMST" + struct.pack("<I", 36) + bytes(36)
+        stream = b"CMSH" + struct.pack("<I", 372) + bytes(header) + cmst + msht
+        self.assertEqual(["meshtex\\anim.tga"], lvl.texture_names(stream))
+        probe = inventory._probe_importer_mesh_body(stream, profile="pc")
+        self.assertTrue(probe["plausible"], probe)
+        self.assertEqual(["meshtex\\anim.tga"], probe["first_texture_names"])
+
     def test_a_stream_that_is_not_a_cmsh_texture_list_is_refused(self) -> None:
         good = cmsh_stream("m.msh", ["meshtex\\a.tga", "meshtex\\b.tga"])
         broken = {
@@ -845,7 +858,7 @@ class CommandLineTests(FolderTest):
         text = result.stdout.decode()
         self.assertIn("staged CE mod 'flagship-duel'", text)
         self.assertIn("mods=flagship-duel", text)
-        for words in ("replaces data/default physics.dat", "refuses mods on Windows", "replays", "network sessions"):
+        for words in ("replaces data/default physics.dat", "loads mods on Linux and Windows", "replays", "network sessions"):
             self.assertIn(words, text.replace("The mod replaces", "replaces"))
         mod = out / "flagship-duel"
         self.assertEqual(["data", "mod.json"], sorted(p.name for p in mod.iterdir()))

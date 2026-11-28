@@ -259,6 +259,8 @@ def _open_image(image):
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except FileNotFoundError as error:
         raise Ps2DiscError(f"no image file at {path}") from error
+    except OSError as error:
+        raise Ps2DiscError(f"cannot open image at {path}: {error.strerror or error}") from error
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise Ps2DiscError(f"the image at {path} is not a regular file")

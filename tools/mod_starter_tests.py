@@ -417,6 +417,46 @@ sys.exit(0)
             with self.assertRaises(mod_starter.ModStarterError):
                 mod_starter.validate_with_bea(mock_bad_marker, out / "ce-example-starter", "ce-example-starter")
 
+            # --validate-only validates an already-staged mod directory in place without refusing "already contains".
+            val_buf = io.StringIO()
+            with redirect_stdout(val_buf):
+                rc_val = mod_starter.main(
+                    [
+                        "--out", str(out),
+                        "--id", "ce-example-starter",
+                        "--validate-only",
+                        "--validate-with", str(mock_ok),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(0, rc_val)
+            self.assertTrue(json.loads(val_buf.getvalue())["validation"]["ok"])
+
+            # Duplicate target paths across CLI flags are rejected.
+            dup_file = root / "dup.wrd"
+            dup_file.write_bytes(b"\x32\x00" + bytes(30))
+            dup_err = io.StringIO()
+            with redirect_stderr(dup_err):
+                rc_dup = mod_starter.main(
+                    [
+                        "--out", str(root / "dup-stage"),
+                        "--id", "dup-mod",
+                        "--payload", f"data/worlds/world100.wrd={dup_file}",
+                        "--world-level", "100",
+                        "--world-fixture",
+                    ]
+                )
+            self.assertEqual(2, rc_dup)
+
+            # Mixed-case world path still enforces the 4 MiB world cap.
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "4194304"):
+                mod_starter.scaffold_mod(
+                    root / "big-world",
+                    "big-world",
+                    {"data/Worlds/World100.wrd": b"\x00" * (mod_starter.MAX_WORLD_BYTES + 1)},
+                    name="Big World",
+                )
+
     def test_discover_bea_runtime_libs_requires_dxvk_present(self):
         from unittest import mock
         clean_env = {k: v for k, v in os.environ.items() if k != "BEA_PORT_DATA"}

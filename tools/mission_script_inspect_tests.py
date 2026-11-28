@@ -197,7 +197,7 @@ class HeldSourceTests(unittest.TestCase):
         directory.symlink_to(self.root)
         fifo = self.root / "fifo"
         os.mkfifo(fifo)
-        for path in (link, directory/self.path.name, fifo):
+        for path in (link, directory / self.path.name, directory / ".." / self.path.name, fifo):
             with self.subTest(path=path), self.assertRaises((OSError, ms.InspectionError)):
                 ms.inspect_file(path, **self.kwargs)
 

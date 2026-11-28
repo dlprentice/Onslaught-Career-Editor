@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import tempfile
 from collections import Counter
@@ -46,7 +47,7 @@ def build_manifest(
     video_root: Path,
     files: list[Path] | None = None,
 ) -> dict[str, object]:
-    files = sorted(video_root.rglob("*.vid")) if files is None else files
+    files = sorted(video_root.rglob("*.vid", case_sensitive=False)) if files is None else files
     records: list[dict[str, object]] = []
     family_counts: Counter[str] = Counter()
     briefing_episode_counts: Counter[str] = Counter()
@@ -57,7 +58,8 @@ def build_manifest(
         relative_path = path.relative_to(video_root).as_posix()
         family, sequence_id = classify_family(relative_path)
         size = path.stat().st_size
-        magic = path.read_bytes()[:4].decode("ascii", errors="replace")
+        with path.open("rb") as f:
+            magic = f.read(4).decode("ascii", errors="replace")
         sha256 = sha256_path(path)
 
         family_counts[family] += 1
@@ -120,9 +122,14 @@ def write_tsv(output: SecuredOutputRoot, path: Path, manifest: dict[str, object]
 
 
 def write_manifest_outputs(video_root: Path, out_dir: Path) -> tuple[Path, Path, Path]:
-    video_root = video_root.resolve(strict=True)
-    out_dir = out_dir.resolve()
-    video_files = sorted(path.resolve(strict=True) for path in video_root.rglob("*.vid"))
+    video_root = Path(os.path.abspath(video_root))
+    if not video_root.is_dir():
+        raise FileNotFoundError(video_root)
+    out_dir = Path(os.path.abspath(out_dir))
+    video_files = sorted(
+        Path(os.path.abspath(path))
+        for path in video_root.rglob("*.vid", case_sensitive=False)
+    )
     json_path = out_dir / "manifest.json"
     tsv_path = out_dir / "manifest.tsv"
     summary_path = out_dir / "summary.json"

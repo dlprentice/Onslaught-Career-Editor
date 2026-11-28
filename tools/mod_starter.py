@@ -50,7 +50,7 @@ TEXT_LIMITS = {
     "description": (0, 1024),
 }
 VERSION_RE = re.compile(r"^[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}$")
-WORLD_PATH_RE = re.compile(r"^data/worlds/world([0-9]{3})\.wrd$")
+WORLD_PATH_RE = re.compile(r"^data/worlds/world([0-9]{3})\.wrd$", re.IGNORECASE)
 ARCHIVE_LEVEL_RE = re.compile(r"^data/resources/([0-9]{3})_res_pc\.aya$", re.IGNORECASE)
 SHORT_NAME_RE = re.compile(r"~[0-9]")
 
@@ -58,6 +58,7 @@ MAX_PATH_CHARS = 240
 MAX_PATH_COMPONENTS = 12
 MAX_COMPONENT_CHARS = 128
 MAX_FILE_BYTES = 64 << 20
+MAX_TOTAL_BYTES = 1 << 30
 MAX_WORLD_BYTES = 4 << 20
 MAX_FILES_PER_MOD = 4096
 MAX_MANIFEST_BYTES = 256 << 10
@@ -224,6 +225,7 @@ def build_manifest(
     seen_folded: dict[str, str] = {}
     seen_dirs: dict[str, str] = {}
     entries = []
+    total_bytes = 0
     for rel_path in sorted(files):
         check_mod_path(rel_path)
         parts = rel_path.split("/")
@@ -256,6 +258,9 @@ def build_manifest(
         limit = MAX_WORLD_BYTES if WORLD_PATH_RE.fullmatch(rel_path) else MAX_FILE_BYTES
         if not 0 < len(raw) <= limit:
             raise ModStarterError(f"{rel_path}: size must be 1 to {limit} bytes (got {len(raw)})")
+        total_bytes += len(raw)
+        if total_bytes > MAX_TOTAL_BYTES:
+            raise ModStarterError(f"total mod payload exceeds {MAX_TOTAL_BYTES} bytes (1 GiB)")
         entries.append(
             {
                 "path": rel_path,
@@ -869,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--payload", action="append", default=[], help="Explicit <data/rel/path>=<local_file> entry (repeatable).")
 
     parser.add_argument("--validate-with", type=Path, default=None, help="Path to Onslaught CE `bea` executable to run `--check-mods <id>`.")
+    parser.add_argument("--validate-only", action="store_true", help="Validate an existing mod folder at <out>/<id>/ with --validate-with without scaffolding.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     return parser
 
@@ -896,10 +902,43 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  [{row['kind']:7s}] ({row['mode']:14s}) {row['path']}")
             return 0
 
+        if args.validate_only:
+            if args.out is None or args.validate_with is None:
+                raise ModStarterError("--validate-only requires both --out <dir> and --validate-with <bea>")
+            if args.payload or args.target or args.world_level is not None or args.payload_file is not None or args.synthetic_fixture:
+                raise ModStarterError("--validate-only cannot be combined with scaffolding flags (--payload, --target, --world-level, --payload-file, --synthetic-fixture)")
+            check_mod_id(args.mod_id)
+            mod_root = Path(os.path.abspath(args.out)) / args.mod_id
+            if mod_root.is_symlink() or not mod_root.is_dir() or not (mod_root / "mod.json").is_file():
+                raise ModStarterError(f"existing mod folder not found at {mod_root}")
+            validation = validate_with_bea(
+                args.validate_with,
+                mod_root,
+                args.mod_id,
+                game_dir=args.game_dir,
+            )
+            summary = {"id": args.mod_id, "root": str(mod_root), "validation": validation}
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                print(f"Validated with bea --check-mods {args.mod_id}: 1 passed, 0 refused")
+            return 0
+
         if args.out is None:
             raise ModStarterError("pass --out <dir> to scaffold a mod, or --catalog <path> --list-targets")
 
         files: dict[str, bytes] = {}
+        seen_targets: dict[str, str] = {}
+
+        def add_target(rel_path: str, payload: bytes) -> None:
+            folded = rel_path.casefold()
+            if folded in seen_targets:
+                raise ModStarterError(
+                    f"duplicate target path specified: {seen_targets[folded]!r} and {rel_path!r}"
+                )
+            seen_targets[folded] = rel_path
+            files[rel_path] = payload
+
         protected: list[Path] = []
         if args.game_dir is not None:
             protected.append(args.game_dir)
@@ -907,7 +946,7 @@ def main(argv: list[str] | None = None) -> int:
         for spec in args.payload:
             rel_path, local_path = _parse_payload_arg(spec)
             limit = MAX_WORLD_BYTES if WORLD_PATH_RE.fullmatch(rel_path) else MAX_FILE_BYTES
-            files[rel_path] = read_regular_bounded(local_path, limit)
+            add_target(rel_path, read_regular_bounded(local_path, limit))
 
         used_synthetic_fixture = False
         if args.synthetic_fixture and args.world_level is None:
@@ -918,12 +957,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ModStarterError(f"--world-level must be 0..999, got {args.world_level}")
             wrd_path = f"data/worlds/world{args.world_level:03d}.wrd"
             if args.payload_file is not None:
-                files[wrd_path] = read_regular_bounded(args.payload_file, MAX_WORLD_BYTES)
+                add_target(wrd_path, read_regular_bounded(args.payload_file, MAX_WORLD_BYTES))
             elif args.synthetic_fixture:
-                files[wrd_path] = make_world_fixture_bytes(args.world_level, args.mod_id)
+                add_target(wrd_path, make_world_fixture_bytes(args.world_level, args.mod_id))
                 used_synthetic_fixture = True
             elif args.game_dir is not None:
-                files[wrd_path] = extract_wres_from_level_archive(args.game_dir, args.world_level)
+                add_target(wrd_path, extract_wres_from_level_archive(args.game_dir, args.world_level))
             else:
                 raise ModStarterError(
                     "--world-level requires --game-dir <path> to extract a real playable RLWD world "
@@ -936,12 +975,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ModStarterError(f"--target {target!r} requires --game-dir")
             canonical, resolved = resolve_game_file(args.game_dir, target.replace("\\", "/"))
             limit = MAX_WORLD_BYTES if WORLD_PATH_RE.fullmatch(canonical) else MAX_FILE_BYTES
-            files[canonical] = read_regular_bounded(resolved, limit)
+            add_target(canonical, read_regular_bounded(resolved, limit))
 
         if not files:
             if args.game_dir is not None:
                 canonical, resolved = pick_default_game_target(args.game_dir)
-                files[canonical] = read_regular_bounded(resolved, MAX_FILE_BYTES)
+                add_target(canonical, read_regular_bounded(resolved, MAX_FILE_BYTES))
             else:
                 raise ModStarterError(
                     "no payload specified: pass --game-dir (with optional --target), "

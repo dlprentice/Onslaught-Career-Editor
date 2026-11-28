@@ -410,9 +410,10 @@ def texture_names(stream: bytes) -> list[str]:
         if at + 16 > len(stream) or stream[at:at + 4] != b"MSHT" or stream[at + 8:at + 12] != b"TEXB":
             raise BuildError("a loose mesh file's texture list is not MSHT/TEXB records")
         msht, texb = struct.unpack_from("<I", stream, at + 4)[0], struct.unpack_from("<I", stream, at + 12)[0]
-        if msht != texb + 8 or texb < 148 or at + 8 + msht > len(stream):
+        if msht != texb + 8 or texb < 148 or (texb - 128) % 20 != 0 or at + 8 + msht > len(stream):
             raise BuildError("a loose mesh file's TEXB record has an unexpected size")
-        field = stream[at + 36:at + 164]
+        name_at = at + 16 + texb - 128
+        field = stream[name_at:name_at + 128]
         end = field.find(b"\0")
         if end <= 0 or any(not 0x20 <= byte < 0x7F for byte in field[:end]):
             raise BuildError("a loose mesh file names a texture that is not printable ASCII")
@@ -647,7 +648,13 @@ def build(install: Install, *, lives: int = DEFAULT_LIVES, ai_state: int | None 
     physics_bytes = original if FENRIR_FILELESS_MESH.lower() in inline else redirect_unit_mesh(original, FENRIR, FENRIR_FILELESS_MESH, FENRIR_MESH)
     physics = Physics(physics_bytes)
     units, meshes, textures, per_mesh = [], [], [], {}
-    disc = None if world_body is None else disc_world(world_body, headers.parse_worldheaders(install.read(WORLDHEADERS_PATH, LIMIT_SMALL)).by_world(LEVEL))
+    if world_body is None:
+        disc = None
+    else:
+        record = headers.parse_worldheaders(install.read(WORLDHEADERS_PATH, LIMIT_SMALL)).by_world(LEVEL)
+        if record is None:
+            raise BuildError(f"{WORLDHEADERS_PATH}: no worldheaders record for level {LEVEL}")
+        disc = disc_world(world_body, record)
     ships = (VENTURER, FENRIR) if disc is None else tuple(dict.fromkeys(t["definition"] for t in disc["things"] if t["kind"] == "unit"))
     for ship in ships:
         ship_units, ship_meshes = physics.closure(ship)
@@ -917,7 +924,7 @@ def cmd_build(args) -> int:
     print(f"  mod.json  sha256 {summary['manifestSha256']}")
     print(f"to use it: keep the folder in the CE user folder's mods folder and add mods={args.id} to ce.ini, then start the level with "
           f"-level 888 on the game's command line. The mod replaces data/default physics.dat, so it conflicts with another "
-          f"mod that does. CE refuses mods on Windows for now, and keeps them off in replays, recordings, probes, virtual clocks, "
+          f"mod that does. CE loads mods on Linux and Windows, and keeps them off in replays, recordings, probes, virtual clocks, "
           f"pilots and network sessions.")
     return 0
 
@@ -927,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("build", "gate", "closure"):
         p = sub.add_parser(name)
-        p.add_argument("--game", type=option, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ,
+        p.add_argument("--game", type=option, default=os.environ.get("BEA_GAME") or None, required=not os.environ.get("BEA_GAME"),
                        help="the game folder (or BEA_GAME)")
         p.add_argument("--strict-pins", action="store_true", help="refuse a file whose SHA-256 is not the one the recipe was checked against")
         if name != "closure":

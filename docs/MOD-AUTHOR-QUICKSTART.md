@@ -1,7 +1,7 @@
 # Mod Author Quickstart
 
 Status: active — mod-authoring guide for the Onslaught Modding & Content Toolkit
-Last updated: 2026-11-22
+Last updated: 2026-11-27
 Summary: end-to-end guide for discovering replaceable game targets with the JSON Content Catalogue, scaffolding a schema-1 Onslaught CE mod with `tools/mod_starter.py`, validating it against `bea --check-mods`, and extending engine behavior via Onslaught CE's `ce_hooks.h` v2.0.
 Evidence: SOURCE — verified against `tools/mod_starter.py`, `tools/mod_starter_tests.py`, `tools/world_mod_stage.py`, `tools/content_catalog.py`, and Onslaught CE's `mods.cpp` schema-1 loader contract.
 
@@ -77,13 +77,14 @@ For structured world-body edits (moving units, updating mission scripts, and byt
 
 ## 4. Validate Against Onslaught CE (`bea --check-mods`)
 
-Before launching the game, validate your mod directly with Onslaught CE's built binary. `mod_starter.py --validate-with` runs `bea --check-mods <mod-id>` in an isolated headless environment and requires exit status `0` and `result: 1 passed, 0 refused`:
+Before launching the game, validate your mod directly with Onslaught CE's built binary. `mod_starter.py --validate-with` runs `bea --check-mods <mod-id>` in an isolated headless environment and requires exit status `0` and `result: 1 passed, 0 refused`. Pass `--validate-only` to validate the folder created in Step 3 without re-scaffolding (or pass `--validate-with` during Step 3 to scaffold and validate in one command):
 
 ```bash
 python3 -B tools/mod_starter.py \
   --out local-data/starter-mods \
   --id ce-example-starter \
   --game-dir /path/to/game \
+  --validate-only \
   --validate-with /path/to/onslaught-ce/bea
 ```
 

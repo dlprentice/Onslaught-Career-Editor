@@ -204,6 +204,7 @@ class ReadTests(Workspace):
 
     def test_a_missing_member_is_refused(self) -> None:
         self.refused(self.write(Image().bytes), "has no member", "\\data\\Resources\\999_res_PS2.aya")
+        self.refused(self.dir, "not a regular file")
 
     def test_the_index_listing_reads_one_pass_of_a_zip(self) -> None:
         listed = disc.read_package(self.zipped(Image().bytes))

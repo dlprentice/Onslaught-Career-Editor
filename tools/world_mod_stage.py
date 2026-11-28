@@ -85,6 +85,7 @@ AYAD_GUARDS = (344, 372, 316, 5084, 92)
 WORLD_BODY_VERSIONS = range(43, 51)
 DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
                          | {f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "0123456789"})
+SHORT_NAME_RE = re.compile(r"~[0-9]")
 
 
 class ModStageError(ValueError):
@@ -123,6 +124,8 @@ def check_identity(mod_id: str, name: str, version: str, author: str = "", descr
                    ce_min: str | None = None, ce_max: str | None = None) -> None:
     if not isinstance(mod_id, str) or not ID_RE.fullmatch(mod_id):
         raise ModStageError("a mod id is 1 to 48 lowercase letters, digits, '-' or '_' (it is also the folder's name)")
+    if mod_id.upper() in DEVICE_NAMES:
+        raise ModStageError(f"mod id {mod_id!r} is a reserved Windows device name")
     _text("name", name)
     _text("version", version)
     _text("author", author)
@@ -189,6 +192,8 @@ def path_problem(path: str) -> str | None:
             return "a character that is not allowed in a path (\\ : * ? \" < > | or a control or non-ASCII byte)"
         if part[0] == " " or part[-1] in " .":
             return "a component that starts with a space or ends with a space or a dot"
+        if SHORT_NAME_RE.search(part):
+            return "a Windows 8.3 short-name pattern (~0 to ~9)"
         if part.split(".", 1)[0].rstrip(" ").upper() in DEVICE_NAMES:
             return "a Windows device name"
         count += 1
@@ -386,9 +391,9 @@ def game_has_file(game: Path, rel: str) -> bool:
             return False
         for entry in matches:
             if len(parts) == 1:
-                if entry.is_file():
+                if entry.is_file(follow_symlinks=False):
                     return True
-            elif entry.is_dir() and walk(Path(entry.path), parts[1:]):
+            elif entry.is_dir(follow_symlinks=False) and walk(Path(entry.path), parts[1:]):
                 return True
         return False
 
@@ -441,15 +446,34 @@ def build_files_manifest(mod_id: str, name: str, version: str, files: dict[str, 
     if not all(isinstance(path, str) for path in files):
         raise ModStageError("a file's path is text")
     seen: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     entries, total = [], 0
     for path in sorted(files):
         data = files[path]
         _kind, problem = file_kind(path, data, game_has)
         if problem:
             raise ModStageError(problem)
-        if path.lower() in seen:
-            raise ModStageError(f"{path}: listed twice (also {seen[path.lower()]}; the loader compares paths without regard to case)")
-        seen[path.lower()] = path
+        folded = path.lower()
+        if folded in seen:
+            raise ModStageError(f"{path}: listed twice (also {seen[folded]}; the loader compares paths without regard to case)")
+        if folded in seen_dirs:
+            raise ModStageError(
+                f"{path}: file collides with directory prefix {seen_dirs[folded]!r} (case-insensitive)"
+            )
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            prefix = "/".join(parts[:depth])
+            folded_dir = prefix.lower()
+            if folded_dir in seen:
+                raise ModStageError(
+                    f"{path}: directory prefix {prefix!r} collides with file {seen[folded_dir]!r} (case-insensitive)"
+                )
+            if folded_dir in seen_dirs and seen_dirs[folded_dir] != prefix:
+                raise ModStageError(
+                    f"{path}: directory prefix {prefix!r} collides with {seen_dirs[folded_dir]!r} (case-insensitive)"
+                )
+            seen_dirs[folded_dir] = prefix
+        seen[folded] = path
         total += len(data)
         if total > MAX_TOTAL_BYTES:
             raise ModStageError("a mod holds more than 1 GiB")

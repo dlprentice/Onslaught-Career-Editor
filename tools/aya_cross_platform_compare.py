@@ -18,6 +18,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import struct
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -61,7 +62,7 @@ def u32(data: bytes, offset: int) -> int:
 
 
 def resource_id(name: str, suffix: str) -> str:
-    folded = Path(name).name.casefold()
+    folded = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
     if not folded.endswith(suffix):
         raise ValueError("unexpected resource suffix")
     return folded[: -len(suffix)]
@@ -457,8 +458,12 @@ def build(
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Build a deterministic comparison from one PC root and one Xbox ZIP."""
 
-    pc_root = pc_root.resolve(strict=True)
-    xbox_zip = xbox_zip.resolve(strict=True)
+    pc_root = Path(os.path.abspath(pc_root))
+    if not pc_root.is_dir():
+        raise FileNotFoundError(pc_root)
+    xbox_zip = Path(os.path.abspath(xbox_zip))
+    if not xbox_zip.is_file():
+        raise FileNotFoundError(xbox_zip)
     pc: dict[str, Path] = {}
     for path in pc_root.glob("*_res_PC.aya"):
         key = resource_id(path.name, "_res_pc.aya")
@@ -858,9 +863,9 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(
             "prefix must contain only lowercase ASCII letters, digits, and hyphens"
         )
-    pc_root = args.pc_root.resolve(strict=True)
-    xbox_zip = args.xbox_zip.resolve(strict=True)
-    output_root = args.output_root.resolve()
+    pc_root = Path(os.path.abspath(args.pc_root))
+    xbox_zip = Path(os.path.abspath(args.xbox_zip))
+    output_root = Path(os.path.abspath(args.output_root))
     result, geometry = build(pc_root, xbox_zip)
     validate_expectations(
         result,

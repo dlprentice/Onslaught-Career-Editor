@@ -454,6 +454,23 @@ class StageTests(ImportCase):
         self.assertEqual("BEA_USER_DIR='" + str(fresh).replace("'", "'\"'\"'") + "' onslaught-ce -level 888", plan["launch"], "quoted for a shell, whatever the folder's name")
         self.assertFalse(self.real.exists(), "the player's own folder is never made or touched")
 
+    def test_check_mod_folder_refuses_symlinks_and_oversized_ce_ini(self) -> None:
+        bad_mod = self.root / "symlink-mod"
+        shutil.copytree(self.mod, bad_mod)
+        (bad_mod / "extra-link").symlink_to(self.ini)
+        with self.assertRaisesRegex(imp.ImportFailure, "plain file|symlink"):
+            imp.check_mod_folder(bad_mod)
+        (bad_mod / "extra-link").unlink()
+        manifest_copy = self.root / "external-mod.json"
+        manifest_copy.write_bytes((bad_mod / "mod.json").read_bytes())
+        (bad_mod / "mod.json").unlink()
+        (bad_mod / "mod.json").symlink_to(manifest_copy)
+        with self.assertRaisesRegex(imp.ImportFailure, "plain file|symlink"):
+            imp.check_mod_folder(bad_mod)
+        self.ini.write_bytes(b"a=1\n" * (300_000))
+        with self.assertRaisesRegex(imp.ImportFailure, "larger than 1048576"):
+            self.stage(dry_run=True)
+
     def test_a_dry_run_makes_no_folder_at_all(self) -> None:
         fresh = self.root / "fresh"
         plan = imp.stage(self.mod, fresh, dry_run=True, clock=self.clock, env=self.env)

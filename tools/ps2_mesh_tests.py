@@ -393,6 +393,23 @@ class RefusalTests(unittest.TestCase):
         with self.assertRaisesRegex(pm.Ps2MeshError, "rigid"):
             pm.pc_parts(bytes(broken))
 
+    def test_pc_parts_refuses_empty_pmvb_and_misaligned_buffers(self):
+        empty_pmvb = chunk(b"CMSH", bytes(372)) + chunk(b"MESP", chunk(b"PMVB", b""))
+        with self.assertRaisesRegex(pm.Ps2MeshError, "CMVB"):
+            pm.pc_parts(empty_pmvb)
+        out = pm.convert(stream([mesp([mmpv(quad_records())])]), NAMES)
+        ibuf_at = out.index(b"IBUF")
+        odd_ibuf = out[:ibuf_at + 4] + struct.pack("<I", 3) + bytes(3) + out[ibuf_at + 8 + struct.unpack_from("<I", out, ibuf_at + 4)[0]:]
+        # Re-frame MESP and PMVB sizes for odd IBUF
+        part = chunk(b"MESP", chunk(b"PMVB", chunk(b"CMVB", pm.cmvb(1)) + chunk(b"MMPT", bytes(24))
+                                    + chunk(b"IBUF", bytes(3)) + chunk(b"VBUF", bytes(36)) + chunk(b"TEXR", bytes(24))))
+        with self.assertRaisesRegex(pm.Ps2MeshError, "IBUF"):
+            pm.pc_parts(chunk(b"CMSH", bytes(372)) + part)
+        bad_vbuf = chunk(b"MESP", chunk(b"PMVB", chunk(b"CMVB", pm.cmvb(1)) + chunk(b"MMPT", bytes(24))
+                                        + chunk(b"IBUF", bytes(6)) + chunk(b"VBUF", bytes(35)) + chunk(b"TEXR", bytes(24))))
+        with self.assertRaisesRegex(pm.Ps2MeshError, "VBUF"):
+            pm.pc_parts(chunk(b"CMSH", bytes(372)) + bad_vbuf)
+
 
 class ArchiveTests(unittest.TestCase):
     def member(self, names=("alpha.tga", "beta.tga"), mesh_name=b"fenrir-test.msh"):

@@ -2014,7 +2014,7 @@ class ShippedMeshCorpusCensus(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.meshes = {}
-        for path in sorted(SHIPPED_MESHES.glob("*.msh.aya")):
+        for path in sorted(SHIPPED_MESHES.glob("*.msh.aya", case_sensitive=False)):
             cls.meshes[path.stem] = preview.parse_cmsh_stream(
                 preview.inflate_aya(path.read_bytes())
             )
@@ -2285,7 +2285,7 @@ class NestedAndEmbeddedCorpusCensus(unittest.TestCase):
         cls.shapes: collections.Counter = collections.Counter()
         cls.locate: collections.Counter = collections.Counter()
 
-        for path in sorted(SHIPPED_MESHES.glob("*.msh.aya")):
+        for path in sorted(SHIPPED_MESHES.glob("*.msh.aya", case_sensitive=False)):
             data = preview.inflate_aya(path.read_bytes())
             cls.locate["loose signature hits"] += len(_scan_cmsh(data))
             cls.streams["loose"].append((path.name, "file", data))
@@ -2296,7 +2296,7 @@ class NestedAndEmbeddedCorpusCensus(unittest.TestCase):
 
         archives = sorted(
             candidate
-            for candidate in SHIPPED_RESOURCES.glob("*_res_PC.aya")
+            for candidate in SHIPPED_RESOURCES.glob("*_res_PC.aya", case_sensitive=False)
             if candidate.stem.split("_")[0].isdigit()
         )
         cls.locate["level archives"] = len(archives)

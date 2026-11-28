@@ -270,8 +270,10 @@ def inspect_file(path: Path, *, source_sha256: str, record_sha256: str, offset=0
         raise TypeError("Limits required")
     if not all(isinstance(value,str) and SHA.fullmatch(value) for value in (source_sha256,record_sha256)):
         raise InspectionError("explicit-source-and-record-sha256-required")
-    if not hasattr(os, "O_NOFOLLOW"):
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY", "O_CLOEXEC", "O_NONBLOCK")):
         raise InspectionError("descriptor-safe-file-reading-unavailable; use immutable-bytes API")
+    if ".." in Path(path).parts:
+        raise InspectionError("parent-traversal-not-allowed")
     path = Path(os.path.abspath(path))
     stamp = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink)
     fd = _open_nofollow(path)

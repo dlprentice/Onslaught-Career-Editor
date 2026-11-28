@@ -65,13 +65,29 @@ class ImportFailure(ValueError):
 def read_source(source: Path, *, strict_pins: bool = False) -> tuple[bytes, dict]:
     """The 888 member's bytes and a record of where they came from: an extracted member (a file that starts with the archive tag) or the member of an image."""
     try:
-        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
     except OSError as error:
         raise ImportFailure(f"cannot read {source}: {error.strerror or error}") from None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ImportFailure(f"{source} is not a regular file")
         head = os.read(fd, 4)
+        data: bytes | None = None
+        if head == MEMBER_TAG:
+            if info.st_size > ps2_disc.MAX_MEMBER_BYTES:
+                raise ImportFailure(f"{source} is {info.st_size} bytes, more than the {ps2_disc.MAX_MEMBER_BYTES}-byte ceiling for a member")
+            chunks = [head]
+            total = len(head)
+            while True:
+                chunk = os.read(fd, min(1 << 20, ps2_disc.MAX_MEMBER_BYTES - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > ps2_disc.MAX_MEMBER_BYTES:
+                    raise ImportFailure(f"{source} grew past the {ps2_disc.MAX_MEMBER_BYTES}-byte ceiling for a member")
+                chunks.append(chunk)
+            data = b"".join(chunks)
     except OSError as error:
         raise ImportFailure(f"cannot read {source}: {error.strerror or error}") from None
     finally:
@@ -83,10 +99,7 @@ def read_source(source: Path, *, strict_pins: bool = False) -> tuple[bytes, dict
             raise ImportFailure(str(error)) from error
         return member.data, {"from": "image", "bytes": member.size, "sha256": member.sha256, "warnings": list(member.warnings),
                              "passes": member.passes}
-    size = source.stat().st_size
-    if size > ps2_disc.MAX_MEMBER_BYTES:
-        raise ImportFailure(f"{source} is {size} bytes, more than the {ps2_disc.MAX_MEMBER_BYTES}-byte ceiling for a member")
-    data = source.read_bytes()
+    assert data is not None
     digest = hashlib.sha256(data).hexdigest()
     pin = ps2_disc.MEMBER_SHA256.get(ps2_disc.fold_member_path(ps2_disc.LEVEL_888_MEMBER))
     warnings = [] if digest == pin else [f"the member's SHA-256 is {digest}, not the pinned {pin}"]
@@ -220,8 +233,24 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     folder_name = moddir.name if expect_name is None else expect_name
     if moddir.is_symlink() or not moddir.is_dir():
         raise ImportFailure(f"{moddir} is not a folder of a mod")
+    present: set[str] = set()
+    for folder, dirs, names in os.walk(moddir, followlinks=False):
+        folder_path = Path(folder)
+        for name in dirs:
+            candidate = folder_path / name
+            if candidate.is_symlink():
+                raise ImportFailure(f"{candidate.relative_to(moddir).as_posix()} is a link, which a mod folder cannot hold")
+        for name in names:
+            candidate = folder_path / name
+            rel_name = candidate.relative_to(moddir).as_posix()
+            if candidate.is_symlink() or not candidate.is_file():
+                raise ImportFailure(f"{rel_name} is not a plain file")
+            present.add(rel_name)
+    manifest_path = moddir / "mod.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ImportFailure(f"{moddir}/mod.json is missing or is not a plain file")
     try:
-        manifest = json.loads((moddir / "mod.json").read_bytes())
+        manifest = json.loads(manifest_path.read_bytes())
     except (OSError, ValueError) as error:
         raise ImportFailure(f"{moddir}/mod.json cannot be read: {error}") from None
     mod_id = manifest.get("id") if isinstance(manifest, dict) else None
@@ -233,8 +262,11 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
     listed = set()
     for entry in files:
         rel = entry.get("path") if isinstance(entry, dict) else None
-        if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/") or "\\" in rel:
+        if (not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/")
+                or "\\" in rel or any(part in ("", ".", "..") for part in rel.split("/"))):
             raise ImportFailure(f"mod.json lists a path that is not inside the mod: {rel!r}")
+        if rel not in present:
+            raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
         path = moddir / rel
         if path.is_symlink() or not path.is_file():
             raise ImportFailure(f"{rel} is missing from the mod folder or is not a plain file")
@@ -242,9 +274,9 @@ def check_mod_folder(moddir: Path, *, expect_name: str | None = None) -> dict:
         if len(data) != entry.get("size") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
             raise ImportFailure(f"{rel} is not the file mod.json describes (size or SHA-256)")
         listed.add(rel)
-    present = {p.relative_to(moddir).as_posix() for p in moddir.rglob("*") if p.is_file()} - {"mod.json"}
-    if present != listed:
-        raise ImportFailure(f"the mod folder holds files mod.json does not list: {sorted(present - listed)[:3]}")
+    extra = present - {"mod.json"} - listed
+    if extra:
+        raise ImportFailure(f"the mod folder holds files mod.json does not list: {sorted(extra)[:3]}")
     return manifest
 
 
@@ -297,9 +329,15 @@ def stage(moddir: Path, user_dir: Path, *, into_real: bool = False, replace: boo
     target, ini = user_dir / "mods" / mod_id, user_dir / "ce.ini"
     if ini.is_symlink() or (ini.exists() and not ini.is_file()):
         raise ImportFailure(f"{ini} is not a plain file")
-    old = ini.read_bytes() if ini.exists() else b""
-    if len(old) > MAX_INI:
-        raise ImportFailure(f"{ini} is larger than {MAX_INI} bytes")
+    if ini.exists():
+        if ini.stat().st_size > MAX_INI:
+            raise ImportFailure(f"{ini} is larger than {MAX_INI} bytes")
+        with ini.open("rb") as handle:
+            old = handle.read(MAX_INI + 1)
+        if len(old) > MAX_INI:
+            raise ImportFailure(f"{ini} is larger than {MAX_INI} bytes")
+    else:
+        old = b""
     mods = user_dir / "mods"
     if mods.is_symlink() or (mods.exists() and not mods.is_dir()):
         raise ImportFailure(f"{mods} is not a plain folder")
@@ -386,7 +424,8 @@ def cmd_stage(args) -> int:
         print(f"  ce.ini {'would be kept' if args.dry_run else 'kept'} as {plan['iniBackup']}")
     if plan["movedAside"]:
         print(f"  the earlier folder {'would move' if args.dry_run else 'moved'} to {plan['movedAside']}")
-    print(f"  {plan['userDir']}/ce.ini names: {', '.join(plan['modsBefore'] + [plan['mod']] if plan['mod'] not in plan['modsBefore'] else plan['modsBefore'])}")
+    after = [m for m in plan["modsBefore"] if m != plan["mod"]] + [plan["mod"]]
+    print(f"  {plan['userDir']}/ce.ini names: {', '.join(after)}")
     if plan["standInAlsoNamed"]:
         print(f"  warning: ce.ini also names {STAND_IN_ID!r}, the generator's stand-in, which adds the same level archive: remove one of them from mods=")
     if plan["intoRealFolder"]:
@@ -407,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     for p in (inspect_parser, build_parser):
         p.add_argument("source", type=option, help="the image (an ISO or a Redump zip) or the extracted member")
         p.add_argument("--strict-pins", action="store_true", help="refuse a digest that is not the pinned one")
-    build_parser.add_argument("--game", type=option, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ, help="the game folder (or BEA_GAME)")
+    build_parser.add_argument("--game", type=option, default=os.environ.get("BEA_GAME") or None, required=not os.environ.get("BEA_GAME"), help="the game folder (or BEA_GAME)")
     build_parser.add_argument("--out", type=option, required=True, help="the folder that receives the mod folder")
     build_parser.add_argument("--ce-min", required=True, help="the oldest CE version that can load an added level archive, such as 0.1.13")
     build_parser.add_argument("--ce-max", default=None)

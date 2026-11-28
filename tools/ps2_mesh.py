@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError  # noqa: E402
 import world_resources_encode as enc  # noqa: E402
 
 MAX_STREAM = 64 << 20
@@ -227,6 +228,8 @@ def pmvb(groups: Sequence[Group]) -> bytes:
         s = strip([index[v] for v in g.vertices], g.draws)
         if len(s) < 3:
             raise Ps2MeshError(f"group {n}: no triangle draws")
+        if len(s) > MAX_POOL:
+            raise Ps2MeshError(f"group {n}: strip holds {len(s)} indices, more than the {MAX_POOL}-index PC ceiling")
         out.append(_chunk("MMPT", struct.pack("<6I", len(pool_bytes), 2 * len(s), len(s), len(pool), len(s) - 2, 1)))
         out.append(_chunk("IBUF", struct.pack(f"<{len(s)}H", *s)))
         out.append(_chunk("VBUF", pool_bytes if n == 0 else b""))
@@ -265,8 +268,10 @@ def pc_parts(stream: bytes) -> list:
         if len(pm) != 1:
             raise Ps2MeshError("a PC part has one PMVB")
         kids = _tile(stream, pm[0][1], pm[0][2], "PMVB")
+        if not kids:
+            raise Ps2MeshError("a PMVB starts with its 296-byte CMVB")
         head = stream[kids[0][1]:kids[0][2]]
-        groups = head[0x108] if len(head) == CMVB_BYTES else -1
+        groups = struct.unpack_from("<i", head, 0x108)[0] if len(head) == CMVB_BYTES else -1
         if kids[0][0] != "CMVB" or groups < 0:
             raise Ps2MeshError("a PMVB starts with its 296-byte CMVB")
         if groups == 0:
@@ -277,8 +282,12 @@ def pc_parts(stream: bytes) -> list:
         pool, strips, texrs = b"", [], []
         for tg, x, y in kids[1:]:
             if tg == "IBUF":
+                if (y - x) % 2:
+                    raise Ps2MeshError("an IBUF payload is not a whole number of 16-bit indices")
                 strips.append(list(struct.unpack_from(f"<{(y - x) // 2}H", stream, x)))
             elif tg == "VBUF" and y > x and not pool:
+                if (y - x) % PC_VERTEX:
+                    raise Ps2MeshError("a VBUF payload is not a whole number of 36-byte vertices")
                 pool = stream[x:y]
             elif tg == "TEXR":
                 texrs.append(stream[x:y])
@@ -316,19 +325,28 @@ def triangles(vertices: Sequence, strip_indices: Sequence[int]) -> collections.C
 def archive_texture_names(member: bytes) -> list:
     """The names of the TEXT chunks of a level archive, in archive order (a PS2 mesh names its textures by this index)."""
     names = []
-    for tag, at, _size in enc.chunks(member):
+    for tag, at, size in enc.chunks(member):
         if tag == "TEXT":
-            payload = member[at + 8:at + 8 + struct.unpack_from("<I", member, at + 4)[0]]
+            if size < 8:
+                raise Ps2MeshError("a TEXT chunk is shorter than its inner header")
+            inner = struct.unpack_from("<I", member, at + 4)[0]
+            if inner < 8 or inner > size - 8:
+                raise Ps2MeshError("a TEXT chunk's inner payload size is out of bounds")
+            payload = member[at + 8:at + 8 + inner]
             names.append(payload[8:8 + 160].split(b"\0")[0].decode("latin-1"))
     return names
 
 
 def archive_meshes(member: bytes):
     """(name, PMSH payload) of each MESH chunk of a level archive."""
-    for tag, at, _size in enc.chunks(member):
+    for tag, at, size in enc.chunks(member):
         if tag == "MESH":
-            size = struct.unpack_from("<I", member, at + 4)[0]
-            payload = member[at + 8:at + 8 + size]
+            if size < 8:
+                continue
+            inner = struct.unpack_from("<I", member, at + 4)[0]
+            if inner > size - 8:
+                continue
+            payload = member[at + 8:at + 8 + inner]
             if b"\0" not in payload[:PREFIX]:
                 continue
             yield payload[:payload.index(b"\0")].decode("latin-1"), payload
@@ -379,12 +397,16 @@ def _member(path: Path) -> bytes:
 
 
 def cmd_convert(args) -> int:
-    stream = convert_member_mesh(_member(args.member), args.name)
-    if args.out.exists() or args.out.is_symlink():
+    member_path = Path(os.path.abspath(args.member))
+    out_path = Path(os.path.abspath(args.out))
+    stream = convert_member_mesh(_member(member_path), args.name)
+    if out_path.exists() or out_path.is_symlink():
         raise Ps2MeshError(f"{args.out} exists already")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, "xb") as handle:
-        handle.write(stream)
+    try:
+        with SecuredOutputRoot(out_path.parent, protected_sources=(member_path,)) as output:
+            output.atomic_write_new_bytes(out_path, stream)
+    except UnsafeGeneratedOutputError as error:
+        raise Ps2MeshError(f"{args.out}: {error}") from error
     print(f"wrote {len(stream)} bytes, sha256 {hashlib.sha256(stream).hexdigest()}")
     return 0
 
@@ -433,7 +455,7 @@ def main(argv=None) -> int:
     c.add_argument("--out", type=Path, required=True)
     k = sub.add_parser("census", help="convert every mesh that has a loose PC twin and print how many agree (counts only)")
     k.add_argument("members", type=Path, nargs="+")
-    k.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME"), required="BEA_GAME" not in os.environ)
+    k.add_argument("--game", type=enc.nonempty_path, default=os.environ.get("BEA_GAME") or None, required=not os.environ.get("BEA_GAME"))
     args = parser.parse_args(argv)
     if args.command == "census":
         args.game = Path(args.game)

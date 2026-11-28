@@ -386,8 +386,18 @@ def _descriptor_count_preflight(
         raise ValueError("metadata limit: source bytes")
     if len(payload) < CTEX_END:
         raise ValueError("truncated texture descriptor")
+    if payload[0:4] != b"DXTX":
+        raise ValueError("missing DXTX header")
+    if u32(payload, 4) != len(payload) - 8:
+        raise ValueError("DXTX length mismatch")
+    if payload[CTEX_START : CTEX_START + 4] != b"CTEX":
+        raise ValueError("missing CTEX header")
+    if u32(payload, CTEX_START + 4) != CTEX_BODY_SIZE:
+        raise ValueError("unexpected CTEX payload size")
     frames = u32(payload, CTEX_FRAME_COUNT_OFFSET)
-    if not 1 <= frames <= limits.max_frames:
+    if frames == 0:
+        raise ValueError("texture descriptor declares zero frames")
+    if frames > limits.max_frames:
         raise ValueError("metadata limit: frame count")
     total_mips = 0
     offset = CTEX_END
@@ -399,7 +409,9 @@ def _descriptor_count_preflight(
         if size < 4 or end > len(payload):
             raise ValueError("TFRM escapes texture descriptor")
         mips = u32(payload, offset + 8)
-        if not 1 <= mips <= limits.max_mips_per_frame:
+        if mips == 0:
+            raise ValueError("TFRM declares zero mips")
+        if mips > limits.max_mips_per_frame:
             raise ValueError("metadata limit: per-frame mip count")
         total_mips += mips
         if total_mips > limits.max_total_mips:
@@ -1617,11 +1629,19 @@ def main(argv: list[str] | None = None) -> int:
         for character in args.prefix
     ):
         raise ValueError("prefix must contain only lowercase ASCII letters, digits, and hyphens")
-    pc_resource_root = args.pc_resource_root.resolve(strict=True)
-    xbox_zip = args.xbox_zip.resolve(strict=True)
-    geometry_path = args.pair_geometry.resolve(strict=True)
-    source_file = args.resource_accumulator_source.resolve(strict=True)
-    output_root = args.output_root.resolve()
+    pc_resource_root = Path(os.path.abspath(args.pc_resource_root))
+    if not pc_resource_root.is_dir():
+        raise FileNotFoundError(pc_resource_root)
+    xbox_zip = Path(os.path.abspath(args.xbox_zip))
+    if not xbox_zip.is_file():
+        raise FileNotFoundError(xbox_zip)
+    geometry_path = Path(os.path.abspath(args.pair_geometry))
+    if not geometry_path.is_file():
+        raise FileNotFoundError(geometry_path)
+    source_file = Path(os.path.abspath(args.resource_accumulator_source))
+    if not source_file.is_file():
+        raise FileNotFoundError(source_file)
+    output_root = Path(os.path.abspath(args.output_root))
 
     pairs, geometry = read_geometry_pairs(geometry_path)
     selected_names = frozenset(pair.logical_name for pair in pairs)

@@ -550,6 +550,14 @@ class SerializedTextureMetadataTests(unittest.TestCase):
             self.assertEqual("unsupported", self.project(bytes(payload))["status"])
         struct.pack_into("<I", payload, census.CTEX_FRAME_COUNT_OFFSET, 2)
         self.assertEqual("unparsed", self.project(bytes(payload))["status"])
+        # Structural header/zero-count corruption stays "unparsed", never "unsupported".
+        bad_header = bytearray(texture_payload(platform="PC"))
+        bad_header[0:4] = b"NOPE"
+        struct.pack_into("<I", bad_header, census.CTEX_FRAME_COUNT_OFFSET, 2**32 - 1)
+        self.assertEqual("unparsed", self.project(bytes(bad_header))["status"])
+        zero_frames = bytearray(texture_payload(platform="PC"))
+        struct.pack_into("<I", zero_frames, census.CTEX_FRAME_COUNT_OFFSET, 0)
+        self.assertEqual("unparsed", self.project(bytes(zero_frames))["status"])
 
     def test_identity_inputs_refuse_host_paths_ambiguity_and_non_bytes(self):
         payload = texture_payload(platform="PC")

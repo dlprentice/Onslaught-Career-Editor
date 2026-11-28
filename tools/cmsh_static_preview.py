@@ -347,12 +347,11 @@ _PART_ORDERS = {
         "PRNT NMIC BBOX VHFM HORI HPOS PBKT CPOS PMVB",
         "CHLD PRNT BBOX VHFM HORI HPOS CPOS CORI PMVB",
         "CHLD PRNT BBOX VHFM HORI HPOS CPOS PMVB",
-        # 2026-07-31, from the full-corpus mirror sweep: 11 shipped meshes carry
+        # 2026-07-31, from the full-corpus sweep: 11 shipped meshes carry
         # this order - the CHLD variant of the CPOS REFR row below, and the
         # CORI-less variant of the CHLD CPOS CORI REFR row. CORI is a derived
-        # verification cache (ASSET-EXTRACTION-COVERAGE-2026-07-25.md), so its
-        # absence is not a structural difference. Converts 10 of the 19
-        # previously-unsupported meshes; index G:\bea-asset-mirror\INDEX.jsonl.
+        # verification cache, so its absence is not a structural difference.
+        # Converts 10 of the 19 previously-unsupported meshes.
         "CHLD PRNT BBOX VHFM HORI HPOS CPOS REFR PMVB",
         "PRNT BBOX VHFM HORI HPOS CPOS CORI REFR PMVB",
         "PRNT BBOX VHFM HORI HPOS CPOS REFR PMVB",
@@ -1842,11 +1841,14 @@ def obj_part_vertex_ranges(mesh: ParsedMesh) -> tuple[tuple[int, int] | None, ..
 def _compose_model_space(mesh: ParsedMesh, virtual_frame: int):
     """Model-space (rows, position) per part on one virtual frame, composed root->leaf."""
     resolved: list[tuple[tuple, tuple[float, float, float]] | None] = [None] * len(mesh.parts)
+    visiting: set[int] = set()
 
     def resolve(index: int):
         cached = resolved[index]
         if cached is not None:
             return cached
+        if index in visiting:
+            raise CmshProfileError("unsupported bones/reference graph", 0, "PRNT parent cycle")
         part = mesh.parts[index]
         track = part.track
         if track is None:
@@ -1855,7 +1857,13 @@ def _compose_model_space(mesh: ParsedMesh, virtual_frame: int):
         if part.parent is None:
             value = (local.rows, local.position)
         else:
-            parent_rows, parent_position = resolve(part.parent)
+            if not 0 <= part.parent < len(mesh.parts):
+                raise CmshProfileError("index out of bounds", 0, "PRNT parent out of bounds")
+            visiting.add(index)
+            try:
+                parent_rows, parent_position = resolve(part.parent)
+            finally:
+                visiting.remove(index)
             value = (
                 _matrix_multiply(parent_rows, local.rows),
                 tuple(
@@ -1955,12 +1963,29 @@ def build_rigid_transform_tracks(mesh: ParsedMesh) -> dict[str, object]:
             raise CmshProfileError("OBJ rejection", 0, "rest pose is not virtual frame 0")
 
     ranges = obj_part_vertex_ranges(mesh)
-    animated_chain = [False] * len(mesh.parts)
-    for index, part in enumerate(mesh.parts):
+    animated_chain: list[bool | None] = [None] * len(mesh.parts)
+
+    def is_animated_chain(index: int, visiting: set[int]) -> bool:
+        cached = animated_chain[index]
+        if cached is not None:
+            return cached
+        if index in visiting:
+            raise CmshProfileError("unsupported bones/reference graph", 0, "PRNT parent cycle")
+        part = mesh.parts[index]
         moving = len(part.track.hierarchy) > 1
-        if part.parent is not None:
-            moving = moving or animated_chain[part.parent]
+        if not moving and part.parent is not None:
+            if not 0 <= part.parent < len(mesh.parts):
+                raise CmshProfileError("index out of bounds", 0, "PRNT parent out of bounds")
+            visiting.add(index)
+            try:
+                moving = is_animated_chain(part.parent, visiting)
+            finally:
+                visiting.remove(index)
         animated_chain[index] = moving
+        return moving
+
+    for index in range(len(mesh.parts)):
+        is_animated_chain(index, set())
 
     parts: list[dict[str, object]] = []
     for index, part in enumerate(mesh.parts):

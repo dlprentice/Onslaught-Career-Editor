@@ -241,6 +241,8 @@ class LoaderRules:
                 return "a character that is not allowed in a path"
             if part[0] == " " or part[-1] in " .":
                 return "a component that starts with a space or ends with a space or a dot"
+            if re.search(r"~[0-9]", part):
+                return "a Windows 8.3 short-name pattern"
             if part.split(".")[0].rstrip(" ").upper() in cls.DEVICES:
                 return "a Windows device name"
         if parts[0].lower() != "data":
@@ -264,6 +266,8 @@ class LoaderRules:
             out.append("schema is not 1")
         if root.get("id") != mod_dir.name or not re.fullmatch(r"[a-z0-9_-]{1,48}", mod_dir.name):
             out.append("id is not the mod folder's name")
+        elif mod_dir.name.upper() in cls.DEVICES:
+            out.append("id is a Windows device name")
         for key, low, high in (("name", 1, 64), ("version", 1, 32), ("author", 0, 64), ("description", 0, 1024)):
             value = root.get(key)
             if value is None and low == 0:
@@ -506,7 +510,7 @@ class StageAsModTests(Base):
         self.assertEqual([], LoaderRules.problems(mod, self.game))
         self.assertIn(f"staged CE mod 'tank-move' in {mod}", result.stdout.decode())
         self.assertIn("mods=tank-move", result.stdout.decode())
-        for words in ("refuses mods on Windows", "replays", "recordings", "probes", "virtual clocks", "pilots", "network sessions"):
+        for words in ("loads mods on Linux and Windows", "replays", "recordings", "probes", "virtual clocks", "pilots", "network sessions"):
             self.assertIn(words, result.stdout.decode(), "the closing message says where CE does not load mods")
         self.assert_game_unchanged()
         for path in mod.rglob("*"):
@@ -1256,7 +1260,7 @@ class StageFilesTests(FilesBase):
 
     def test_case_does_not_change_the_kind_of_a_file(self) -> None:
         stage.stage_mod(self.out, self.game, "caps", None, name="n",
-                        files={"DATA/RESOURCES/888_RES_PC.AYA": self.good, "Data/DEFAULT PHYSICS.DAT": b"edited"})
+                        files={"DATA/RESOURCES/888_RES_PC.AYA": self.good, "DATA/DEFAULT PHYSICS.DAT": b"edited"})
         mod = self.out / "caps"
         self.assertEqual([], LoaderRules.problems(mod, self.game))
         self.assertTrue((mod / "DATA/RESOURCES/888_RES_PC.AYA").is_file())
@@ -1409,6 +1413,28 @@ class LoaderRulesFilesControls(FilesBase):
                                                           self.rewrite_path(c, "data/resources/888_res_PC.aya", "data/resources/849_res_PC.aya")), "no such file")
         restage("a device name", lambda c: (shutil.move(c / "data/default physics.dat", c / "data/CON.dat"),
                                            self.rewrite_path(c, "data/default physics.dat", "data/CON.dat")), "device name")
+
+    def test_reserved_mod_id_short_name_collisions_and_symlink_game_target(self) -> None:
+        with self.assertRaisesRegex(stage.ModStageError, "device name"):
+            stage.check_identity("con", "Reserved", "1")
+        self.assertIn("short-name", stage.path_problem("data/FOO~1.dat") or "")
+        with self.assertRaisesRegex(stage.ModStageError, "directory prefix"):
+            stage.build_files_manifest(
+                "case-dir", "Case dir", "1",
+                {"data/Sub/a.dat": b"1", "data/sub/b.dat": b"2"},
+                game_has=lambda _p: True,
+            )
+        with self.assertRaisesRegex(stage.ModStageError, "collides with"):
+            stage.build_files_manifest(
+                "file-dir", "File dir", "1",
+                {"data/sub": b"1", "data/SUB/a.dat": b"2"},
+                game_has=lambda _p: True,
+            )
+        outside = self.root / "outside.dat"
+        outside.write_bytes(b"outside")
+        (self.game / "data").mkdir(parents=True, exist_ok=True)
+        (self.game / "data" / "linked.dat").symlink_to(outside)
+        self.assertFalse(stage.game_has_file(self.game, "data/linked.dat"))
 
     @staticmethod
     def rewrite_path(mod: Path, old: str, new: str) -> None:

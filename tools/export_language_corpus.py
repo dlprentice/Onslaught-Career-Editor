@@ -11,12 +11,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
 
 import language_dat_decode as langdat
 from safe_generated_output import SecuredOutputRoot
+
+
+def _tsv_cell(value: object) -> str:
+    return (
+        str(value or "")
+        .replace("\t", "\\t")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
 
 
 def _dump_tsv(output: SecuredOutputRoot, path: Path, rows: list[dict[str, object]]) -> None:
@@ -26,9 +36,9 @@ def _dump_tsv(output: SecuredOutputRoot, path: Path, rows: list[dict[str, object
             "{id}\t{hex}\t{name}\t{audio}\t{text}".format(
                 id=row["id"],
                 hex=row["hex"],
-                name=row["name"] or "",
-                audio=row["audio"] or "",
-                text=str(row["text"]).replace("\t", "\\t").replace("\n", "\\n"),
+                name=_tsv_cell(row["name"]),
+                audio=_tsv_cell(row["audio"]),
+                text=_tsv_cell(row["text"]),
             )
         )
     output.atomic_write_text(path, "\n".join(lines) + "\n")
@@ -59,15 +69,17 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    language_dir = args.language_dir.resolve(strict=True)
-    stf_path = args.stf.resolve(strict=True) if args.stf.exists() else args.stf.resolve()
-    out_dir = args.out_dir.resolve()
+    language_dir = Path(os.path.abspath(args.language_dir))
+    if not language_dir.is_dir():
+        raise SystemExit(f"language directory does not exist: {language_dir}")
+    stf_path = Path(os.path.abspath(args.stf))
+    out_dir = Path(os.path.abspath(args.out_dir))
 
     id_to_name: dict[int, str] = {}
     if stf_path.exists():
         id_to_name = langdat.parse_text_stf(stf_path)
 
-    files = sorted(language_dir.glob("*.dat"))
+    files = sorted(language_dir.glob("*.dat", case_sensitive=False))
     if not files:
         raise SystemExit(f"no language dat files found under {language_dir}")
 
@@ -139,10 +151,10 @@ def main() -> int:
 
         matrix_lines = ["id\thex\tname\tamerican\tenglish\tfrench\tgerman\titalian\tspanish"]
         for row in merged_rows:
-            columns = [str(row["id"]), row["hex"], row["name"] or ""]
+            columns = [str(row["id"]), str(row["hex"]), _tsv_cell(row["name"])]
             for lang_name in ("american", "english", "french", "german", "italian", "spanish"):
                 text = row["languages"].get(lang_name, {}).get("text", "")
-                columns.append(str(text).replace("\t", "\\t").replace("\n", "\\n"))
+                columns.append(_tsv_cell(text))
             matrix_lines.append("\t".join(columns))
         output.atomic_write_text(out_dir / "merged_matrix.tsv", "\n".join(matrix_lines) + "\n")
 

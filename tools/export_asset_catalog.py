@@ -543,8 +543,9 @@ def inspect_pc_texture_archive(source_root: Path, source_path: Path) -> dict[str
 
 
 def repo_rel(path: Path, repo_root: Path) -> str:
+    candidate = path if path.is_absolute() else repo_root / path
     try:
-        return str(path.resolve().relative_to(repo_root.resolve())).replace("/", "\\")
+        return str(candidate.resolve().relative_to(repo_root.resolve())).replace("/", "\\")
     except Exception:
         return str(path).replace("/", "\\")
 
@@ -580,8 +581,9 @@ def protect_catalog_source_locations(out_dir: Path, manifests: tuple[list[dict[s
 
 
 def bundle_rel(path: Path, bundle_root: Path, label: str) -> str:
+    candidate = path if path.is_absolute() else bundle_root / path
     try:
-        relative = path.resolve().relative_to(bundle_root.resolve())
+        relative = candidate.resolve().relative_to(bundle_root.resolve())
     except ValueError as exc:
         raise SystemExit(f"{label} is outside --bundle-root: {path}") from exc
     if not relative.parts:
@@ -1028,7 +1030,7 @@ def build_goodie_catalog(
             }
         )
 
-    if "33" in video_by_sequence:
+    if "33" in video_by_sequence and not any(row["index"] == 232 for row in rows):
         video = video_by_sequence["33"]
         rows.append(
             {
@@ -1098,7 +1100,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--embedded-mesh-manifest", type=Path, default=Path(".artifacts/asset-export/embedded-meshes/manifest.json"))
     ap.add_argument("--video-manifest", type=Path, default=Path(".artifacts/video-manifest/manifest.json"))
     ap.add_argument("--language-matrix", type=Path, default=Path(".artifacts/language-export/merged_matrix.json"))
-    ap.add_argument("--out-dir", type=Path, default=Path(".artifacts/asset-catalog"))
+    ap.add_argument("--out-dir", type=Path, default=Path(".artifacts/asset_catalog"))
     ap.add_argument("--self-test", action="store_true", help="Run built-in catalog assembly checks without game assets")
     ap.add_argument("--inspect-source-root", type=Path,
                     help="Opt in to bounded metadata reads of manifest-selected sources below this explicit root; "
@@ -1265,22 +1267,22 @@ def main() -> int:
         selected = archive_selection[0]
         archive_source = Path(os.path.abspath(selected if selected.is_absolute() else archive_root / selected))
 
-    args.repo_root = args.repo_root.resolve()
-    args.out_dir = args.out_dir.resolve()
+    args.repo_root = Path(os.path.abspath(args.repo_root))
+    args.out_dir = Path(os.path.abspath(args.out_dir))
     bundle_root = (
-        args.bundle_root.resolve()
+        Path(os.path.abspath(args.bundle_root))
         if args.bundle_root is not None
-        else (args.out_dir.parent if args.out_dir.name.lower() == "asset_catalog" else args.out_dir)
+        else (args.out_dir.parent if args.out_dir.name == "asset_catalog" else args.out_dir)
     )
     validate_catalog_output_layout(bundle_root, args.out_dir)
 
     input_paths = (
-        args.packed_manifest.resolve(),
-        args.texture_manifest.resolve(),
-        args.loose_mesh_manifest.resolve(),
-        args.embedded_mesh_manifest.resolve(),
-        args.video_manifest.resolve(),
-        args.language_matrix.resolve(),
+        Path(os.path.abspath(args.packed_manifest)),
+        Path(os.path.abspath(args.texture_manifest)),
+        Path(os.path.abspath(args.loose_mesh_manifest)),
+        Path(os.path.abspath(args.embedded_mesh_manifest)),
+        Path(os.path.abspath(args.video_manifest)),
+        Path(os.path.abspath(args.language_matrix)),
     )
     missing_inputs = [path for path in input_paths if not path.is_file()]
     if missing_inputs:

@@ -1056,6 +1056,23 @@ class CatalogSourceInspectionTests(unittest.TestCase):
         self.assertTrue((destination.parent / "summary.json").exists())  # Earlier fresh outputs may remain.
         self.assertEqual([], list(destination.parent.glob(".*.tmp-*")))
 
+    def test_goodie_232_is_deduplicated_and_default_out_dir_matches_layout(self):
+        goodies = catalog.build_goodie_catalog(
+            packed_manifest={"records": []},
+            videos=[
+                {"filename": "33.vid", "relative_path": "cutscenes/33.vid", "family": "cutscene_numeric", "sequence_id": "33"},
+                {"filename": "33.vid", "relative_path": "cutscenes/33.vid", "family": "cutscene_numeric", "sequence_id": "33"},
+            ],
+            language_rows=[
+                {"text_id": 232, "name": "GOODIE_232", "texts": {"english": "Ending"}},
+            ],
+        )
+        indices = [row["index"] for row in goodies]
+        self.assertEqual(1, indices.count(232))
+        with patch("sys.argv", ["export_asset_catalog.py"]):
+            parsed = catalog.parse_args()
+        self.assertEqual("asset_catalog", parsed.out_dir.name)
+
 
 if __name__ == "__main__":
     unittest.main()

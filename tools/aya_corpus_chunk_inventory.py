@@ -28,11 +28,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import struct
+import sys
 import time
 import zlib
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_generated_output import SecuredOutputRoot  # noqa: E402
 
 MAX_SOURCE = 64 * 1024 * 1024
 MAX_INFLATED = 256 * 1024 * 1024
@@ -150,7 +156,7 @@ def walk(data: bytes, start: int, family: str, out: dict, depth: int, parent: st
         rec["payloadBytes"] += size
         rec["families"][family] += 1
         rec["parents"][parent] += 1
-        if len(rec["sizes"]) < 40:
+        if size in rec["sizes"] or len(rec["sizes"]) < 40:
             rec["sizes"][size] += 1
         payload = data[offset : offset + size]
         framed = None
@@ -172,11 +178,26 @@ def classify(inflated: bytes) -> tuple[str, int]:
     head = inflated[:4]
     if head == b"DDS ":
         return "DDS", -1
-    if head == b"CMSH":
+    if head == b"CMSH" and len(inflated) >= 380:
         return "CMSH", 380
     if head == b"LVLR":
         return "LVLR", 0
     return "OTHER:" + head.decode("ascii", "replace"), 0
+
+
+def _read_bounded_aya(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_SOURCE + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_SOURCE:
+        raise ValueError("source limit")
+    return raw
 
 
 def main() -> int:
@@ -184,6 +205,11 @@ def main() -> int:
     ap.add_argument("--resources", required=True, type=Path)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
+
+    resources = Path(os.path.abspath(args.resources))
+    if not resources.is_dir():
+        raise SystemExit(f"resources directory does not exist: {resources}")
+    json_out = Path(os.path.abspath(args.json)) if args.json is not None else None
 
     started = time.perf_counter()
     tags: dict[str, dict] = {}
@@ -194,8 +220,8 @@ def main() -> int:
     inflate_seconds = 0.0
     total_files = 0
 
-    for path in sorted(args.resources.rglob("*.aya")):
-        raw = path.read_bytes()
+    for path in sorted(resources.rglob("*.aya", case_sensitive=False)):
+        raw = _read_bounded_aya(path)
         t0 = time.perf_counter()
         data = inflate_aya(raw)
         inflate_seconds += time.perf_counter() - t0
@@ -250,8 +276,9 @@ def main() -> int:
         },
     }
     text = json.dumps(report, indent=2)
-    if args.json:
-        args.json.write_text(text, encoding="utf-8")
+    if json_out is not None:
+        with SecuredOutputRoot(json_out.parent, protected_sources=(resources,)) as output:
+            output.atomic_write_text(json_out, text)
     print(text)
     return 0
 

@@ -754,11 +754,18 @@ def _probe_importer_mesh_body(body: bytes, *, profile: str = "pc") -> dict[str, 
             texb_end = texb_payload + texb_size
 
             if profile == "pc":
-                texture_name_offset = texb_payload + 20
-                if texture_name_offset + 128 > len(body):
-                    raise ValueError(f"texture {texture_index}: truncated PC TEXB name")
+                if (
+                    msht_size != texb_size + 8
+                    or texb_end != msht_end
+                    or texb_size < 148
+                    or (texb_size - 128) % 20 != 0
+                ):
+                    raise ValueError(
+                        f"texture {texture_index}: unexpected PC MSHT/TEXB framing ({msht_size}/{texb_size})"
+                    )
+                texture_name_offset = texb_end - 128
                 texture_names.append(_read_fixed_c_string(body, texture_name_offset, 128))
-                index = texture_name_offset + 128
+                index = msht_end
                 continue
 
             if msht_size != texb_size + 8 or texb_end != msht_end:
@@ -2060,132 +2067,131 @@ def main(argv: list[str]) -> int:
 
     paths = [Path(os.path.abspath(path)) for path in paths]
     protected_sources = tuple(paths)
-    output_stack = contextlib.ExitStack()
-    dump_output = None
-    json_output = None
-    asset_manifest_output = None
-    observation_output = None
-    if args.dump_dir is not None:
-        args.dump_dir = args.dump_dir.resolve()
-        dump_output = output_stack.enter_context(
-            SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
-        )
-    if args.json_out is not None:
-        args.json_out = args.json_out.resolve()
-        json_output = output_stack.enter_context(
-            SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
-        )
-    if args.asset_manifest_out is not None:
-        args.asset_manifest_out = args.asset_manifest_out.resolve()
-        asset_manifest_output = output_stack.enter_context(
-            SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
-        )
-    if args.observation_records_out is not None:
-        args.observation_records_out = args.observation_records_out.resolve()
-        observation_output = output_stack.enter_context(
-            SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
-        )
-
-    manifest: list[dict[str, object]] = []
-    archive_cache: list[tuple[Path, bytes, list[ChunkEntry]]] = []
-    observation_records: list[dict[str, object]] = []
-    had_error = False
-
-    for ordinal, path in enumerate(paths, 1):
-        compressed: bytes | None = None
-        try:
-            compressed = read_held_archive(path)
-            summary, raw, chunks, member_count = _summarize_archive_bytes(
-                path, compressed, envelope_kind=args.envelope
+    with contextlib.ExitStack() as output_stack:
+        dump_output = None
+        json_output = None
+        asset_manifest_output = None
+        observation_output = None
+        if args.dump_dir is not None:
+            args.dump_dir = Path(os.path.abspath(args.dump_dir))
+            dump_output = output_stack.enter_context(
+                SecuredOutputRoot(args.dump_dir, protected_sources=protected_sources)
             )
-            if args.expect_numeric_schedule:
-                validate_numeric_resource_schedule(chunks)
-            print_summary(summary)
-            if args.expect_numeric_schedule:
-                print("  numeric_schedule : PASS")
-            if args.show_chunks > 0:
-                print_chunk_table(raw, chunks, args.show_chunks, preview_bytes=args.preview_bytes)
+        if args.json_out is not None:
+            args.json_out = Path(os.path.abspath(args.json_out))
+            json_output = output_stack.enter_context(
+                SecuredOutputRoot(args.json_out.parent, protected_sources=protected_sources)
+            )
+        if args.asset_manifest_out is not None:
+            args.asset_manifest_out = Path(os.path.abspath(args.asset_manifest_out))
+            asset_manifest_output = output_stack.enter_context(
+                SecuredOutputRoot(args.asset_manifest_out.parent, protected_sources=protected_sources)
+            )
+        if args.observation_records_out is not None:
+            args.observation_records_out = Path(os.path.abspath(args.observation_records_out))
+            observation_output = output_stack.enter_context(
+                SecuredOutputRoot(args.observation_records_out.parent, protected_sources=protected_sources)
+            )
 
-            item = asdict(summary)
-            if args.json_include_chunks:
-                item["chunks"] = [
-                    _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
-                    for chunk in chunks
-                ]
-            elif args.show_chunks > 0:
-                item["chunks"] = [
-                    _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
-                    for chunk in chunks[: args.show_chunks]
-                ]
+        manifest: list[dict[str, object]] = []
+        archive_cache: list[tuple[Path, bytes, list[ChunkEntry]]] = []
+        observation_records: list[dict[str, object]] = []
+        had_error = False
 
-            if args.dump_dir is not None:
-                assert dump_output is not None
-                dumped = dump_selected_chunks(
-                    path,
-                    raw,
-                    chunks,
-                    output=dump_output,
-                    dump_dir=args.dump_dir,
-                    dump_tags=dump_tags,
-                    dump_indices=dump_indices,
-                    dump_limit_per_tag=args.dump_limit_per_tag,
-                    dump_with_header=args.dump_with_header,
-                    carve_tags=carve_tags,
-                    extract_embedded_mesh_bodies=args.extract_embedded_mesh_bodies,
-                    embedded_mesh_profile=args.embedded_mesh_profile,
-                    resolver=resolver,
-                    preview_bytes=args.preview_bytes,
+        for ordinal, path in enumerate(paths, 1):
+            compressed: bytes | None = None
+            try:
+                compressed = read_held_archive(path)
+                summary, raw, chunks, member_count = _summarize_archive_bytes(
+                    path, compressed, envelope_kind=args.envelope
                 )
-                if dumped:
-                    print(f"  dumped_chunks : {len(dumped)} -> {args.dump_dir / _safe_name(path.stem)}")
-                    item["dumped_chunks"] = dumped
+                if args.expect_numeric_schedule:
+                    validate_numeric_resource_schedule(chunks)
+                print_summary(summary)
+                if args.expect_numeric_schedule:
+                    print("  numeric_schedule : PASS")
+                if args.show_chunks > 0:
+                    print_chunk_table(raw, chunks, args.show_chunks, preview_bytes=args.preview_bytes)
 
-            print("")
-            manifest.append(item)
-            archive_cache.append((path, raw, chunks))
-            if args.observation_records_out is not None:
-                observation_records.append(
-                    _observed_archive_record(path, 0, compressed, raw, chunks, member_count)
-                )
-        except ArchiveObservationError as error:
-            had_error = True
-            if args.observation_records_out is not None:
-                observation_records.append(
-                    _rejected_archive_record(path, 0, error.category, compressed)
-                )
-            print(f"{path}")
-            print(f"  [ERR] {error.category}")
-            print("")
-        except Exception as exc:
-            had_error = True
-            if args.observation_records_out is not None:
-                observation_records.append(
-                    _rejected_archive_record(path, 0, "internal_error", compressed)
-                )
-            print(f"{path}")
-            print(f"  [ERR] {exc}")
-            print("")
+                item = asdict(summary)
+                if args.json_include_chunks:
+                    item["chunks"] = [
+                        _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
+                        for chunk in chunks
+                    ]
+                elif args.show_chunks > 0:
+                    item["chunks"] = [
+                        _chunk_record(raw, chunk, preview_bytes=args.preview_bytes, resolver=resolver)
+                        for chunk in chunks[: args.show_chunks]
+                    ]
 
-    if args.json_out is not None:
-        assert json_output is not None
-        json_output.atomic_write_json(args.json_out, manifest)
-        print(f"[OK] wrote JSON manifest: {args.json_out}")
+                if args.dump_dir is not None:
+                    assert dump_output is not None
+                    dumped = dump_selected_chunks(
+                        path,
+                        raw,
+                        chunks,
+                        output=dump_output,
+                        dump_dir=args.dump_dir,
+                        dump_tags=dump_tags,
+                        dump_indices=dump_indices,
+                        dump_limit_per_tag=args.dump_limit_per_tag,
+                        dump_with_header=args.dump_with_header,
+                        carve_tags=carve_tags,
+                        extract_embedded_mesh_bodies=args.extract_embedded_mesh_bodies,
+                        embedded_mesh_profile=args.embedded_mesh_profile,
+                        resolver=resolver,
+                        preview_bytes=args.preview_bytes,
+                    )
+                    if dumped:
+                        print(f"  dumped_chunks : {len(dumped)} -> {args.dump_dir / _safe_name(path.stem)}")
+                        item["dumped_chunks"] = dumped
 
-    if args.asset_manifest_out is not None:
-        assert asset_manifest_output is not None
-        asset_manifest = build_asset_manifest(archive_cache, resolver=resolver)
-        asset_manifest_output.atomic_write_json(args.asset_manifest_out, asset_manifest)
-        print(f"[OK] wrote asset manifest: {args.asset_manifest_out}")
+                print("")
+                manifest.append(item)
+                archive_cache.append((path, raw, chunks))
+                if args.observation_records_out is not None:
+                    observation_records.append(
+                        _observed_archive_record(path, 0, compressed, raw, chunks, member_count)
+                    )
+            except ArchiveObservationError as error:
+                had_error = True
+                if args.observation_records_out is not None:
+                    observation_records.append(
+                        _rejected_archive_record(path, 0, error.category, compressed)
+                    )
+                print(f"{path}")
+                print(f"  [ERR] {error.category}")
+                print("")
+            except Exception as exc:
+                had_error = True
+                if args.observation_records_out is not None:
+                    observation_records.append(
+                        _rejected_archive_record(path, 0, "internal_error", compressed)
+                    )
+                print(f"{path}")
+                print(f"  [ERR] {exc}")
+                print("")
 
-    if args.observation_records_out is not None:
-        assert observation_output is not None
-        observation_output.atomic_write_bytes(
-            args.observation_records_out,
-            render_observation_records(_observation_report(observation_records)),
-        )
-        print(f"[OK] wrote observation records: {args.observation_records_out}")
+        if args.json_out is not None:
+            assert json_output is not None
+            json_output.atomic_write_json(args.json_out, manifest)
+            print(f"[OK] wrote JSON manifest: {args.json_out}")
 
-    output_stack.close()
+        if args.asset_manifest_out is not None:
+            assert asset_manifest_output is not None
+            asset_manifest = build_asset_manifest(archive_cache, resolver=resolver)
+            asset_manifest_output.atomic_write_json(args.asset_manifest_out, asset_manifest)
+            print(f"[OK] wrote asset manifest: {args.asset_manifest_out}")
+
+        if args.observation_records_out is not None:
+            assert observation_output is not None
+            observation_output.atomic_write_bytes(
+                args.observation_records_out,
+                render_observation_records(_observation_report(observation_records)),
+            )
+            print(f"[OK] wrote observation records: {args.observation_records_out}")
+
     return 1 if had_error else 0
 
 
