@@ -849,30 +849,315 @@ def icon_fields(asset: dict, body: bytes) -> dict:
                   alpha="present" if bits == 32 else "mask")
 
 
+_OGG_REVERSED = bytes(int(f"{value:08b}"[::-1], 2) for value in range(256))
+MAX_BINK_FRAMES = 1_000_000
+MAX_BINK_TRACKS = 256
+
+
+def _ogg_crc(data: bytes) -> int:
+    reflected = zlib.crc32(data.translate(_OGG_REVERSED), 0xFFFFFFFF) ^ 0xFFFFFFFF
+    return int(f"{reflected:032b}"[::-1], 2)
+
+
+class _VorbisBits:
+    def __init__(self, data: bytes, start: int) -> None:
+        self.data, self.position, self.limit = data, 8 * start, 8 * len(data)
+
+    def take(self, count: int) -> int:
+        end = self.position + count
+        if end > self.limit:
+            raise Unreadable("Vorbis setup header ends inside a field")
+        value = int.from_bytes(self.data[self.position >> 3:(end + 7) >> 3], "little") >> (self.position & 7)
+        self.position = end
+        return value & ((1 << count) - 1)
+
+    def skip(self, count: int) -> None:
+        if self.position + count > self.limit:
+            raise Unreadable("Vorbis setup header ends inside a field")
+        self.position += count
+
+
+def _vorbis_ilog(value: int) -> int:
+    return value.bit_length() if value > 0 else 0
+
+
+def _vorbis_lookup1_values(entries: int, dimensions: int) -> int:
+    value = int(entries ** (1.0 / dimensions)) if entries else 0
+    while value ** dimensions > entries:
+        value -= 1
+    while (value + 1) ** dimensions <= entries:
+        value += 1
+    return value
+
+
+def _check_vorbis_comment(packet: bytes) -> None:
+    if packet[:7] != b"\x03vorbis":
+        raise Unreadable("second packet is not a Vorbis comment header")
+    at = 7
+    if at + 4 > len(packet):
+        raise Unreadable("truncated Vorbis comment header")
+    (vendor_len,) = struct.unpack_from("<I", packet, at)
+    at += 4
+    if vendor_len > len(packet) - at:
+        raise Unreadable("truncated Vorbis comment header")
+    strings = [packet[at:at + vendor_len]]
+    at += vendor_len
+    if at + 4 > len(packet):
+        raise Unreadable("truncated Vorbis comment header")
+    (comments,) = struct.unpack_from("<I", packet, at)
+    at += 4
+    for _ in range(comments):
+        if at + 4 > len(packet):
+            raise Unreadable("truncated Vorbis comment list")
+        (size,) = struct.unpack_from("<I", packet, at)
+        at += 4
+        if size > len(packet) - at:
+            raise Unreadable("truncated Vorbis comment list")
+        strings.append(packet[at:at + size])
+        at += size
+    if at + 1 != len(packet) or not (packet[at] & 1):
+        raise Unreadable("Vorbis comment header does not end in its framing bit")
+    for text in strings:
+        try:
+            text.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Unreadable("Vorbis comment header holds non-UTF-8 text") from None
+
+
+def _check_vorbis_codebook(bits: _VorbisBits) -> tuple[int, int, int]:
+    if bits.take(24) != 0x564342:
+        raise Unreadable("Vorbis codebook sync pattern missing")
+    dimensions, entries = bits.take(16), bits.take(24)
+    lengths: collections.Counter[int] = collections.Counter()
+    if bits.take(1):
+        at, length = 0, bits.take(5) + 1
+        while at < entries:
+            number = bits.take(_vorbis_ilog(entries - at))
+            if length > 32:
+                raise Unreadable("Vorbis ordered codebook length passes 32 bits")
+            if number > entries - at:
+                raise Unreadable("Vorbis ordered codebook lengths overrun its entries")
+            lengths[length] += number
+            at, length = at + number, length + 1
+    else:
+        sparse = bits.take(1)
+        for _ in range(entries):
+            if not sparse or bits.take(1):
+                lengths[bits.take(5) + 1] += 1
+    used = sum(lengths.values())
+    if used == 1 and lengths[1] != 1:
+        raise Unreadable("Vorbis codebook with one used entry gives it a codeword longer than one bit")
+    if used > 1:
+        filled = sum(count << (32 - length) for length, count in lengths.items())
+        if filled != 1 << 32:
+            raise Unreadable("Vorbis codebook codewords do not fill their prefix tree")
+    lookup = bits.take(4)
+    if lookup > 2:
+        raise Unreadable("Vorbis codebook lookup type is reserved")
+    if lookup:
+        if not dimensions:
+            raise Unreadable("Vorbis codebook lookup has no dimensions")
+        bits.skip(64)
+        value_bits = bits.take(4) + 1
+        bits.take(1)
+        bits.skip(value_bits * (_vorbis_lookup1_values(entries, dimensions) if lookup == 1 else entries * dimensions))
+    return dimensions, entries, lookup
+
+
+def _check_vorbis_floor(bits: _VorbisBits, books: list[tuple[int, int, int]]) -> None:
+    kind = bits.take(16)
+    if kind > 1:
+        raise Unreadable("Vorbis floor type is reserved")
+    if kind == 0:
+        order, rate, bark_map = bits.take(8), bits.take(16), bits.take(16)
+        bits.skip(14)
+        if not (order and rate and bark_map):
+            raise Unreadable("Vorbis floor 0 has a zero order, rate or bark map size")
+        for _ in range(bits.take(4) + 1):
+            book = bits.take(8)
+            if book >= len(books) or not books[book][2]:
+                raise Unreadable("Vorbis floor 0 names a codebook without vector lookup")
+        return
+    partitions = [bits.take(4) for _ in range(bits.take(5))]
+    dimensions = []
+    for _ in range(max(partitions, default=-1) + 1):
+        dimensions.append(bits.take(3) + 1)
+        subclasses = bits.take(2)
+        if subclasses and bits.take(8) >= len(books):
+            raise Unreadable("Vorbis floor 1 names a missing codebook")
+        for _ in range(1 << subclasses):
+            if bits.take(8) - 1 >= len(books):
+                raise Unreadable("Vorbis floor 1 names a missing codebook")
+    bits.skip(2)
+    range_bits = bits.take(4)
+    values = [0]
+    for number in partitions:
+        values += [bits.take(range_bits) for _ in range(dimensions[number])]
+        if len(values) > 64:
+            raise Unreadable("Vorbis floor 1 has too many X values")
+    if len(set(values)) != len(values):
+        raise Unreadable("Vorbis floor 1 repeats an X value")
+
+
+def _check_vorbis_residue(bits: _VorbisBits, books: list[tuple[int, int, int]]) -> None:
+    if bits.take(16) > 2:
+        raise Unreadable("Vorbis residue type is reserved")
+    begin, end = bits.take(24), bits.take(24)
+    bits.skip(24)
+    if begin > end:
+        raise Unreadable("Vorbis residue range runs backwards")
+    classes, classbook = bits.take(6) + 1, bits.take(8)
+    if classbook >= len(books) or not books[classbook][0]:
+        raise Unreadable("Vorbis residue classbook does not exist or has no dimensions")
+    words = 1
+    for _ in range(books[classbook][0] if classes > 1 else 1):
+        words *= classes
+        if words > books[classbook][1]:
+            raise Unreadable("Vorbis residue classbook has too few entries")
+    cascades = []
+    for _ in range(classes):
+        low = bits.take(3)
+        cascades.append(low | (bits.take(5) << 3 if bits.take(1) else 0))
+    for cascade in cascades:
+        for stage in range(8):
+            if (cascade >> stage) & 1:
+                book = bits.take(8)
+                if book >= len(books) or not books[book][2]:
+                    raise Unreadable("Vorbis residue names a codebook without vector lookup")
+
+
+def _check_vorbis_mapping(bits: _VorbisBits, channels: int, floors: int, residues: int) -> None:
+    if bits.take(16):
+        raise Unreadable("Vorbis mapping type is not zero")
+    submaps = bits.take(4) + 1 if bits.take(1) else 1
+    if bits.take(1):
+        width = _vorbis_ilog(channels - 1)
+        for _ in range(bits.take(8) + 1):
+            magnitude, angle = bits.take(width), bits.take(width)
+            if magnitude == angle or magnitude >= channels or angle >= channels:
+                raise Unreadable("Vorbis mapping couples invalid channels")
+    if bits.take(2):
+        raise Unreadable("Vorbis mapping reserved bits are set")
+    if submaps > 1 and any(bits.take(4) >= submaps for _ in range(channels)):
+        raise Unreadable("Vorbis mapping assigns a channel to an invalid submap")
+    for _ in range(submaps):
+        bits.skip(8)
+        if bits.take(8) >= floors:
+            raise Unreadable("Vorbis mapping names a missing floor")
+        if bits.take(8) >= residues:
+            raise Unreadable("Vorbis mapping names a missing residue")
+
+
+def _check_vorbis_setup(packet: bytes, channels: int) -> None:
+    if packet[:7] != b"\x05vorbis":
+        raise Unreadable("third packet is not a Vorbis setup header")
+    bits = _VorbisBits(packet, 7)
+    books = [_check_vorbis_codebook(bits) for _ in range(bits.take(8) + 1)]
+    for _ in range(bits.take(6) + 1):
+        if bits.take(16):
+            raise Unreadable("Vorbis time domain transform type is not zero")
+    floors = bits.take(6) + 1
+    for _ in range(floors):
+        _check_vorbis_floor(bits, books)
+    residues = bits.take(6) + 1
+    for _ in range(residues):
+        _check_vorbis_residue(bits, books)
+    mappings = bits.take(6) + 1
+    for _ in range(mappings):
+        _check_vorbis_mapping(bits, channels, floors, residues)
+    modes = bits.take(6) + 1
+    for _ in range(modes):
+        bits.skip(1)
+        if bits.take(16) or bits.take(16):
+            raise Unreadable("Vorbis mode window or transform type is not zero")
+        if bits.take(8) >= mappings:
+            raise Unreadable("Vorbis mode names a missing mapping")
+    if not bits.take(1):
+        raise Unreadable("Vorbis setup header lacks its framing bit")
+    if (bits.position + 7) >> 3 != len(packet):
+        raise Unreadable("Vorbis setup header holds bytes after its framing bit")
+
+
 def ogg_fields(asset: dict, data: bytes) -> dict:
-    """The Vorbis identification header's channels, rate and nominal bitrate, and the last page's granule position, found by
-    walking the pages forward from the first."""
+    """Validate Ogg page framing, CRCs, sequence/flags and all three Vorbis headers, then return audio facts."""
     if data[:4] != b"OggS" or len(data) < 27:
         raise Unreadable("not an Ogg stream")
-    lacing = data[27:27 + data[26]]
-    packet = data[27 + len(lacing):27 + len(lacing) + sum(lacing)]
-    if packet[:7] != b"\x01vorbis" or len(packet) < 28:
-        raise Unreadable("the first packet is not a Vorbis identification header")
-    channels, rate, nominal = packet[11], u32(packet, 12), struct.unpack_from("<i", packet, 20)[0]
-    if channels == 0 or rate == 0:
-        raise Unreadable("invalid Vorbis channels or sample rate")
-    at = 0
-    granule: int | None = None
+    at, pages, serial, open_packet = 0, 0, None, False
+    expected_sequence, granule, last_flags = 0, None, 0
+    headers: list[bytes] = []
+    pending = bytearray()
     while at < len(data):
         if data[at:at + 4] != b"OggS" or at + 27 > len(data):
             raise Unreadable("a page does not start where the last one ends")
+        if data[at + 4] != 0:
+            raise Unreadable("unsupported Ogg stream structure version")
+        flags = data[at + 5]
+        if flags & ~7:
+            raise Unreadable("reserved Ogg page flag set")
+        page_granule, page_serial, sequence, stored_crc = struct.unpack_from("<qIII", data, at + 6)
         segments = data[at + 26]
-        page_granule = struct.unpack_from("<q", data, at + 6)[0]
-        if page_granule >= 0:
+        body = at + 27 + segments
+        if body > len(data):
+            raise Unreadable("truncated Ogg segment table")
+        lacing = data[at + 27:body]
+        end = body + sum(lacing)
+        if end > len(data):
+            raise Unreadable("truncated Ogg page body")
+        checked = data[at:at + 22] + b"\0\0\0\0" + data[at + 26:end]
+        if _ogg_crc(checked) != stored_crc:
+            raise Unreadable("Ogg page checksum mismatch")
+        if pages == 0:
+            if not (flags & 2):
+                raise Unreadable("first Ogg page lacks the beginning-of-stream flag")
+            serial = page_serial
+        elif flags & 2:
+            raise Unreadable("beginning-of-stream flag after the first Ogg page")
+        if page_serial != serial:
+            raise Unreadable("Ogg page belongs to another logical stream")
+        if sequence != expected_sequence:
+            raise Unreadable("Ogg page sequence is not contiguous")
+        if bool(flags & 1) != open_packet:
+            raise Unreadable("Ogg continuation flag disagrees with open packet state")
+        expected_sequence += 1
+        pos = body
+        for value in lacing:
+            if len(headers) < 3:
+                pending += data[pos:pos + value]
+            pos += value
+            if value < 255:
+                open_packet = False
+                if len(headers) < 3:
+                    headers.append(bytes(pending))
+                    pending.clear()
+            else:
+                open_packet = True
+        if page_granule < -1:
+            raise Unreadable("negative Ogg granule position")
+        if page_granule != -1:
             granule = page_granule
-        at += 27 + segments + sum(data[at + 27:at + 27 + segments])
-    if at != len(data) or granule is None:
-        raise Unreadable("the pages do not end at the end of the file")
+        last_flags = flags
+        pages += 1
+        at = end
+    if open_packet:
+        raise Unreadable("Ogg stream ends inside a packet")
+    if not (last_flags & 4):
+        raise Unreadable("last Ogg page lacks the end-of-stream flag")
+    if len(headers) < 3:
+        raise Unreadable("fewer than the three Vorbis headers")
+    identification, comment, setup = headers
+    if identification[:7] != b"\x01vorbis" or len(identification) != 30:
+        raise Unreadable("the first packet is not a Vorbis identification header")
+    version, channels, rate = struct.unpack_from("<IBI", identification, 7)
+    nominal = struct.unpack_from("<i", identification, 20)[0]
+    if version != 0 or channels == 0 or rate == 0 or not (identification[29] & 1):
+        raise Unreadable("invalid Vorbis identification header")
+    small, large = identification[28] & 15, identification[28] >> 4
+    if not 6 <= small <= large <= 13:
+        raise Unreadable("Vorbis block sizes out of range")
+    _check_vorbis_comment(comment)
+    _check_vorbis_setup(setup, channels)
+    if granule is None:
+        raise Unreadable("no Ogg page holds a non-negative granule position")
     return expect({"samples": granule, "nominalBitrate": nominal}, format="vorbis", channels=channels, sampleRate=rate,
                   durationSeconds=round(granule / rate, 3))
 
@@ -890,15 +1175,48 @@ def bank_sample_fields(stream: bytes, start: int, length: int) -> dict:
 
 
 def bink_fields(asset: dict, data: bytes) -> dict:
-    """The Bink header's frame count, size, frame rate and audio track count."""
+    """Validate the Bink header, frame index, largest-frame bound, and per-frame audio packet framing."""
     if data[:3] != b"BIK" or len(data) < 44:
         raise Unreadable("not a Bink file")
-    frames = u32(data, 8)
-    width, height, numerator, denominator = struct.unpack_from("<4I", data, 20)
-    if not (frames and width and height and numerator and denominator):
+    size_field, frames, largest, _frames2, width, height, numerator, denominator, _flags, tracks = struct.unpack_from(
+        "<10I", data, 4
+    )
+    if size_field + 8 != len(data):
+        raise Unreadable("stored Bink file size disagrees with the file")
+    if not 0 < frames <= MAX_BINK_FRAMES or tracks > MAX_BINK_TRACKS:
+        raise Unreadable("Bink frame or track count out of bounds")
+    if not (width and height and numerator and denominator):
         raise Unreadable("a zero header field")
+    index = 44 + 12 * tracks
+    table_end = index + 4 * (frames + 1)
+    if table_end > len(data):
+        raise Unreadable("Bink frame index runs past the file")
+    offsets = struct.unpack_from(f"<{frames + 1}I", data, index)
+    if offsets[0] & ~1 != table_end:
+        raise Unreadable("first Bink frame does not follow the index")
+    if offsets[frames] & ~1 != len(data):
+        raise Unreadable("Bink frame index does not end at the end of the file")
+    biggest = 0
+    for number in range(frames):
+        start, end = offsets[number] & ~1, offsets[number + 1] & ~1
+        if end > len(data):
+            raise Unreadable("Bink frame index runs past the file")
+        if end <= start:
+            raise Unreadable("Bink frame index is not increasing")
+        biggest = max(biggest, end - start)
+        at = start
+        for _track in range(tracks):
+            if at + 4 > end:
+                raise Unreadable("Bink audio packet size runs past its frame")
+            (packet_size,) = struct.unpack_from("<I", data, at)
+            at += 4
+            if packet_size > end - at:
+                raise Unreadable("Bink audio packet runs past its frame")
+            at += packet_size
+    if biggest != largest:
+        raise Unreadable("Bink largest-frame field disagrees with the index")
     return expect({"fps": round(numerator / denominator, 3), "fpsRational": [numerator, denominator],
-                   "audioTracks": u32(data, 0x28)},
+                   "audioTracks": tracks},
                   format="bink-" + data[:4].decode("latin-1"), width=width, height=height,
                   durationSeconds=round(frames * denominator / numerator, 3), frames=frames)
 
@@ -928,6 +1246,8 @@ def camd_fields(asset: dict, record: bytes, report: "Report") -> dict:
 def damage_fields(payload: bytes) -> dict:
     """A damage texture: its level count, then each level n, a square of side 2**n at one byte per texel, smallest
     first, filling the payload exactly."""
+    if len(payload) < 4:
+        raise Unreadable("truncated damage texture header")
     (levels,) = struct.unpack_from("<i", payload, 0)
     if not -1 <= levels < 16 or 4 + sum(4 ** n for n in range(levels + 1)) != len(payload):
         raise Unreadable("the levels do not fill the payload")

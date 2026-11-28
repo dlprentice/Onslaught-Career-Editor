@@ -139,6 +139,34 @@ def missing_submodules(path: str, root: pathlib.Path = ROOT) -> list[str]:
     return [name for name in NEEDS_SUBMODULES.get(path, ()) if not (root / name / ".git").exists()]
 
 
+def _find_case_insensitive_file(root: pathlib.Path, rel: str) -> pathlib.Path | None:
+    """Resolve a POSIX-relative file path case-insensitively under root."""
+    if not root.is_dir():
+        return None
+    current = root
+    parts = pathlib.PurePosixPath(rel).parts
+    for index, part in enumerate(parts):
+        wanted = part.casefold()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.casefold() == wanted]
+        except OSError:
+            return None
+        if not matches:
+            return None
+        if len(matches) > 1:
+            # Ambiguous collision on disk: report present so the suite runs and fails closed instead of skipping.
+            return pathlib.Path(matches[0].path)
+        entry = matches[0]
+        is_last = index == len(parts) - 1
+        if is_last:
+            return pathlib.Path(entry.path) if entry.is_file(follow_symlinks=False) else None
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            return None
+        current = pathlib.Path(entry.path)
+    return None
+
+
 def missing_retail_file(command: tuple[str, ...], host_os: str) -> pathlib.Path | None:
     """The absent default-Steam retail file for a retail self-test when BEA_GAME is unset, or None when it can run."""
 
@@ -150,7 +178,11 @@ def missing_retail_file(command: tuple[str, ...], host_os: str) -> pathlib.Path 
     else:
         game = pathlib.Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
     candidate = game / rel
-    return None if candidate.is_file() else candidate
+    if candidate.is_file():
+        return None
+    if host_os != "nt" and _find_case_insensitive_file(game, rel) is not None:
+        return None
+    return candidate
 
 
 def skip_reason(command: tuple[str, ...], host_os: str, root: pathlib.Path = ROOT) -> str | None:
@@ -382,6 +414,16 @@ class RunToolTestsSelfTest(unittest.TestCase):
                 )
                 steam_file.parent.mkdir(parents=True)
                 steam_file.write_bytes(b"placeholder")
+                self.assertIsNone(skip_reason(suite, "posix"))
+                # Mixed-case DATA/WORLDHEADERS.DAT under default Steam on Linux must also be detected.
+                steam_file.unlink()
+                steam_file.parent.rmdir()
+                mixed_file = (
+                    pathlib.Path(temporary)
+                    / ".local/share/Steam/steamapps/common/Battle Engine Aquila/DATA/WORLDHEADERS.DAT"
+                )
+                mixed_file.parent.mkdir(parents=True)
+                mixed_file.write_bytes(b"placeholder")
                 self.assertIsNone(skip_reason(suite, "posix"))
             # Explicit BEA_GAME (even empty) must never be silently skipped.
             with mock.patch.dict(os.environ, {**clean_env, "BEA_GAME": ""}, clear=True):

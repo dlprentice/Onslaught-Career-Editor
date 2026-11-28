@@ -2645,7 +2645,14 @@ def code_references(decomp: Path | None) -> dict:
     if _has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
         raise CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
     decomp = Path(os.path.abspath(raw_decomp))
-    src = decomp / "src"
+    with os.scandir(decomp) as entries:
+        src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    if len(src_matches) > 1:
+        names = ", ".join(sorted(entry.name for entry in src_matches))
+        raise CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
+    if not src_matches:
+        raise CatalogInputError("the selected source has no src directory")
+    src = Path(src_matches[0].path)
     if src.is_symlink():
         raise CatalogInputError("the selected source and its src directory must not be symlinks")
     if not src.is_dir():
@@ -2653,7 +2660,7 @@ def code_references(decomp: Path | None) -> dict:
     head = git_head_of(decomp)
     refs["source"] = (f"selected source src/ (git HEAD {head}; working tree not verified)" if head else
                       "selected source src/ (unknown commit)")
-    for path in sorted(src.glob("*.cpp"), key=lambda p: p.name.casefold()):
+    for path in sorted(src.glob("*.cpp", case_sensitive=False), key=lambda p: p.name.casefold()):
         function = None
         for number, line in enumerate(read_install_file(path).decode("latin-1").splitlines(), 1):
             m = FUNCTION_RE.match(line)

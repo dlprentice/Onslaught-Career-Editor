@@ -888,6 +888,38 @@ class OutputBoundaryTests(unittest.TestCase):
                 self.assertEqual(2, caught_root.exception.code)
             self.assertFalse(out_dir.exists())
 
+    def test_build_census_resolves_mixed_case_data_root_and_refuses_symlinks_or_collisions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="census-mixed-case-") as directory:
+            root = Path(directory)
+            mc_data = root / "mc_data"
+            meshes = mc_data / "RESOURCES" / "MESHES"
+            scripts = mc_data / "missionscripts" / "100"
+            meshes.mkdir(parents=True)
+            scripts.mkdir(parents=True)
+            (mc_data / "Default Physics.dat").write_bytes(_physics_fixture())
+            compressed = zlib.compress(_catalog_stream(name="MixedCaseMesh"))
+            (meshes / "M_MIXED.MSH.AYA").write_bytes(struct.pack("<I", len(compressed)) + compressed)
+            (scripts / "Actor.MSL").write_text('PlayAnimation("Idle", FALSE, TRUE);\n', encoding="utf-8")
+
+            report = census.build_census(mc_data)
+            self.assertEqual(1, report["meshSummary"]["meshes"])
+            self.assertEqual(1, report["missionAnimationCalls"]["sites"])
+
+            # Ambiguous case-colliding directory under mc_data must fail closed.
+            (mc_data / "resources").mkdir()
+            with self.assertRaisesRegex(ValueError, "ambiguous case-colliding"):
+                census.build_census(mc_data)
+
+            # Symlinked mixed-case required path must fail closed with ArchiveObservationError.
+            sym_data = root / "sym_data"
+            (sym_data / "RESOURCES" / "MESHES").mkdir(parents=True)
+            (sym_data / "missionscripts").mkdir()
+            ext_phys = root / "ext_physics.dat"
+            ext_phys.write_bytes(_physics_fixture())
+            (sym_data / "Default Physics.dat").symlink_to(ext_phys)
+            with self.assertRaises(census.ArchiveObservationError):
+                census.build_census(sym_data)
+
 
 DATA_ROOT = Path(
     os.environ.get(

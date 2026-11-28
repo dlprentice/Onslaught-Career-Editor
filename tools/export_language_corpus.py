@@ -54,8 +54,14 @@ def _has_traversal_or_reparse_component(path: Path, *, allow_missing_tail: bool 
     return False
 
 
-def _read_regular_bytes(path: Path) -> bytes:
-    """Read a regular file once without following symlinks or '..' traversal."""
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+DEFAULT_STF_PATH = Path("game/data/MissionScripts/text/text.stf")
+
+
+def _read_regular_bytes(path: Path, max_bytes: int | None = None) -> bytes:
+    """Read a regular file once without following symlinks or '..' traversal, within max_bytes."""
+    if max_bytes is None:
+        max_bytes = MAX_INPUT_BYTES
     raw = Path(path)
     if ".." in raw.parts:
         raise ValueError(f"parent directory traversal is not allowed: {path}")
@@ -66,16 +72,19 @@ def _read_regular_bytes(path: Path) -> bytes:
     if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
-        current_fd = os.open(parts[0], dir_flags)
+        current_fd: int | None = None
         try:
+            current_fd = os.open(parts[0], dir_flags)
             for index, component in enumerate(parts[1:]):
                 is_last = index == len(parts) - 2
                 child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
                 os.close(current_fd)
                 current_fd = child_fd
             fd = current_fd
+            current_fd = None
         except BaseException:
-            os.close(current_fd)
+            if current_fd is not None:
+                os.close(current_fd)
             raise
     else:
         if _has_traversal_or_reparse_component(abs_path):
@@ -86,10 +95,15 @@ def _read_regular_bytes(path: Path) -> bytes:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"not a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise ValueError(f"exceeds {max_bytes}-byte limit: {path}")
         with os.fdopen(fd, "rb", closefd=False) as f:
-            return f.read()
+            data = f.read(max_bytes + 1)
     finally:
         os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"exceeds {max_bytes}-byte limit: {path}")
+    return data
 
 
 def _tsv_cell(value: object) -> str:
@@ -127,8 +141,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--stf",
         type=_nonempty_path,
-        default=Path("game/data/MissionScripts/text/text.stf"),
-        help="Optional STF mapping file (default: game/data/MissionScripts/text/text.stf)",
+        default=None,
+        help=f"Optional STF mapping file (default when present: {DEFAULT_STF_PATH})",
     )
     ap.add_argument(
         "--out-dir",
@@ -140,26 +154,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def export_corpus(language_dir: Path, stf_path: Path, out_dir: Path) -> dict[str, object]:
+def _resolve_optional_default_stf() -> Path | None:
+    if _has_traversal_or_reparse_component(DEFAULT_STF_PATH, allow_missing_tail=True):
+        return None
+    try:
+        info = os.lstat(DEFAULT_STF_PATH)
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return DEFAULT_STF_PATH
+    return None
+
+
+def export_corpus(language_dir: Path, stf_path: Path | None, out_dir: Path) -> dict[str, object]:
     raw_language_dir = Path(language_dir)
     if _has_traversal_or_reparse_component(raw_language_dir):
         raise SystemExit(f"language directory does not exist or is not a regular directory: {raw_language_dir}")
     language_dir = Path(os.path.abspath(raw_language_dir))
     if language_dir.is_symlink() or not language_dir.is_dir():
         raise SystemExit(f"language directory does not exist or is not a regular directory: {language_dir}")
-    raw_stf_path = Path(stf_path)
-    if _has_traversal_or_reparse_component(raw_stf_path, allow_missing_tail=True):
-        raise SystemExit(f"refusing symlink or parent traversal in STF input: {raw_stf_path}")
-    stf_path = Path(os.path.abspath(raw_stf_path))
+
     out_dir = _absolutize_preserving_traversal(out_dir)
 
     id_to_name: dict[int, str] = {}
-    stf_exists = False
-    if stf_path.is_symlink():
-        raise SystemExit(f"refusing symlink STF input: {stf_path}")
-    if stf_path.is_file():
-        id_to_name = langdat.parse_text_stf_bytes(_read_regular_bytes(stf_path))
-        stf_exists = True
+    stf_abs: Path | None = None
+    if stf_path is not None:
+        raw_stf_path = Path(stf_path)
+        if _has_traversal_or_reparse_component(raw_stf_path, allow_missing_tail=True):
+            raise SystemExit(f"refusing symlink or parent traversal in STF input: {raw_stf_path}")
+        try:
+            stf_bytes = _read_regular_bytes(raw_stf_path)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"cannot read STF input {raw_stf_path}: {exc}") from None
+        id_to_name = langdat.parse_text_stf_bytes(stf_bytes)
+        stf_abs = Path(os.path.abspath(raw_stf_path))
 
     files = sorted(
         p for p in language_dir.glob("*.dat", case_sensitive=False)
@@ -182,19 +210,26 @@ def export_corpus(language_dir: Path, stf_path: Path, out_dir: Path) -> dict[str
             )
         seen_stems[stem_key] = path
 
+    parsed_inputs: list[tuple[Path, bytes, langdat.LangDat, list[dict[str, object]]]] = []
+    for path in files:
+        try:
+            data = _read_regular_bytes(path)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"cannot read language file {path}: {exc}") from None
+        lang = langdat.parse_lang_dat_bytes(data, path=path)
+        rows = [langdat.entry_record(lang, data, entry, id_to_name=id_to_name) for entry in lang.entries]
+        parsed_inputs.append((path, data, lang, rows))
+
     merged: dict[int, dict[str, object]] = {}
     language_summary: list[dict[str, object]] = []
 
     protected_sources = (
-        (language_dir, *files, stf_path)
-        if stf_exists
+        (language_dir, *files, stf_abs)
+        if stf_abs is not None
         else (language_dir, *files)
     )
     with SecuredOutputRoot(out_dir, protected_sources=protected_sources) as output:
-        for path in files:
-            data = _read_regular_bytes(path)
-            lang = langdat.parse_lang_dat_bytes(data, path=path)
-            rows = [langdat.entry_record(lang, data, entry, id_to_name=id_to_name) for entry in lang.entries]
+        for path, data, lang, rows in parsed_inputs:
 
             json_payload = {
                 "path": str(path),
@@ -331,6 +366,71 @@ def run_self_test() -> int:
                 pass
             assert not bad_out.exists()
 
+        # Explicit --stf with a missing file, directory, or symlink must fail closed rather than silently emitting 0 names.
+        stf_link = root / "stf-link.stf"
+        stf_link.symlink_to(stf)
+        for bad_stf in (root / "missing.stf", lang_dir, stf_link):
+            bad_out = root / "bad-explicit-stf-out"
+            try:
+                main(["--language-dir", str(lang_dir), "--stf", str(bad_stf), "--out-dir", str(bad_out)])
+                raise AssertionError(f"explicit invalid --stf should fail closed: {bad_stf}")
+            except SystemExit:
+                pass
+            assert not bad_out.exists()
+
+        # Omitting --stf skips cleanly when the default path is absent, and loads it when present as a regular file.
+        import contextlib
+        import io
+        cwd_before = os.getcwd()
+        try:
+            empty_cwd = root / "cwd-no-default"
+            empty_cwd.mkdir()
+            os.chdir(empty_cwd)
+            no_stf_out = root / "no-stf-out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert main(["--language-dir", str(lang_dir), "--out-dir", str(no_stf_out)]) == 0
+            assert json.loads((no_stf_out / "summary.json").read_text(encoding="utf-8"))["stf_names_loaded"] == 0
+
+            default_stf = empty_cwd / DEFAULT_STF_PATH
+            default_stf.parent.mkdir(parents=True)
+            default_stf.write_text("#define TEXT_HELLO 42\n", encoding="utf-8")
+            with_default_out = root / "with-default-stf-out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert main(["--language-dir", str(lang_dir), "--out-dir", str(with_default_out)]) == 0
+            assert json.loads((with_default_out / "summary.json").read_text(encoding="utf-8"))["stf_names_loaded"] == 1
+        finally:
+            os.chdir(cwd_before)
+
+        # Bounded reads must refuse inputs exceeding MAX_INPUT_BYTES and non-regular files (e.g. FIFOs).
+        try:
+            _read_regular_bytes(lang_dir / "ENGLISH.DAT", max_bytes=len(dat) - 1)
+            raise AssertionError("oversized .dat should be refused by _read_regular_bytes")
+        except ValueError as exc:
+            assert "limit" in str(exc)
+        global MAX_INPUT_BYTES
+        saved_limit = MAX_INPUT_BYTES
+        try:
+            MAX_INPUT_BYTES = len(dat) - 1
+            oversized_out = root / "oversized-out"
+            try:
+                export_corpus(lang_dir, None, oversized_out)
+                raise AssertionError("oversized .dat should fail closed in export_corpus")
+            except SystemExit as exc:
+                assert "limit" in str(exc)
+            assert not oversized_out.exists()
+        finally:
+            MAX_INPUT_BYTES = saved_limit
+        if hasattr(os, "mkfifo"):
+            fifo = root / "pipe.stf"
+            os.mkfifo(fifo)
+            fifo_out = root / "fifo-out"
+            try:
+                export_corpus(lang_dir, fifo, fifo_out)
+                raise AssertionError("FIFO STF input should be refused")
+            except SystemExit:
+                pass
+            assert not fifo_out.exists()
+
     print("export_language_corpus self-test: PASS")
     return 0
 
@@ -339,7 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return run_self_test()
-    summary = export_corpus(args.language_dir, args.stf, args.out_dir)
+    stf_path = args.stf if args.stf is not None else _resolve_optional_default_stf()
+    summary = export_corpus(args.language_dir, stf_path, args.out_dir)
     print(json.dumps(summary, indent=2))
     return 0
 

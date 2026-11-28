@@ -175,12 +175,60 @@ def strip_fenced_code(text: str) -> str:
     return "".join(out)
 
 
+_ATX_START_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+
+
+def _inline_block_end(text: str, pos: int) -> int:
+    """Return the end offset of the CommonMark inline block (paragraph or ATX heading) containing pos."""
+    n = len(text)
+    line_start = text.rfind("\n", 0, pos) + 1
+    nl = text.find("\n", pos)
+    line_end = n if nl < 0 else nl
+    first_line = text[line_start:line_end].rstrip("\r")
+    bq_depth = 0
+    first_content = first_line
+    while True:
+        m = re.match(r"^ {0,3}> ?", first_content)
+        if not m:
+            break
+        bq_depth += 1
+        first_content = first_content[m.end():]
+    if _ATX_START_RE.match(first_content):
+        return line_end
+    block_end = line_end
+    cursor = line_end + 1 if nl >= 0 else n
+    while cursor < n:
+        next_nl = text.find("\n", cursor)
+        next_end = n if next_nl < 0 else next_nl
+        raw = text[cursor:next_end].rstrip("\r")
+        if bq_depth:
+            content = _strip_bq_prefix(raw, bq_depth)
+            if content is None:
+                if not raw.strip():
+                    break
+                content = raw
+        else:
+            if re.match(r"^ {0,3}>", raw):
+                break
+            content = raw
+        if not content.strip() or _ATX_START_RE.match(content):
+            break
+        block_end = next_end
+        if next_nl < 0:
+            break
+        cursor = next_nl + 1
+    return block_end
+
+
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
-    """Ranges whose apparent ``[label](target)`` syntax is literal code."""
+    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
     ranges: List[Tuple[int, int]] = []
     n = len(text)
     i = 0
     while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
         if text[i] != "`":
             i += 1
             continue
@@ -188,15 +236,13 @@ def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
         while i < n and text[i] == "`":
             i += 1
         ticks = i - start
-        line_end = text.find("\n", i)
-        if line_end < 0:
-            line_end = n
+        block_end = _inline_block_end(text, start)
         j = i
         found_end = -1
-        while j < line_end:
+        while j < block_end:
             if text[j] == "`":
                 close_start = j
-                while j < line_end and text[j] == "`":
+                while j < block_end and text[j] == "`":
                     j += 1
                 if j - close_start == ticks:
                     found_end = j
@@ -492,6 +538,9 @@ def self_test() -> int:
                 "```md\n[fenced](orphan.md)\n```\n"
                 "````md\n```\n[nested](orphan.md)\n```\n````\n"
                 "~~~\n[tilde](orphan.md)\n~~~\n"
+                "`foo\n[not-a-link](orphan.md)\nbar`\n"
+                "> `quoted\n> [not-a-link](orphan.md)\n> end`\n"
+                "an odd ` tick\n\n[after-blank](target.md)\n\nanother ` tick\n"
                 '[a [b]](target.md "see [fake](orphan.md)") '
                 '[![img](titled.md "inner [fake2](orphan.md)")](target.md "outer [fake3](orphan.md)")\n',
                 encoding="utf-8",

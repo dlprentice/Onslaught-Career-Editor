@@ -1042,7 +1042,9 @@ class MetadataGateTests(unittest.TestCase):
         self.assertEqual(about_rows, [])
         counts = self.report.counts
         self.assertEqual(counts["metadata rows whose every field equals the gate's reading"]
-                         + counts["unplaced metadata rows whose fields follow their details"], len(self.rows))
+                         + counts["unplaced metadata rows whose fields follow their details"]
+                         + counts["rows neither the gate nor the row can read"], len(self.rows))
+        self.assertEqual(counts["rows neither the gate nor the row can read"], 2)  # header-only hello.ogg and PC_100_exact.vid
         forms = {row["form"] for row in self.rows}
         self.assertLessEqual({"dds-file", "descriptor-text", "png", "tga", "jpeg", "byte-sprite", "pe-icon", "voice",
                               "music", "bank-sample", "video", "animation", "loose-mesh", "terrain-heightfield",
@@ -1929,6 +1931,63 @@ class BoundaryTests(unittest.TestCase):
                     gate.jpeg_fields(bad_jpg)
                 with self.assertRaises(media_fixtures.media.FormatError):
                     media_fixtures.media.walk_jpeg(bad_jpg)
+
+        # ogg_fields and bink_fields must match media_readers.walk_ogg and walk_bink on structural errors.
+        good_bink = media_fixtures.bink_file([([b"\x10" * 8], b"\x20" * 30), ([b"\x11" * 4], b"\x21" * 50)])
+        bink_out = gate.bink_fields({}, good_bink)
+        self.assertEqual((bink_out["width"], bink_out["height"], bink_out["frames"], bink_out["_details"]["audioTracks"]),
+                         (64, 48, 2, 1))
+        truncated_bink = b"BIKi" + struct.pack("<10I", 999999, 10, 999, 0, 64, 64, 30, 1, 0, 5)
+        bad_binks = [
+            ("truncated inconsistent header", truncated_bink),
+            ("size field mismatch", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], size_delta=1)),
+            ("too many tracks", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], tracks=300)),
+            ("first frame offset wrong", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], first=100)),
+            ("last frame offset wrong", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], last=10)),
+            ("backwards frame index", media_fixtures.bink_index_backwards()),
+            ("audio packet size past frame", media_fixtures.bink_file([([b"\x10\x10"], b"")], tracks=2)),
+            ("audio packet past frame", media_fixtures.bink_overlong_audio()),
+            ("largest frame disagrees", media_fixtures.bink_file([([b"\x10" * 4], b"\x20" * 16)], largest=1)),
+        ]
+        for label, bad_bink in bad_binks:
+            with self.subTest(bink=label):
+                with self.assertRaises(gate.Unreadable):
+                    gate.bink_fields({}, bad_bink)
+                with self.assertRaises(media_fixtures.media.FormatError):
+                    media_fixtures.media.walk_bink(bad_bink)
+
+        ident = media_fixtures.identification(1, 22050)
+        forged_ogg = b"OggS\x00\x00" + struct.pack("<qIII", 1000, 1, 99, 0) + bytes([1, len(ident)]) + ident
+        good_ogg = (
+            media_fixtures.page(2, 0, 0, [ident])
+            + media_fixtures.page(0, 0, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+            + media_fixtures.page(4, 2205, 2, [b"\x01" * 20])
+        )
+        bad_oggs = [
+            ("zero CRC missing BOS/EOS seq 99 no comment/setup", forged_ogg),
+            ("bad CRC bit flip", good_ogg[:30] + bytes([good_ogg[30] ^ 1]) + good_ogg[31:]),
+            ("missing EOS", media_fixtures.page(2, 0, 0, [ident])
+             + media_fixtures.page(0, 100, 1, [media_fixtures.comment(), media_fixtures.setup_header()])),
+            ("missing BOS", media_fixtures.page(4, 100, 0, [ident, media_fixtures.comment(), media_fixtures.setup_header()])),
+            ("sequence gap", media_fixtures.page(2, 0, 0, [ident])
+             + media_fixtures.page(4, 100, 5, [media_fixtures.comment(), media_fixtures.setup_header()])),
+            ("mismatched serial", media_fixtures.page(2, 0, 0, [ident], serial=1)
+             + media_fixtures.page(4, 100, 1, [media_fixtures.comment(), media_fixtures.setup_header()], serial=2)),
+            ("missing setup header", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment()])),
+            ("bad comment framing bit", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment()[:-1] + b"\x00", media_fixtures.setup_header()])),
+            ("corrupt setup header", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), b"\x05vorbis\x00\x00\x00"])),
+            ("trailing byte after setup framing bit", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), media_fixtures.setup_header() + b"\x00"])),
+            ("invalid block sizes", media_fixtures.page(6, 100, 0, [media_fixtures.identification(blocks=0x67), media_fixtures.comment(), media_fixtures.setup_header()])),
+        ]
+        for label, bad_ogg in bad_oggs:
+            with self.subTest(ogg=label):
+                with self.assertRaises(gate.Unreadable):
+                    gate.ogg_fields({}, bad_ogg)
+                with self.assertRaises(media_fixtures.media.FormatError):
+                    media_fixtures.media.walk_ogg(bad_ogg)
+
+        with self.assertRaises(gate.Unreadable):
+            gate.damage_fields(b"\x00\x00")
 
 
 if __name__ == "__main__":

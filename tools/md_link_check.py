@@ -253,12 +253,60 @@ def strip_fenced_code(text: str) -> str:
     return "".join(out)
 
 
+_ATX_START_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+
+
+def _inline_block_end(text: str, pos: int) -> int:
+    """Return the end offset of the CommonMark inline block (paragraph or ATX heading) containing pos."""
+    n = len(text)
+    line_start = text.rfind("\n", 0, pos) + 1
+    nl = text.find("\n", pos)
+    line_end = n if nl < 0 else nl
+    first_line = text[line_start:line_end].rstrip("\r")
+    bq_depth = 0
+    first_content = first_line
+    while True:
+        m = re.match(r"^ {0,3}> ?", first_content)
+        if not m:
+            break
+        bq_depth += 1
+        first_content = first_content[m.end():]
+    if _ATX_START_RE.match(first_content):
+        return line_end
+    block_end = line_end
+    cursor = line_end + 1 if nl >= 0 else n
+    while cursor < n:
+        next_nl = text.find("\n", cursor)
+        next_end = n if next_nl < 0 else next_nl
+        raw = text[cursor:next_end].rstrip("\r")
+        if bq_depth:
+            content = _strip_bq_prefix(raw, bq_depth)
+            if content is None:
+                if not raw.strip():
+                    break
+                content = raw
+        else:
+            if re.match(r"^ {0,3}>", raw):
+                break
+            content = raw
+        if not content.strip() or _ATX_START_RE.match(content):
+            break
+        block_end = next_end
+        if next_nl < 0:
+            break
+        cursor = next_nl + 1
+    return block_end
+
+
 def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
-    """Ranges whose apparent ``[label](target)`` syntax is literal code."""
+    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
     ranges: List[Tuple[int, int]] = []
     n = len(text)
     i = 0
     while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
         if text[i] != "`":
             i += 1
             continue
@@ -266,15 +314,13 @@ def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
         while i < n and text[i] == "`":
             i += 1
         ticks = i - start
-        line_end = text.find("\n", i)
-        if line_end < 0:
-            line_end = n
+        block_end = _inline_block_end(text, start)
         j = i
         found_end = -1
-        while j < line_end:
+        while j < block_end:
             if text[j] == "`":
                 close_start = j
-                while j < line_end and text[j] == "`":
+                while j < block_end and text[j] == "`":
                     j += 1
                 if j - close_start == ticks:
                     found_end = j
@@ -517,11 +563,77 @@ def resolve_local_target(md_path: Path, target: str, root: Path = REPO_ROOT) -> 
     return (md_path.parent / target).resolve()
 
 
+def _unwrap_inline_links(text: str) -> str:
+    """Replace inline images/links (including parenthesized URLs/titles) and reference links with their label text."""
+    code_ranges = inline_code_ranges(text)
+    code_starts = [start for start, _end in code_ranges]
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        code_end = _code_span_end(i, code_ranges, code_starts)
+        if code_end is not None:
+            out.append(text[i:code_end])
+            i = code_end
+            continue
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        is_image = text[i] == "!" and i + 1 < n and text[i + 1] == "["
+        if text[i] == "[" or is_image:
+            open_bracket = i + 1 if is_image else i
+            j = open_bracket + 1
+            bracket_depth = 0
+            close_bracket = -1
+            while j < n:
+                span_end = _code_span_end(j, code_ranges, code_starts)
+                if span_end is not None:
+                    j = span_end
+                    continue
+                ch = text[j]
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == "[":
+                    bracket_depth += 1
+                elif ch == "]":
+                    if bracket_depth == 0:
+                        close_bracket = j
+                        break
+                    bracket_depth -= 1
+                j += 1
+            if close_bracket >= 0 and close_bracket + 1 < n and _code_span_end(close_bracket + 1, code_ranges, code_starts) is None:
+                if text[close_bracket + 1] == "(":
+                    scanned = _scan_link_target(text, close_bracket + 2, limit=n)
+                    if scanned is not None:
+                        _raw_target, end_pos = scanned
+                        out.append(_unwrap_inline_links(text[open_bracket + 1:close_bracket]))
+                        i = end_pos
+                        continue
+                elif text[close_bracket + 1] == "[":
+                    k = close_bracket + 2
+                    close_ref = -1
+                    while k < n:
+                        if text[k] == "\\" and k + 1 < n:
+                            k += 2
+                            continue
+                        if text[k] == "]":
+                            close_ref = k
+                            break
+                        k += 1
+                    if close_ref >= 0:
+                        out.append(_unwrap_inline_links(text[open_bracket + 1:close_bracket]))
+                        i = close_ref + 1
+                        continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def heading_text(markdown: str) -> str:
     """The text of a heading as it renders: images and links to their text, HTML tags, code ticks and emphasis marks dropped."""
-    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", markdown)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
+    text = _unwrap_inline_links(markdown)
     text = re.sub(r"<[^>]+>", "", text)
     text = text.replace("`", "").replace("*", "").replace("~~", "")
     return re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", text)
@@ -637,8 +749,14 @@ def self_test() -> int:
         ("Native main menu / (draft)", "native-main-menu--draft"), ("<b>Tags</b> go", "tags-go"), ("Dashes - and – dashes", "dashes---and--dashes"),
         ("Re\u0301sume\u0301", "re\u0301sume\u0301"), ("Trailing <i>tag</i> ", "trailing-tag"), ("![Alt text](img.png) after", "alt-text-after"),
         ("[Ref][1] text", "ref-text"), ("snake_case_name", "snake_case_name"),
+        ('See [B](b.md "my (note) extra")', "see-b"), ("See [X](foo_(1).md)", "see-x"),
+        ('See ![Img](pic_(1).png "cap (1)") after', "see-img-after"),
+        ('See [![Nested](pic_(1).png)](b.md "my (note)")', "see-nested"),
+        ('See [A](a.md "note (1)") and [B](b.md "note (2)")', "see-a-and-b"),
     ]
     failures += [f"slug of {text!r}: {slugify(text)!r}, expected {want!r}" for text, want in slugs if slugify(text) != want]
+    if heading_text("See [X](foo_(1).md)") != "See X":
+        failures.append(f"heading_text('See [X](foo_(1).md)')={heading_text('See [X](foo_(1).md)')!r}, expected 'See X'")
     doc = ("# Title\n\n## Same\n\n### Same\n\n## Same\n\n```\n# Not a heading\n```\n\n    # indented code\n\n#### Closed ####\n\n<a id=\"raw-id\"></a>\n\n"
            "####### Seven hashes\n\n#NoSpace\n\n## \n\n<a name='old-name'></a> <A NAME=\"Upper-Name\"></A>\n")
     expected = {"title", "same", "same-1", "same-2", "closed", "raw-id", "old-name", "Upper-Name"}
@@ -664,9 +782,21 @@ def self_test() -> int:
             "```md\n[fenced-after-inline-ticks](missing-after-inline.md)\n```\n"
             "````md\n```python\n[nested-4tick](missing-4tick.md)\n```\n````\n"
             "~~~\n[tilde-fenced](missing-tilde.md)\n~~~\n"
-            "an odd ` tick\n[odd](b.md#odd-tick-missing)\nanother ` tick\n",
+            "an odd ` tick\n\n[odd](b.md#odd-tick-missing)\n\nanother ` tick\n\n"
+            "`foo\n[not-a-link](missing-multiline-code.md)\nbar`\n\n"
+            "> `quoted\n> [not-a-link](missing-quoted-code.md)\n> end`\n\n"
+            "an unclosed ` tick\n## Heading [in-heading](b.md#heading-link-missing)\nanother ` tick\n\n"
+            "[see-b](b.md#see-b) [see-x](b.md#see-x) [see-img](b.md#see-img-after)\n",
             encoding="utf-8")
-        (root / "b.md").write_text("# B\n\n## Target heading\n\n<A NAME=\"Upper-Name\"></A>\n", encoding="utf-8")
+        (root / "b.md").write_text(
+            "# B\n\n## Target heading\n\n"
+            '## See [B](b.md "my (note) extra")\n\n'
+            "## See [X](foo_(1).md)\n\n"
+            '## See ![Img](pic_(1).png "cap (1)") after\n\n'
+            "<A NAME=\"Upper-Name\"></A>\n",
+            encoding="utf-8")
+        (root / "foo_(1).md").write_text("# Foo\n", encoding="utf-8")
+        (root / "pic_(1).png").write_bytes(b"png")
         (root / "my file.md").write_text("# Space\n", encoding="utf-8")
         (root / "dir.md").mkdir()
         (root / "notes.txt").write_text("text", encoding="utf-8")
@@ -682,11 +812,12 @@ def self_test() -> int:
                        ("#does-not-exist", "anchor"), ("missing-titled.md", "path"),
                        ("missing-parens.md", "path"), ("missing-code-label.md", "path"),
                        ("b.md#bad-after", "anchor"), ("b.md#odd-tick-missing", "anchor"),
+                       ("b.md#heading-link-missing", "anchor"),
                        ("../VALIDATION.md#no-such-entry", "anchor"), ("VALIDATION.md#moved-entry", "anchor")])
         if got != want:
             failures.append(f"check_links found {got}, expected {want}")
-        if total != 40:
-            failures.append(f"check_links counted {total} links, expected 40")
+        if total != 47:
+            failures.append(f"check_links counted {total} links, expected 47")
         if skipped:
             failures.append(f"check_links skipped {skipped} with no submodule declared")
         # Nested brackets in a link label must only scan inside the label, never into the outer destination/title.

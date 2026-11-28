@@ -735,14 +735,32 @@ def parse_dds_filename(
     )
 
 
+def _resolve_child_dir_ci(parent: Path, expected_name: str) -> Path:
+    wanted = expected_name.casefold()
+    with os.scandir(parent) as entries:
+        matches = [entry for entry in entries if entry.name.casefold() == wanted]
+    if len(matches) > 1:
+        names = ", ".join(sorted(entry.name for entry in matches))
+        raise ValueError(f"ambiguous case-colliding directory under {parent}: {names}")
+    if not matches:
+        raise FileNotFoundError(parent / expected_name)
+    entry = matches[0]
+    info = entry.stat(follow_symlinks=False)
+    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+        raise ValueError(f"symlink or reparse path component is not allowed: {entry.path}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise FileNotFoundError(entry.path)
+    return _validate_input_path(Path(entry.path), expect_dir=True)
+
+
 def scan_dds_shelves(
     pc_resource_root: Path,
     selected_names: frozenset[str],
 ) -> tuple[dict[tuple[str, int, int], DdsFrame], dict[str, object]]:
     pc_resource_root = _validate_input_path(pc_resource_root, expect_dir=True)
     try:
-        dxt_root = _validate_input_path(pc_resource_root / "dxtntextures", expect_dir=True)
-        mustbe_root = _validate_input_path(pc_resource_root / "textures", expect_dir=True)
+        dxt_root = _resolve_child_dir_ci(pc_resource_root, "dxtntextures")
+        mustbe_root = _resolve_child_dir_ci(pc_resource_root, "textures")
     except FileNotFoundError as error:
         raise ValueError("PC resource root lacks dxtntextures/textures") from error
 

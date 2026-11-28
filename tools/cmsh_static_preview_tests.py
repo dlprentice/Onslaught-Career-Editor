@@ -2546,5 +2546,37 @@ class NestedAndEmbeddedCorpusCensus(unittest.TestCase):
                     self.fail(f"{corpus} {source}::{where}: {error}")
 
 
+class CandidateReadFallbackTests(unittest.TestCase):
+    def test_non_posix_fallback_refuses_ancestor_and_leaf_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cmsh-preview-fallback-") as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            target = real_dir / "mesh.aya"
+            target.write_bytes(b"payload")
+            sym_dir = root / "sym_dir"
+            sym_dir.symlink_to(real_dir, target_is_directory=True)
+            leaf_sym = root / "leaf.aya"
+            leaf_sym.symlink_to(target)
+            expected = os.stat(target)
+
+            real_o_dir = getattr(os, "O_DIRECTORY", None)
+            real_o_nofollow = getattr(os, "O_NOFOLLOW", None)
+            try:
+                if real_o_dir is not None:
+                    delattr(os, "O_DIRECTORY")
+                if real_o_nofollow is not None:
+                    delattr(os, "O_NOFOLLOW")
+                for bad in (leaf_sym, sym_dir / "mesh.aya"):
+                    with self.subTest(bad=bad), self.assertRaises(preview.CmshProfileError):
+                        preview._read_candidate_bounded_nofollow(bad, expected)
+                self.assertEqual(b"payload", preview._read_candidate_bounded_nofollow(target, expected))
+            finally:
+                if real_o_dir is not None:
+                    setattr(os, "O_DIRECTORY", real_o_dir)
+                if real_o_nofollow is not None:
+                    setattr(os, "O_NOFOLLOW", real_o_nofollow)
+
+
 if __name__ == "__main__":
     unittest.main()

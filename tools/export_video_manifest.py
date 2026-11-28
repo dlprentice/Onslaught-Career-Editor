@@ -49,8 +49,8 @@ def _absolutize_preserving_traversal(path: Path) -> Path:
     return Path(os.path.abspath(raw))
 
 
-def _assert_regular_dir(path: Path) -> Path:
-    """Validate path has no '..' traversal or symlink/reparse components and is a directory."""
+def _assert_no_reparse_path(path: Path) -> Path:
+    """Validate path has no '..' traversal or symlink/reparse components."""
     raw = Path(path)
     if ".." in raw.parts:
         raise UnsafeGeneratedOutputError(f"parent directory traversal is not allowed: {path}")
@@ -64,6 +64,12 @@ def _assert_regular_dir(path: Path) -> Path:
             raise FileNotFoundError(abs_path) from None
         if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
             raise UnsafeGeneratedOutputError(f"reparse path component is not allowed: {current}")
+    return abs_path
+
+
+def _assert_regular_dir(path: Path) -> Path:
+    """Validate path has no '..' traversal or symlink/reparse components and is a directory."""
+    abs_path = _assert_no_reparse_path(path)
     if not abs_path.is_dir():
         raise FileNotFoundError(abs_path)
     return abs_path
@@ -111,6 +117,7 @@ def _read_video_facts(path: Path) -> tuple[int, str, str]:
             os.close(current_fd)
             raise
     else:
+        _assert_no_reparse_path(abs_path)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(abs_path, flags)
     try:
@@ -327,6 +334,41 @@ def run_self_test() -> int:
                 raise AssertionError(f"unsafe video root should be refused by build_manifest: {bad_root}")
             except UnsafeGeneratedOutputError:
                 pass
+
+        # Direct calls to sha256_path() / _read_video_facts() must refuse ancestor/leaf symlinks and '..'
+        # in both POSIX descriptor-walk mode and the non-POSIX fallback when O_DIRECTORY/O_NOFOLLOW are absent.
+        leaf_sym = Path(tmp) / "leaf.vid"
+        leaf_sym.symlink_to(real_video / "01.vid")
+        bad_files = (
+            leaf_sym,
+            sym_parent / "video" / "01.vid",
+            sym_parent / ".." / "real_parent" / "video" / "01.vid",
+        )
+        for bad_file in bad_files:
+            try:
+                sha256_path(bad_file)
+                raise AssertionError(f"unsafe video path should be refused by sha256_path: {bad_file}")
+            except (UnsafeGeneratedOutputError, OSError):
+                pass
+        real_o_dir = getattr(os, "O_DIRECTORY", None)
+        real_o_nofollow = getattr(os, "O_NOFOLLOW", None)
+        try:
+            if real_o_dir is not None:
+                delattr(os, "O_DIRECTORY")
+            if real_o_nofollow is not None:
+                delattr(os, "O_NOFOLLOW")
+            for bad_file in bad_files:
+                try:
+                    sha256_path(bad_file)
+                    raise AssertionError(f"non-POSIX fallback should refuse unsafe path: {bad_file}")
+                except UnsafeGeneratedOutputError:
+                    pass
+            assert len(sha256_path(real_video / "01.vid")) == 64
+        finally:
+            if real_o_dir is not None:
+                setattr(os, "O_DIRECTORY", real_o_dir)
+            if real_o_nofollow is not None:
+                setattr(os, "O_NOFOLLOW", real_o_nofollow)
 
     print("export_video_manifest self-test: PASS")
     return 0

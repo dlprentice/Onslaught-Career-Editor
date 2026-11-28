@@ -1760,6 +1760,27 @@ class BoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a regular file"):
                 catalog.code_references(source)
 
+    def test_code_references_matches_cpp_files_case_insensitively(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "selected-source"
+            (source / "src").mkdir(parents=True)
+            (source / "src" / "Test.CPP").write_text(
+                'void f() { GetTextureByName("hud\\\\aim.tga", 0, 1, -1); CMesh::GetMesh("tank.msh"); }\n',
+                encoding="utf-8",
+            )
+            refs = catalog.code_references(source)
+            self.assertEqual([r["name"] for r in refs["textures"]], ["hud\\aim.tga"])
+            self.assertEqual([r["name"] for r in refs["meshes"]], ["tank.msh"])
+
+            upper_source = Path(temp) / "upper-source"
+            (upper_source / "SRC").mkdir(parents=True)
+            (upper_source / "SRC" / "Upper.Cpp").write_text(
+                'void g() { PlayFullscreen("intro.vid"); }\n',
+                encoding="utf-8",
+            )
+            upper_refs = catalog.code_references(upper_source)
+            self.assertEqual([r["name"] for r in upper_refs["videos"]], ["intro.vid"])
+
     def test_language_and_symbols_are_parsed_and_inventoried_from_one_admitted_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             game = Path(temp)

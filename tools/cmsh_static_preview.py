@@ -2174,6 +2174,14 @@ def _read_candidate_bounded_nofollow(source: Path, expected: os.stat_result) -> 
                 os.close(current_fd)
             raise CmshProfileError("invalid framing", 0, "held candidate file") from error
     else:
+        current = Path(parts[0])
+        try:
+            for component in parts[1:]:
+                current /= component
+                if _has_reparse_point(current):
+                    raise CmshProfileError("invalid framing", 0, "reparse component")
+        except OSError as error:
+            raise CmshProfileError("invalid framing", 0, "held candidate file") from error
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             fd = os.open(source, flags)

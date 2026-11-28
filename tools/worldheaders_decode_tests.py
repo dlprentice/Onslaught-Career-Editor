@@ -312,6 +312,43 @@ class MetadataCliTests(unittest.TestCase):
                     self.assertNotEqual(0, refused.returncode)
                     self.assertIn("reparse_input", refused.stderr)
 
+    def test_default_path_and_self_test_resolve_mixed_case_game_and_refuse_collisions(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mc_game = root / "mc_game"
+            target = mc_game / "DATA" / "WORLDHEADERS.DAT"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(fixture((100, ["Standard"], (0, 0, 0, 0))))
+
+            env = {**os.environ, "BEA_GAME": str(mc_game)}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(target, headers.default_path())
+            proc = subprocess.run([sys.executable, str(Path(headers.__file__)), "--self-test"],
+                                  capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+            self.assertIn("SELF-TEST PASSED", proc.stdout)
+
+            # Default Steam layout with mixed-case DATA/WORLDHEADERS.DAT on Linux.
+            steam_root = root / "steam_home"
+            steam_target = (
+                steam_root / ".local/share/Steam/steamapps/common/Battle Engine Aquila" / "DATA" / "WORLDHEADERS.DAT"
+            )
+            steam_target.parent.mkdir(parents=True)
+            steam_target.write_bytes(fixture((100, ["Standard"], (0, 0, 0, 0))))
+            clean_env = {k: v for k, v in os.environ.items() if k != "BEA_GAME"}
+            clean_env["HOME"] = str(steam_root)
+            with patch.dict(os.environ, clean_env, clear=True), patch.object(headers.sys, "platform", "linux"):
+                self.assertEqual(steam_target, headers.default_path())
+
+            # Case-colliding DATA vs data must fail closed instead of picking silently.
+            (mc_game / "data").mkdir()
+            (mc_game / "data" / "worldheaders.dat").write_bytes(fixture((100, ["Standard"], (0, 0, 0, 0))))
+            proc = subprocess.run([sys.executable, str(Path(headers.__file__)), "--self-test"],
+                                  capture_output=True, text=True, timeout=15, env=env)
+            self.assertNotEqual(0, proc.returncode)
+            self.assertIn("ambiguous case-colliding", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

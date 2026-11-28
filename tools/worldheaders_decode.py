@@ -87,6 +87,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -99,14 +100,75 @@ WINDOWS_DEFAULT_PATH = Path(
 LINUX_STEAM_GAME = Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
 
 
-def default_path() -> Path:
+def _has_traversal_or_reparse(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
+def _resolve_game_file_ci(
+    game_dir: Path,
+    *components: str,
+    strict_collision: bool = False,
+) -> Path:
+    """Resolve components case-insensitively under game_dir without following symlinks."""
+    fallback = game_dir.joinpath(*components)
+    if _has_traversal_or_reparse(game_dir):
+        return fallback
+    current = Path(os.path.abspath(game_dir))
+    try:
+        if not stat.S_ISDIR(os.lstat(current).st_mode):
+            return fallback
+    except OSError:
+        return fallback
+    for index, part in enumerate(components):
+        wanted = part.casefold()
+        try:
+            with os.scandir(current) as entries:
+                matches = [entry for entry in entries if entry.name.casefold() == wanted]
+        except OSError:
+            return fallback
+        if not matches:
+            return fallback
+        if len(matches) > 1:
+            if strict_collision:
+                names = ", ".join(sorted(entry.name for entry in matches))
+                raise WorldHeadersError(f"ambiguous case-colliding path under {current}: {names}")
+            return fallback
+        entry = matches[0]
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            return fallback
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return Path(entry.path).joinpath(*components[index + 1:])
+        is_last = index == len(components) - 1
+        if not is_last and not stat.S_ISDIR(info.st_mode):
+            return fallback
+        current = Path(entry.path)
+    return current
+
+
+def default_path(*, strict_collision: bool = False) -> Path:
     """The selected install's worldheaders.dat: BEA_GAME (the game folder) first, then the usual Steam folders."""
     game = os.environ.get("BEA_GAME")
     if game:
-        return Path(game) / "data" / "worldheaders.dat"
+        return _resolve_game_file_ci(Path(game), "data", "worldheaders.dat", strict_collision=strict_collision)
     if sys.platform == "win32":
         return WINDOWS_DEFAULT_PATH
-    return Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila" / "data" / "worldheaders.dat"
+    steam_game = Path.home() / ".local/share/Steam/steamapps/common/Battle Engine Aquila"
+    return _resolve_game_file_ci(steam_game, "data", "worldheaders.dat", strict_collision=strict_collision)
 
 
 DEFAULT_PATH = default_path()
@@ -651,7 +713,14 @@ def main(argv: list[str]) -> int:
     if args.path is None:
         if "BEA_GAME" in os.environ and not os.environ["BEA_GAME"]:
             ap.error("BEA_GAME is set but empty")
-        args.path = default_path()
+        try:
+            args.path = default_path(strict_collision=True)
+        except WorldHeadersError as error:
+            if args.metadata_json:
+                print(json.dumps({"schema": LEVEL_METADATA_SCHEMA, "status": "unavailable",
+                                  "reason": "selected metadata inputs or logical source labels were refused"}))
+                return 1
+            raise SystemExit(str(error)) from None
 
     if args.metadata_json:
         if args.self_test or args.dump_json or args.world:

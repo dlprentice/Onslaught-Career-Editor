@@ -1494,7 +1494,14 @@ def code_words(decomp: Path | None) -> frozenset[str]:
         raise cc.CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
     decomp_abs = Path(os.path.abspath(raw_decomp))
     words: set[str] = set()
-    src_dir = decomp_abs / "src"
+    with os.scandir(decomp_abs) as entries:
+        src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
+    if len(src_matches) > 1:
+        names = ", ".join(sorted(entry.name for entry in src_matches))
+        raise cc.CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
+    if not src_matches:
+        return frozenset()
+    src_dir = Path(src_matches[0].path)
     if src_dir.is_symlink():
         raise cc.CatalogInputError("the selected source and its src directory must not be symlinks")
     if not src_dir.is_dir():
@@ -1923,9 +1930,16 @@ def asset_metadata(items: list[dict], catalog: dict, file_rows: dict[str, dict],
     for item in items:
         if item["kind"] not in METADATA_KINDS:
             continue
+        file_row = file_rows[item["file"].casefold()]
         record = records.get(item["id"])
         if record is not None:
             fields, details = catalogue_metadata(record)
+            if record["type"] == "audio" and record["source"]["envelope"] == "ogg" and "decoder" not in file_row["facts"]:
+                fields = media_fields()
+                details = {**details, "audioStatus": "unparsed", "samples": None, "nominalBitrate": None}
+            elif record["type"] == "video" and record["source"]["envelope"] == "bink" and "decoder" not in file_row["facts"]:
+                fields = media_fields()
+                details = {**details, "videoStatus": "unparsed", "fps": None, "fpsRational": None, "audioTracks": None}
             wrapping = {"envelope": record["source"]["envelope"], "chunkPath": record["source"]["chunkPath"],
                         "sha256Scope": record["sha256Scope"]}
             usage, upscale = record.get("usage"), record.get("upscale")
@@ -1937,7 +1951,7 @@ def asset_metadata(items: list[dict], catalog: dict, file_rows: dict[str, dict],
         else:
             raise AccountError(f"{item['id']}: an asset with neither a catalogue record nor its reader's metadata")
         placed = record is not None or found[item["id"]]["placed"]
-        identity = {"file": item["file"], "fileSha256": file_rows[item["file"].casefold()]["sha256"], **wrapping,
+        identity = {"file": item["file"], "fileSha256": file_row["sha256"], **wrapping,
                     "offset": item["offset"] if placed else None, "length": item["length"], "sha256": item["sha256"]}
         if item.get("owner"):
             identity["owner"] = item["owner"]

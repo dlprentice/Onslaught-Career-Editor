@@ -231,6 +231,12 @@ def _open_regular_nofollow(path: Path, rel: str) -> int:
     if not _is_regular_directory_chain(abs_path.parent):
         raise BuildError(f"{rel}: symlink or reparse component is not allowed")
     try:
+        leaf_info = os.lstat(abs_path)
+    except OSError as error:
+        raise BuildError(f"{rel}: cannot be opened ({error.strerror or error})") from error
+    if stat.S_ISLNK(leaf_info.st_mode) or bool(getattr(leaf_info, "st_file_attributes", 0) & 0x400):
+        raise BuildError(f"{rel}: symlink or reparse component is not allowed")
+    try:
         return os.open(abs_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except OSError as error:
         raise BuildError(f"{rel}: cannot be opened ({error.strerror or error})") from error

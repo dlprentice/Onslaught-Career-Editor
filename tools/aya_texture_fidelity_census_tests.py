@@ -730,6 +730,41 @@ class AyaTextureFidelityCensusCliTests(unittest.TestCase):
             with self.assertRaises((ValueError, aya.ArchiveObservationError)):
                 census.scan_dds_shelves(sym_parent / ".." / "real" / "pc", frozenset({"meshtex\\test.tga"}))
 
+    def test_scan_dds_shelves_resolves_mixed_case_and_refuses_symlink_or_collision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aya-fidelity-ci-") as tmp:
+            root = Path(tmp)
+            mc_res = root / "mc_res"
+            (mc_res / "DXTNTextures").mkdir(parents=True)
+            (mc_res / "TEXTURES").mkdir(parents=True)
+            (mc_res / "DXTNTextures" / "meshtex%test.tga(0)A1R5G5B5.AYA").write_bytes(
+                self._pack_aya(dds(width=8, height=8, mip_count=2, storage="DXT1"))
+            )
+            (mc_res / "TEXTURES" / "MUSTBE_shadowblob.tga(0)A8R8G8B8.AYA").write_bytes(
+                self._pack_aya(dds(width=4, height=4, mip_count=1, storage="A8R8G8B8"))
+            )
+            selected, summary = census.scan_dds_shelves(
+                mc_res,
+                frozenset({"meshtex\\test.tga", "shadowblob.tga"}),
+            )
+            self.assertEqual(2, len(selected))
+            self.assertEqual(1, summary["dxtntextures"]["fileCount"])
+            self.assertEqual(1, summary["textures"]["fileCount"])
+
+            # Case-colliding shelf directories must be refused deterministically.
+            (mc_res / "textures").mkdir()
+            with self.assertRaisesRegex(ValueError, "ambiguous case-colliding"):
+                census.scan_dds_shelves(mc_res, frozenset())
+
+            # Symlinked mixed-case shelf directory must be refused.
+            sym_res = root / "sym_res"
+            sym_res.mkdir()
+            ext = root / "ext_textures"
+            ext.mkdir()
+            (sym_res / "DXTNTextures").mkdir()
+            (sym_res / "TEXTURES").symlink_to(ext, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "symlink or reparse"):
+                census.scan_dds_shelves(sym_res, frozenset())
+
 
 if __name__ == "__main__":
     unittest.main()

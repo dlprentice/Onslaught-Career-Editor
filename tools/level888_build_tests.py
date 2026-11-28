@@ -740,6 +740,21 @@ class BuildTests(FolderTest):
         (self.game / "data/link.dat").symlink_to(self.game / "data/worldheaders.dat")
         with self.assertRaisesRegex(lvl.BuildError, "cannot be opened"):
             install.read("data/link.dat", 1 << 20)
+        # Non-POSIX fallback must also refuse leaf symlinks when O_DIRECTORY/O_NOFOLLOW are absent.
+        real_o_dir = getattr(os, "O_DIRECTORY", None)
+        real_o_nofollow = getattr(os, "O_NOFOLLOW", None)
+        try:
+            if real_o_dir is not None:
+                delattr(os, "O_DIRECTORY")
+            if real_o_nofollow is not None:
+                delattr(os, "O_NOFOLLOW")
+            with self.assertRaisesRegex(lvl.BuildError, "symlink or reparse"):
+                lvl._open_regular_nofollow(self.game / "data/link.dat", "data/link.dat")
+        finally:
+            if real_o_dir is not None:
+                setattr(os, "O_DIRECTORY", real_o_dir)
+            if real_o_nofollow is not None:
+                setattr(os, "O_NOFOLLOW", real_o_nofollow)
         (self.game / "data/folder.dat").mkdir()
         with self.assertRaises(lvl.BuildError):
             install.read("data/folder.dat", 1 << 20)

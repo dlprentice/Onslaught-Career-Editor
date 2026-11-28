@@ -979,19 +979,53 @@ def _loose_mesh_key(value: str) -> str:
     return ("m_" + _normalized_mesh_identity(value) + ".aya").casefold()
 
 
+def _resolve_child_ci(parent: Path, expected_name: str, *, expect_dir: bool) -> Path:
+    wanted = expected_name.casefold()
+    with os.scandir(parent) as entries:
+        matches = [entry for entry in entries if entry.name.casefold() == wanted]
+    if len(matches) > 1:
+        names = ", ".join(sorted(entry.name for entry in matches))
+        raise ValueError(f"ambiguous case-colliding path under {parent}: {names}")
+    if not matches:
+        raise FileNotFoundError(parent / expected_name)
+    entry = matches[0]
+    info = entry.stat(follow_symlinks=False)
+    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+        raise ArchiveObservationError("reparse_input")
+    if expect_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise FileNotFoundError(entry.path)
+    elif not stat.S_ISREG(info.st_mode):
+        raise FileNotFoundError(entry.path)
+    return Path(entry.path)
+
+
+def _resolve_data_root_layout(data_root: Path) -> tuple[Path, Path, Path, Path]:
+    try:
+        resource_root = _resolve_child_ci(data_root, "resources", expect_dir=True)
+        mesh_root = _resolve_child_ci(resource_root, "meshes", expect_dir=True)
+        script_root = _resolve_child_ci(data_root, "MissionScripts", expect_dir=True)
+        physics_path = _resolve_child_ci(data_root, "default physics.dat", expect_dir=False)
+    except FileNotFoundError as error:
+        raise ValueError(
+            "data root does not contain resources/meshes, resources, "
+            "MissionScripts, and default physics.dat"
+        ) from error
+    return resource_root, mesh_root, script_root, physics_path
+
+
 def _world_instance_join(
     data_root: Path,
     meshes: list[tuple[dict[str, object], Any]],
     membership: dict[str, object],
     animation_calls: dict[str, object],
 ) -> dict[str, object]:
-    physics_path = data_root / "default physics.dat"
+    resource_root, mesh_root, script_root, physics_path = _resolve_data_root_layout(data_root)
     physics = _physics_mesh_definitions(read_held_archive(physics_path))
     definitions = physics["definitions"]
     loose_lookup: dict[str, str] = {}
     mesh_metadata: dict[str, dict[str, object]] = {}
     loose_core_lookup: dict[str, list[str]] = collections.defaultdict(list)
-    mesh_root = data_root / "resources" / "meshes"
     for record, _mesh in meshes:
         file_name = str(record["file"])
         key = file_name.casefold()
@@ -1013,7 +1047,6 @@ def _world_instance_join(
             membership_lookup[(str(row["level"]), _normalized_mesh_identity(display_name))].append(row)
 
     script_files: dict[str, str] = {}
-    script_root = data_root / "MissionScripts"
     for path in sorted(
         (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
         key=lambda item: item.as_posix().casefold(),
@@ -1032,7 +1065,6 @@ def _world_instance_join(
     anonymous_rows: list[dict[str, object]] = []
     marker_candidates = 0
     rejected_candidates = 0
-    resource_root = data_root / "resources"
     archives = sorted(
         (
             path
@@ -1446,25 +1478,7 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
     data_root = _validate_no_reparse_or_traversal(data_root)
     if mirror_index is not None:
         mirror_index = _validate_no_reparse_or_traversal(mirror_index)
-    mesh_root = data_root / "resources" / "meshes"
-    resource_root = data_root / "resources"
-    script_root = data_root / "MissionScripts"
-    physics_path = data_root / "default physics.dat"
-    for required_dir in (resource_root, mesh_root, script_root):
-        if required_dir.is_symlink():
-            raise ArchiveObservationError("reparse_input")
-    if physics_path.is_symlink():
-        raise ArchiveObservationError("reparse_input")
-    if (
-        not mesh_root.is_dir()
-        or not resource_root.is_dir()
-        or not script_root.is_dir()
-        or not physics_path.is_file()
-    ):
-        raise ValueError(
-            "data root does not contain resources/meshes, resources, "
-            "MissionScripts, and default physics.dat"
-        )
+    resource_root, mesh_root, script_root, physics_path = _resolve_data_root_layout(data_root)
 
     mesh_paths = sorted(
         (p for p in mesh_root.glob("*.msh.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
