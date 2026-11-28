@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import IO, Iterator, Sequence
 
 
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -160,7 +161,7 @@ class _ByHandleFileInformation(ctypes.Structure):
     ]
 
 
-def _windows_handle_identity(handle: int) -> tuple[int, int]:
+def _windows_handle_info(handle: int) -> _ByHandleFileInformation:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     get_info = kernel32.GetFileInformationByHandle
     get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInformation)]
@@ -168,20 +169,18 @@ def _windows_handle_identity(handle: int) -> tuple[int, int]:
     information = _ByHandleFileInformation()
     if not get_info(ctypes.c_void_p(handle), ctypes.byref(information)):
         error = ctypes.get_last_error()
-        raise UnsafeGeneratedOutputError(f"could not read generated-output identity ({error})")
+        raise UnsafeGeneratedOutputError(f"could not read generated-output handle info ({error})")
+    return information
+
+
+def _windows_handle_identity(handle: int) -> tuple[int, int]:
+    information = _windows_handle_info(handle)
     file_index = (information.FileIndexHigh << 32) | information.FileIndexLow
     return information.VolumeSerialNumber, file_index
 
 
 def _windows_handle_link_count(handle: int) -> int:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    get_info = kernel32.GetFileInformationByHandle
-    get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInformation)]
-    get_info.restype = ctypes.c_int
-    information = _ByHandleFileInformation()
-    if not get_info(ctypes.c_void_p(handle), ctypes.byref(information)):
-        error = ctypes.get_last_error()
-        raise UnsafeGeneratedOutputError(f"could not read generated-output link count ({error})")
+    information = _windows_handle_info(handle)
     return int(information.NumberOfLinks)
 
 
@@ -402,11 +401,18 @@ def _physical_path_without_creating(path: Path) -> Path:
         missing_components.append(cursor.name)
         cursor = parent
 
-    physical = (
-        _windows_final_existing_path(cursor)
-        if os.name == "nt"
-        else cursor.resolve(strict=True)
-    )
+    try:
+        physical = (
+            _windows_final_existing_path(cursor)
+            if os.name == "nt"
+            else cursor.resolve(strict=True)
+        )
+    except UnsafeGeneratedOutputError:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise UnsafeGeneratedOutputError(
+            f"could not resolve existing path ancestor without traversing broken or cyclic links: {path}"
+        ) from error
     for component in reversed(missing_components):
         physical /= component
     return Path(os.path.abspath(physical))
@@ -478,13 +484,21 @@ class _HeldDirectory:
             flags = os.O_RDONLY
             flags |= getattr(os, "O_DIRECTORY", 0)
             flags |= getattr(os, "O_NOFOLLOW", 0)
-            self._fd = os.open(path if parent_fd is None else path.name, flags, dir_fd=parent_fd)
+            target = path if parent_fd is None else path.name
+            try:
+                self._fd = os.open(target, flags, dir_fd=parent_fd)
+            except OSError as error:
+                raise UnsafeGeneratedOutputError(f"could not secure directory: {path}") from error
             try:
                 opened = os.fstat(self._fd)
-                current = os.stat(path if parent_fd is None else path.name,
-                                  dir_fd=parent_fd, follow_symlinks=False)
+                current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(opened.st_mode) or not stat.S_ISDIR(current.st_mode):
+                    raise UnsafeGeneratedOutputError(f"secured path is not a directory: {path}")
                 if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
                     raise UnsafeGeneratedOutputError(f"directory changed while it was secured: {path}")
+            except OSError as error:
+                self.close()
+                raise UnsafeGeneratedOutputError(f"could not verify secured directory: {path}") from error
             except BaseException:
                 self.close()
                 raise
@@ -544,40 +558,20 @@ class _HeldDirectory:
             )
 
         self._handle = int(handle)
-        if _has_reparse_point(self.path):
+        try:
+            info = _windows_handle_info(self._handle)
+            if info.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise UnsafeGeneratedOutputError(f"reparse directory is not allowed: {self.path}")
+            if not (info.FileAttributes & _FILE_ATTRIBUTE_DIRECTORY):
+                raise UnsafeGeneratedOutputError(f"generated-output component is not a directory: {self.path}")
+            final_path = _windows_final_handle_path(self._handle)
+            if _normalized(final_path) != _normalized(self.path):
+                raise UnsafeGeneratedOutputError(
+                    f"secured directory resolved somewhere unexpected: {self.path} -> {final_path}"
+                )
+        except BaseException:
             self.close()
-            raise UnsafeGeneratedOutputError(f"reparse directory is not allowed: {self.path}")
-
-        get_final_path = kernel32.GetFinalPathNameByHandleW
-        get_final_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
-        get_final_path.restype = ctypes.c_uint32
-        size = get_final_path(ctypes.c_void_p(self._handle), None, 0, 0)
-        if size == 0:
-            error = ctypes.get_last_error()
-            self.close()
-            raise UnsafeGeneratedOutputError(
-                f"could not resolve secured generated-output directory ({error}): {self.path}"
-            )
-        buffer = ctypes.create_unicode_buffer(size + 1)
-        written = get_final_path(ctypes.c_void_p(self._handle), buffer, len(buffer), 0)
-        if written == 0:
-            error = ctypes.get_last_error()
-            self.close()
-            raise UnsafeGeneratedOutputError(
-                f"could not resolve secured generated-output directory ({error}): {self.path}"
-            )
-
-        final_path = buffer.value
-        if final_path.startswith("\\\\?\\UNC\\"):
-            final_path = "\\\\" + final_path[8:]
-        elif final_path.startswith("\\\\?\\"):
-            final_path = final_path[4:]
-        expected = os.fspath(self.path.resolve(strict=True))
-        if os.path.normcase(final_path.rstrip("\\/")) != os.path.normcase(expected.rstrip("\\/")):
-            self.close()
-            raise UnsafeGeneratedOutputError(
-                f"secured directory resolved somewhere unexpected: {self.path} -> {final_path}"
-            )
+            raise
 
         if not guard_mutation:
             return
@@ -599,6 +593,11 @@ class _HeldDirectory:
             )
         strict_handle = int(strict_handle)
         try:
+            strict_info = _windows_handle_info(strict_handle)
+            if strict_info.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise UnsafeGeneratedOutputError(
+                    f"generated-output directory became a reparse point before mutation guard creation: {self.path}"
+                )
             if _windows_handle_identity(strict_handle) != _windows_handle_identity(self._handle):
                 raise UnsafeGeneratedOutputError(
                     f"generated-output directory changed before mutation guard creation: {self.path}"
@@ -652,22 +651,37 @@ class _HeldDirectory:
 
 
 class _HeldFile:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, parent_fd: int | None = None) -> None:
         self.path = path
         self._handle: int | None = None
         self._fd: int | None = None
-        if _has_reparse_point(path) or not path.is_file():
-            raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {path}")
         if os.name == "nt":
+            try:
+                if _has_reparse_point(path) or not path.is_file():
+                    raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {path}")
+            except OSError as error:
+                raise UnsafeGeneratedOutputError(f"could not inspect protected source file: {path}") from error
             self._open_windows()
         else:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            self._fd = os.open(path, flags)
-            opened = os.fstat(self._fd)
-            current = os.stat(path, follow_symlinks=False)
-            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            target = path if parent_fd is None else path.name
+            try:
+                self._fd = os.open(target, flags, dir_fd=parent_fd)
+            except OSError as error:
+                raise UnsafeGeneratedOutputError(f"could not secure protected source file: {path}") from error
+            try:
+                opened = os.fstat(self._fd)
+                current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(current.st_mode):
+                    raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {path}")
+                if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                    raise UnsafeGeneratedOutputError(f"protected source changed while secured: {path}")
+            except OSError as error:
                 self.close()
-                raise UnsafeGeneratedOutputError(f"protected source changed while secured: {path}")
+                raise UnsafeGeneratedOutputError(f"could not verify protected source file: {path}") from error
+            except BaseException:
+                self.close()
+                raise
 
     def _open_windows(self) -> None:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -703,38 +717,20 @@ class _HeldFile:
                 f"could not secure protected source file ({error}): {self.path}"
             )
         self._handle = int(handle)
-
-        get_final_path = kernel32.GetFinalPathNameByHandleW
-        get_final_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
-        get_final_path.restype = ctypes.c_uint32
-        size = get_final_path(ctypes.c_void_p(self._handle), None, 0, 0)
-        if size == 0:
-            error = ctypes.get_last_error()
+        try:
+            info = _windows_handle_info(self._handle)
+            if info.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise UnsafeGeneratedOutputError(f"reparse protected source is not allowed: {self.path}")
+            if info.FileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
+                raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {self.path}")
+            final_path = _windows_final_handle_path(self._handle)
+            if _normalized(final_path) != _normalized(self.path):
+                raise UnsafeGeneratedOutputError(
+                    f"protected source resolved somewhere unexpected: {self.path} -> {final_path}"
+                )
+        except BaseException:
             self.close()
-            raise UnsafeGeneratedOutputError(
-                f"could not resolve protected source file ({error}): {self.path}"
-            )
-        buffer = ctypes.create_unicode_buffer(size + 1)
-        written = get_final_path(ctypes.c_void_p(self._handle), buffer, len(buffer), 0)
-        if written == 0:
-            error = ctypes.get_last_error()
-            self.close()
-            raise UnsafeGeneratedOutputError(
-                f"could not resolve protected source file ({error}): {self.path}"
-            )
-
-        final_path = buffer.value
-        if final_path.startswith("\\\\?\\UNC\\"):
-            self.close()
-            raise UnsafeGeneratedOutputError(f"protected source resolves to a network path: {self.path}")
-        if final_path.startswith("\\\\?\\"):
-            final_path = final_path[4:]
-        expected = os.fspath(self.path.resolve(strict=True))
-        if os.path.normcase(final_path) != os.path.normcase(expected):
-            self.close()
-            raise UnsafeGeneratedOutputError(
-                f"protected source resolved somewhere unexpected: {self.path} -> {final_path}"
-            )
+            raise
 
     def close(self) -> None:
         if self._fd is not None:
@@ -797,19 +793,66 @@ class SecuredOutputRoot:
 
     def _hold_protected_source(self, source: Path) -> None:
         source = validate_local_absolute_path(source, label="protected source")
+        if os.name != "nt":
+            anchor_path = Path(source.anchor)
+            anchor_key = _normalized(anchor_path)
+            if anchor_key not in self._held_source_directories:
+                self._held_source_directories[anchor_key] = _HeldDirectory(anchor_path)
+            parent = self._held_source_directories[anchor_key]
+            if source == anchor_path:
+                return
+            current = anchor_path
+            for component in source.parent.parts[1:]:
+                _validate_component_name(component)
+                current /= component
+                key = _normalized(current)
+                if key not in self._held_source_directories:
+                    self._held_source_directories[key] = _HeldDirectory(current, parent_fd=parent._fd)
+                held = self._held_source_directories[key]
+                held.check_posix_binding(parent._fd, component)
+                parent = held
+            try:
+                metadata = os.stat(source.name, dir_fd=parent._fd, follow_symlinks=False)
+            except OSError as error:
+                raise UnsafeGeneratedOutputError(f"protected source does not exist or cannot be inspected: {source}") from error
+            if stat.S_ISLNK(metadata.st_mode):
+                raise UnsafeGeneratedOutputError(f"protected source cannot be a reparse point: {source}")
+            if stat.S_ISDIR(metadata.st_mode):
+                key = _normalized(source)
+                if key not in self._held_source_directories:
+                    self._held_source_directories[key] = _HeldDirectory(source, parent_fd=parent._fd)
+                self._held_source_directories[key].check_posix_binding(parent._fd, source.name)
+            elif stat.S_ISREG(metadata.st_mode):
+                self._held_source_files.append(_HeldFile(source, parent_fd=parent._fd))
+            else:
+                raise UnsafeGeneratedOutputError(
+                    f"protected source must be a regular file or directory: {source}"
+                )
+            return
+
         if not _lexists(source):
             raise UnsafeGeneratedOutputError(f"protected source does not exist: {source}")
-        if _has_reparse_point(source):
+        try:
+            metadata = os.lstat(source)
+        except OSError as error:
+            raise UnsafeGeneratedOutputError(f"could not inspect protected source: {source}") from error
+        if stat.S_ISLNK(metadata.st_mode) or bool(
+            getattr(metadata, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             raise UnsafeGeneratedOutputError(f"protected source cannot be a reparse point: {source}")
+        is_dir = stat.S_ISDIR(metadata.st_mode)
+        is_reg = stat.S_ISREG(metadata.st_mode)
+        if not (is_dir or is_reg):
+            raise UnsafeGeneratedOutputError(f"protected source must be a regular file or directory: {source}")
 
-        source_directory = source if source.is_dir() else source.parent
+        source_directory = source if is_dir else source.parent
         current = Path(source_directory.anchor)
         for component in source_directory.parts[1:]:
             current /= component
             key = _normalized(current)
             if key not in self._held_source_directories:
                 self._held_source_directories[key] = _HeldDirectory(current)
-        if source.is_file():
+        if is_reg:
             self._held_source_files.append(_HeldFile(source))
 
     def ensure_directory(self, path: Path) -> Path:
@@ -911,6 +954,38 @@ class SecuredOutputRoot:
         self.ensure_directory(path.parent)
         self._validate_existing_destination(path)
         return path
+
+    def unlink_published(self, path: Path) -> None:
+        """Unlink a regular, single-link generated file relative to the held parent directory."""
+
+        self._assert_open()
+        path = self._assert_under_root(Path(path))
+        if path == self.root:
+            raise UnsafeGeneratedOutputError("cannot unlink generated-output root")
+        _validate_component_name(path.name)
+        if os.name != "nt":
+            self.ensure_directory(path.parent)
+            parent = self._held_directories[_normalized(path.parent)]
+            try:
+                metadata = os.stat(path.name, dir_fd=parent._fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise UnsafeGeneratedOutputError(f"refusing to unlink unsafe generated-output file: {path}")
+            os.unlink(path.name, dir_fd=parent._fd)
+            return
+        parent_key = _normalized(path.parent)
+        held_parent = self._held_directories.get(parent_key)
+        if held_parent is None or held_parent._handle is None:
+            raise UnsafeGeneratedOutputError(f"parent directory is not held: {path.parent}")
+        if _windows_final_handle_path(held_parent._handle) != parent_key:
+            raise UnsafeGeneratedOutputError(f"held output directory changed before unlink: {path.parent}")
+        if not _lexists(path):
+            return
+        metadata = os.lstat(path)
+        if _has_reparse_point(path) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise UnsafeGeneratedOutputError(f"refusing to unlink unsafe generated-output file: {path}")
+        os.unlink(path)
 
     @contextlib.contextmanager
     def _posix_atomic_writer(self, destination: Path, *, binary: bool, replace_existing: bool = True) -> Iterator[IO]:

@@ -253,6 +253,138 @@ class DescriptorPublicationTests(unittest.TestCase):
                     output.SecuredOutputRoot(target, protected_sources=())
                 self.assertFalse(target.exists())
 
+    def test_dangling_symlink_and_symlink_loop_raise_unsafe_output_error(self):
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "missing-target")
+        with self.assertRaises(output.UnsafeGeneratedOutputError):
+            output.SecuredOutputRoot(dangling / "out")
+
+        loop_a = self.root / "loop-a"
+        loop_b = self.root / "loop-b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        with self.assertRaises(output.UnsafeGeneratedOutputError):
+            output.SecuredOutputRoot(loop_a / "out")
+
+    def test_protected_source_rejects_fifo_and_symlinked_ancestor(self):
+        fifo = self.source / "pipe"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "regular file or directory"):
+            output.SecuredOutputRoot(self.destination_root, protected_sources=(fifo,))
+        self.assertFalse(self.destination_root.exists())
+
+        linked_dir = self.root / "linked-sources"
+        linked_dir.symlink_to(self.source, target_is_directory=True)
+        with self.assertRaises(output.UnsafeGeneratedOutputError):
+            output.SecuredOutputRoot(self.destination_root, protected_sources=(linked_dir / "catalog.json",))
+        self.assertFalse(self.destination_root.exists())
+
+    def test_held_file_uses_nonblock_checks_regular_and_closes_fd_on_stat_error(self):
+        fifo = self.source / "pipe-held"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "not a regular file"):
+            output._HeldFile(fifo)
+
+        opened_fds: list[int] = []
+        real_open = os.open
+
+        def tracking_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        with patch.object(output.os, "open", side_effect=tracking_open), \
+                patch.object(output.os, "fstat", side_effect=OSError("injected fstat failure")), \
+                self.assertRaises(output.UnsafeGeneratedOutputError):
+            output._HeldFile(self.original)
+        self.assertEqual(1, len(opened_fds))
+        with self.assertRaises(OSError):
+            os.fstat(opened_fds[0])
+
+    def test_windows_held_handles_reject_reparse_unc_and_junction_targets(self):
+        class _FakeKernel32:
+            def __init__(self):
+                self.closed: list[int] = []
+
+                def _create_file(*_args):
+                    return 42
+
+                def _close_handle(handle):
+                    self.closed.append(handle.value)
+                    return 1
+
+                self.CreateFileW = _create_file
+                self.CloseHandle = _close_handle
+
+        fake_kernel = _FakeKernel32()
+        dir_info = output._ByHandleFileInformation(FileAttributes=output._FILE_ATTRIBUTE_DIRECTORY)
+        reparse_dir_info = output._ByHandleFileInformation(
+            FileAttributes=output._FILE_ATTRIBUTE_DIRECTORY | output._FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        file_info = output._ByHandleFileInformation(FileAttributes=0x80)
+        reparse_file_info = output._ByHandleFileInformation(FileAttributes=output._FILE_ATTRIBUTE_REPARSE_POINT)
+
+        # (1) Reparse point attribute on opened handle is rejected and closed
+        with patch.object(output.ctypes, "WinDLL", return_value=fake_kernel, create=True), \
+                patch.object(output, "_windows_handle_info", return_value=reparse_dir_info):
+            held = object.__new__(output._HeldDirectory)
+            held.path = self.destination_root
+            held._handle = None
+            held._sentinel_handle = None
+            held._fd = None
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "reparse"):
+                held._open_windows(guard_mutation=False)
+            self.assertEqual([42], fake_kernel.closed)
+
+        # (2) Junction/SUBST mismatch against lexical path (not .resolve()) is rejected
+        fake_kernel.closed.clear()
+        with patch.object(output.ctypes, "WinDLL", return_value=fake_kernel, create=True), \
+                patch.object(output, "_windows_handle_info", return_value=dir_info), \
+                patch.object(output, "_windows_final_handle_path", return_value=self.source):
+            held = object.__new__(output._HeldDirectory)
+            held.path = self.destination_root
+            held._handle = None
+            held._sentinel_handle = None
+            held._fd = None
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "unexpected"):
+                held._open_windows(guard_mutation=False)
+            self.assertEqual([42], fake_kernel.closed)
+
+        # (3) UNC final path is rejected even when guard_mutation=False
+        fake_kernel.closed.clear()
+        with patch.object(output.ctypes, "WinDLL", return_value=fake_kernel, create=True), \
+                patch.object(output, "_windows_handle_info", return_value=dir_info), \
+                patch.object(
+                    output,
+                    "_windows_final_handle_path",
+                    side_effect=output.UnsafeGeneratedOutputError("network path"),
+                ):
+            held = object.__new__(output._HeldDirectory)
+            held.path = self.destination_root
+            held._handle = None
+            held._sentinel_handle = None
+            held._fd = None
+            with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, "network"):
+                held._open_windows(guard_mutation=False)
+            self.assertEqual([42], fake_kernel.closed)
+
+        # (4) _HeldFile._open_windows rejects reparse FileAttributes and lexical path mismatch
+        for info, final_path, msg in (
+            (reparse_file_info, self.original, "reparse"),
+            (file_info, self.root / "elsewhere.json", "unexpected"),
+        ):
+            fake_kernel.closed.clear()
+            with patch.object(output.ctypes, "WinDLL", return_value=fake_kernel, create=True), \
+                    patch.object(output, "_windows_handle_info", return_value=info), \
+                    patch.object(output, "_windows_final_handle_path", return_value=final_path):
+                held_file = object.__new__(output._HeldFile)
+                held_file.path = self.original
+                held_file._handle = None
+                held_file._fd = None
+                with self.assertRaisesRegex(output.UnsafeGeneratedOutputError, msg):
+                    held_file._open_windows()
+                self.assertEqual([42], fake_kernel.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

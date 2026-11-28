@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -148,18 +149,42 @@ MAX_UNREVIEWED_FILE_BYTES = 5 * 1024 * 1024
 MAGIC_SCAN_BYTES = 4096
 
 TEXT_SUFFIXES = {
+    ".bat",
+    ".c",
+    ".cc",
+    ".cfg",
+    ".cjs",
     ".cmd",
+    ".conf",
+    ".cpp",
     ".cs",
     ".css",
+    ".csv",
+    ".cxx",
+    ".go",
+    ".h",
+    ".hh",
+    ".hpp",
     ".html",
+    ".hxx",
+    ".ini",
     ".java",
+    ".js",
     ".json",
     ".jsonl",
     ".jsonc",
+    ".jsx",
     ".md",
+    ".mjs",
     ".ps1",
     ".py",
+    ".rb",
+    ".rs",
+    ".rst",
     ".sh",
+    ".sql",
+    ".svg",
+    ".toml",
     ".ts",
     ".tsx",
     ".tsv",
@@ -168,6 +193,20 @@ TEXT_SUFFIXES = {
     ".xaml",
     ".yml",
     ".yaml",
+}
+
+TEXT_EXACT_NAMES = {
+    ".editorconfig",
+    ".env",
+    ".gitattributes",
+    ".gitignore",
+    ".gitmodules",
+    "copying",
+    "dockerfile",
+    "license",
+    "makefile",
+    "notice",
+    "readme",
 }
 
 TEXT_DENY_PATTERNS = (
@@ -243,6 +282,10 @@ RETAIL_TEXT_FROZEN_PREFIXES: tuple[str, ...] = ()
 # A token is named by its text; a hex token that could be game bytes is named by "sha256:" and the SHA-256 of the token
 # (see token_digest), so that this list does not quote it.
 RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
+    '.gitignore': {
+        'local-lab/':
+            'the ignore rule that keeps the ignored lab folder untracked',
+    },
     'tools/aya_texture_fidelity_census_tests.py': {
         '/home/player/data.aya':
             'a synthetic path in a unit test; no real account',
@@ -306,15 +349,24 @@ RETAIL_TEXT_ALLOW_PREFIX: dict[str, dict[str, str]] = {
 RETAIL_TEXT_ALLOW_RULE: dict[str, dict[str, str]] = {}
 
 MAGIC_DENY_SIGNATURES = (
-    ("deny-magic-executable", b"MZ"),
     ("deny-magic-zip-archive", b"PK\x03\x04"),
     ("deny-magic-7z-archive", b"7z\xbc\xaf\x27\x1c"),
     ("deny-magic-rar-archive", b"Rar!\x1a\x07"),
     ("deny-magic-msi-ole-package", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
     ("deny-magic-cab-archive", b"MSCF"),
     ("deny-magic-pdb-symbols", b"Microsoft C/C++"),
-    ("deny-magic-bink-video", b"BIK"),
     ("deny-magic-sqlite-db", b"SQLite format 3\x00"),
+    ("deny-magic-executable", b"\x7fELF"),
+)
+
+TEXT_DISGUISED_BINARY_SIGNATURES = (
+    ("deny-embedded-png-header", b"\x89PNG\r\n\x1a\n"),
+    ("deny-magic-zip-archive", b"PK\x03\x04"),
+    ("deny-magic-7z-archive", b"7z\xbc\xaf\x27\x1c"),
+    ("deny-magic-rar-archive", b"Rar!\x1a\x07"),
+    ("deny-magic-msi-ole-package", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+    ("deny-magic-sqlite-db", b"SQLite format 3\x00"),
+    ("deny-magic-executable", b"\x7fELF"),
 )
 
 @dataclass(frozen=True)
@@ -345,7 +397,7 @@ def public_candidate_files(root: Path, *, include_submodules: bool = False) -> l
     paths = [
         path
         for item in result.stdout.decode("utf-8", errors="replace").split("\0")
-        if (path := normalize(item)) and (root / path).exists()
+        if (path := normalize(item)) and os.path.lexists(root / path)
     ]
     if include_submodules:
         paths.extend(submodule_candidate_files(root))
@@ -358,7 +410,7 @@ def payload_root_files(root: Path) -> list[str]:
 
     paths: list[str] = []
     for path in root.rglob("*"):
-        if not path.is_file():
+        if not (path.is_file() or path.is_symlink()):
             continue
         try:
             relative = path.relative_to(root).as_posix()
@@ -445,8 +497,30 @@ def submodule_scan_findings(root: Path) -> list[Finding]:
     return findings
 
 
+def _read_prefix(full_path: Path, limit: int = MAGIC_SCAN_BYTES) -> bytes:
+    with full_path.open("rb") as handle:
+        return handle.read(limit)
+
+
 def is_text_file(path: str) -> bool:
-    return Path(path).suffix.lower() in TEXT_SUFFIXES
+    p = Path(path)
+    return p.suffix.lower() in TEXT_SUFFIXES or p.name.lower() in TEXT_EXACT_NAMES
+
+
+def _is_extensionless_text_file(root: Path, path: str) -> bool:
+    if is_text_file(path) or Path(path).suffix != "":
+        return False
+    full_path = root / path
+    if full_path.is_dir() or not full_path.exists():
+        return False
+    try:
+        prefix = _read_prefix(full_path, MAGIC_SCAN_BYTES)
+    except OSError:
+        return False
+    if not prefix or b"\x00" in prefix:
+        return False
+    control_count = sum(1 for byte in prefix if byte < 32 and byte not in {9, 10, 13})
+    return control_count / len(prefix) <= 0.05
 
 
 def is_text_candidate(path: str) -> bool:
@@ -459,6 +533,7 @@ def path_findings(path: str) -> list[Finding]:
         return []
     findings: list[Finding] = []
     lower = path.lower()
+    lower_rooted = f"/{lower}"
     name = Path(path).name.lower()
     if lower.startswith(".codex/"):
         findings.append(Finding(path, "deny-codex-runtime-subtree", path))
@@ -473,7 +548,7 @@ def path_findings(path: str) -> list[Finding]:
         and lower not in {item.lower() for item in RETAIL_MATERIALIZED_METADATA}
     ):
         findings.append(Finding(path, "deny-materialized-retail-output", path))
-    if any(token.lower() in lower for token in DENY_CONTAINS):
+    if any(token.lower() in lower_rooted for token in DENY_CONTAINS):
         findings.append(Finding(path, "deny-generated-or-private-path", path))
     if lower.endswith(".cdb.txt") and not any(lower.startswith(prefix.lower()) for prefix in ALLOW_CDB_SCRIPT_PREFIXES):
         findings.append(Finding(path, "deny-raw-cdb-text-transcript", ".cdb.txt"))
@@ -521,6 +596,43 @@ def exact_allow_hash_findings(root: Path, path: str) -> list[Finding]:
     return []
 
 
+def _find_pe_executable_offset(data: bytes, *, allow_stub_at_zero: bool) -> int | None:
+    pos = 0
+    while True:
+        offset = data.find(b"MZ", pos)
+        if offset < 0:
+            return None
+        if offset + 0x40 <= len(data):
+            e_lfanew = int.from_bytes(data[offset + 0x3C : offset + 0x40], "little")
+            if 0x40 <= e_lfanew and offset + e_lfanew + 4 <= len(data):
+                sig = data[offset + e_lfanew : offset + e_lfanew + 4]
+                if sig == b"PE\x00\x00" or sig[:2] in (b"NE", b"LE", b"LX"):
+                    return offset
+        if offset == 0 and allow_stub_at_zero:
+            if len(data) < 0x40:
+                return 0
+            e_cblp = int.from_bytes(data[2:4], "little")
+            e_cp = int.from_bytes(data[4:6], "little")
+            e_cparhdr = int.from_bytes(data[8:10], "little")
+            e_lfarlc = int.from_bytes(data[24:26], "little")
+            if e_cblp <= 512 and e_cp > 0 and e_cparhdr >= 2 and (e_lfarlc >= 0x40 or b"This program" in data[:256]):
+                return 0
+        pos = offset + 1
+
+
+def _find_raw_jpeg_offset(data: bytes) -> int | None:
+    pos = 0
+    while True:
+        offset = data.find(b"\xff\xd8\xff", pos)
+        if offset < 0:
+            return None
+        if offset + 3 < len(data):
+            marker = data[offset + 3]
+            if marker >= 0xC0 and marker != 0xFF:
+                return offset
+        pos = offset + 1
+
+
 def magic_findings(root: Path, path: str) -> list[Finding]:
     if path in ALLOW_EXACT_SHA256 or is_text_file(path):
         return []
@@ -528,9 +640,14 @@ def magic_findings(root: Path, path: str) -> list[Finding]:
     if full_path.is_dir():
         return []
     try:
-        prefix = full_path.read_bytes()[:MAGIC_SCAN_BYTES]
+        prefix = _read_prefix(full_path, MAGIC_SCAN_BYTES)
     except OSError as exc:
         return [Finding(path, "read-error", str(exc))]
+    pe_offset = _find_pe_executable_offset(prefix, allow_stub_at_zero=True)
+    if pe_offset is not None:
+        return [Finding(path, "deny-magic-executable", f"offset={pe_offset} signature=4d5a")]
+    if (len(prefix) >= 4 and prefix[:3] == b"BIK" and prefix[3:4] in (b"b", b"d", b"f", b"g", b"h", b"i", b"j", b"k")) or prefix == b"BIK" or prefix.startswith(b"KB2"):
+        return [Finding(path, "deny-magic-bink-video", f"offset=0 signature={prefix[:4].hex()}")]
     findings: list[Finding] = []
     for label, signature in MAGIC_DENY_SIGNATURES:
         offset = prefix.find(signature)
@@ -541,18 +658,49 @@ def magic_findings(root: Path, path: str) -> list[Finding]:
 
 
 def text_binary_findings(root: Path, path: str) -> list[Finding]:
-    if path == SELF_REL or path in TEXT_ALLOW_EXACT or not is_text_file(path):
+    if path == SELF_REL or path in TEXT_ALLOW_EXACT or path in ALLOW_EXACT_SHA256:
+        return []
+    if not (is_text_file(path) or _is_extensionless_text_file(root, path)):
         return []
     full_path = root / path
+    if full_path.is_dir():
+        return []
+    chunk_size = 65536
+    overlap = 64
+    max_scan = MAX_UNREVIEWED_FILE_BYTES
+    scanned = 0
+    tail = b""
     try:
-        prefix = full_path.read_bytes()[:MAGIC_SCAN_BYTES]
+        with full_path.open("rb") as handle:
+            while scanned < max_scan:
+                chunk = handle.read(min(chunk_size, max_scan - scanned))
+                if not chunk:
+                    break
+                if b"\x00" in chunk:
+                    return [Finding(path, "deny-nul-byte-in-text-file", "NUL byte")]
+                window = tail + chunk
+                for label, signature in TEXT_DISGUISED_BINARY_SIGNATURES:
+                    offset = window.find(signature)
+                    if offset >= 0:
+                        file_offset = scanned - len(tail) + offset
+                        return [Finding(path, label, f"offset={file_offset} signature={signature.hex()}")]
+                jpeg_offset = _find_raw_jpeg_offset(window)
+                if jpeg_offset is not None:
+                    file_offset = scanned - len(tail) + jpeg_offset
+                    return [Finding(path, "deny-embedded-jpeg-header", f"offset={file_offset} signature=ffd8ff")]
+                pe_offset = _find_pe_executable_offset(window, allow_stub_at_zero=False)
+                if pe_offset is not None:
+                    file_offset = scanned - len(tail) + pe_offset
+                    return [Finding(path, "deny-magic-executable", f"offset={file_offset} signature=4d5a")]
+                for start in range(0, len(chunk), MAGIC_SCAN_BYTES):
+                    piece = chunk[start : start + MAGIC_SCAN_BYTES]
+                    control_count = sum(1 for byte in piece if byte < 32 and byte not in {9, 10, 13})
+                    if piece and control_count / len(piece) > 0.05:
+                        return [Finding(path, "deny-control-byte-heavy-text-file", f"{control_count}/{len(piece)}")]
+                scanned += len(chunk)
+                tail = window[-overlap:]
     except OSError as exc:
         return [Finding(path, "read-error", str(exc))]
-    if b"\x00" in prefix:
-        return [Finding(path, "deny-nul-byte-in-text-file", "NUL byte")]
-    control_count = sum(1 for byte in prefix if byte < 32 and byte not in {9, 10, 13})
-    if prefix and control_count / len(prefix) > 0.05:
-        return [Finding(path, "deny-control-byte-heavy-text-file", f"{control_count}/{len(prefix)}")]
     return []
 
 
@@ -671,8 +819,6 @@ def content_signature_findings(path: str, text: str, *, retail_rules: bool = Tru
         return findings
     for match in BASE64_TOKEN_RE.finditer(text):
         token = match.group(0)
-        if "0x" in token.lower():
-            continue
         if "+" not in token and "/" not in token and "=" not in token:
             continue
         snippet = token[:117] + "..." if len(token) > 120 else token
@@ -684,11 +830,14 @@ def content_signature_findings(path: str, text: str, *, retail_rules: bool = Tru
 def text_findings(root: Path, path: str, *, retail_rules: bool = True, used: set[tuple[str, str, str]] | None = None) -> list[Finding]:
     if path == SELF_REL or path in TEXT_ALLOW_EXACT:
         return []
-    if not is_text_file(path):
-        return []
     full_path = root / path
+    if full_path.is_dir():
+        return []
+    if not (is_text_file(path) or _is_extensionless_text_file(root, path)):
+        return []
     try:
-        text = full_path.read_bytes().decode("utf-8", errors="replace")
+        raw = _read_prefix(full_path, MAX_UNREVIEWED_FILE_BYTES + 1)
+        text = raw.decode("utf-8", errors="replace")
     except OSError as exc:
         return [Finding(path, "read-error", str(exc))]
 
@@ -1297,6 +1446,85 @@ def run_self_test() -> int:
             print("- a standalone executable in the old Ghidra folder was not rejected")
             print(f"- findings: {findings!r}")
             return 1
+        for disguised in ("disguised-note.md", "padded-disguised-note.md"):
+            if not any(finding.path == disguised for finding in findings):
+                print("Public payload safety self-test: FAIL")
+                print(f"- disguised binary payload in text file was not rejected: {disguised}")
+                print(f"- findings: {findings!r}")
+                return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        import base64
+        root = Path(tmp)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
+        # Base64 blob containing 0x/0X must not bypass detection
+        blob_with_0x = base64.b64encode(bytes(range(256)) * 16).decode("ascii")
+        if "0x" not in blob_with_0x.lower():
+            blob_with_0x = blob_with_0x[:200] + "0x" + blob_with_0x[202:]
+        (root / "b64-0x.md").write_text(f"payload {blob_with_0x}\n", encoding="utf-8")
+        # Top-level DENY_CONTAINS folders must be rejected
+        for rel in ("secrets/api.txt", "credentials/token.json", "bin/out.txt", "obj/tmp.txt", "TestResults/out.txt", "__pycache__/x.txt"):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("sensitive\n", encoding="utf-8")
+        # Disguised binary payload after the first 4 KB of a text file
+        (root / "late-png.md").write_bytes((b"clean prose\n" * 400) + b"\x89PNG\r\n\x1a\nlate")
+        (root / "late-nul.md").write_bytes((b"clean prose\n" * 400) + b"tail\x00byte")
+        # Additional text suffixes and extensionless text files
+        gh_tok = "ghp" + "_" + "thisfixturehasenoughcharacters000000"
+        for rel in ("config.toml", "mod.c", "mod.cpp", "mod.h", "settings.ini", "tool.cfg", "extensionless_notes"):
+            (root / rel).write_text(f"token = {gh_tok}\n", encoding="utf-8")
+        # Legitimate binary containing random 2-byte b"MZ" at non-zero offset must NOT false-positive
+        (root / "clean-mz-inside.bin").write_bytes((b"\x01\x02\x03\x04" * 20) + b"MZ" + (b"\x05\x06\x07\x08" * 20))
+        # Real PE header (MZ + e_lfanew -> PE\0\0) MUST be caught
+        pe_header = bytearray(0x90)
+        pe_header[0:2] = b"MZ"
+        pe_header[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        pe_header[0x80:0x84] = b"PE\x00\x00"
+        (root / "disguised-pe.bin").write_bytes(bytes(pe_header))
+        # Broken symlinks must not be silently dropped
+        if hasattr(os, "symlink"):
+            (root / "game").mkdir()
+            os.symlink("/nonexistent/bea.exe", root / "game" / "BEA.exe")
+            os.symlink("/nonexistent/.env", root / ".env")
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        findings = check_repo(root, stale_allowances=False)
+        for expected_path, expected_label in (
+            ("b64-0x.md", "deny-large-base64-blob"),
+            ("secrets/api.txt", "deny-generated-or-private-path"),
+            ("credentials/token.json", "deny-generated-or-private-path"),
+            ("bin/out.txt", "deny-generated-or-private-path"),
+            ("obj/tmp.txt", "deny-generated-or-private-path"),
+            ("TestResults/out.txt", "deny-generated-or-private-path"),
+            ("__pycache__/x.txt", "deny-generated-or-private-path"),
+            ("late-png.md", "deny-embedded-png-header"),
+            ("late-nul.md", "deny-nul-byte-in-text-file"),
+            ("config.toml", "deny-github-token"),
+            ("mod.c", "deny-github-token"),
+            ("mod.cpp", "deny-github-token"),
+            ("mod.h", "deny-github-token"),
+            ("settings.ini", "deny-github-token"),
+            ("tool.cfg", "deny-github-token"),
+            ("extensionless_notes", "deny-github-token"),
+            ("disguised-pe.bin", "deny-magic-executable"),
+        ):
+            if not any(f.path == expected_path and f.label == expected_label for f in findings):
+                print("Public payload safety self-test: FAIL")
+                print(f"- missing {expected_label} for {expected_path}")
+                print(f"- findings: {findings!r}")
+                return 1
+        if any(f.path == "clean-mz-inside.bin" for f in findings):
+            print("Public payload safety self-test: FAIL")
+            print("- random 2-byte MZ inside legitimate binary false-positived")
+            print(f"- findings: {findings!r}")
+            return 1
+        if hasattr(os, "symlink"):
+            for broken_path in ("game/BEA.exe", ".env"):
+                if not any(f.path == broken_path for f in findings):
+                    print("Public payload safety self-test: FAIL")
+                    print(f"- broken symlink was silently dropped: {broken_path}")
+                    print(f"- findings: {findings!r}")
+                    return 1
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -1311,7 +1539,6 @@ def run_self_test() -> int:
             print(f"- findings: {findings!r}")
             return 1
     with tempfile.TemporaryDirectory() as tmp:
-        import os
         from unittest.mock import patch
 
         non_repo = Path(tmp)
