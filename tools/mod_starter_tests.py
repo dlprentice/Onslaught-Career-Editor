@@ -642,6 +642,63 @@ sys.exit(0)
                     )
                 self.assertFalse(out_dir.exists())
 
+    def test_pick_default_game_target_and_catalog_dir_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            (game / "data" / "language").mkdir(parents=True)
+            (game / "data" / "worldheaders.dat").write_bytes(b"WH")
+
+            # When earlier default candidates are genuinely absent, fall through to the present one.
+            canonical, resolved = mod_starter.pick_default_game_target(game)
+            self.assertEqual("data/worldheaders.dat", canonical)
+            self.assertEqual(game / "data" / "worldheaders.dat", resolved)
+
+            # When an earlier candidate is symlinked or case-colliding, fail closed instead of falling through.
+            outside = root / "outside.dat"
+            outside.write_bytes(b"OUT")
+            first = game / mod_starter.DEFAULT_SAFE_TARGETS[0]
+            first.symlink_to(outside)
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "symlink"):
+                mod_starter.pick_default_game_target(game)
+            first.unlink()
+
+            first.write_bytes(b"ONE")
+            first_upper = first.with_name(first.name.upper())
+            first_upper.symlink_to(outside)
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "ambiguous case-colliding"):
+                mod_starter.pick_default_game_target(game)
+            first_upper.unlink()
+            first.unlink()
+
+            if os.name != "nt" and os.geteuid() != 0:
+                (game / "data" / "language").chmod(0o400)
+                try:
+                    with self.assertRaisesRegex(mod_starter.ModStarterError, "cannot be searched"):
+                        mod_starter.pick_default_game_target(game)
+                finally:
+                    (game / "data" / "language").chmod(0o700)
+
+            # Catalog directory discovery refuses symlinked .json and case-colliding .json files.
+            cat_dir = root / "cat-dir"
+            cat_dir.mkdir()
+            valid_json = cat_dir / "catalog.json"
+            valid_json.write_text(
+                json.dumps([{"type": "table", "source": {"container": "data/sounds/sounds.sfx"}}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(1, len(mod_starter.discover_catalog_targets(cat_dir)["targets"]))
+
+            (cat_dir / "CATALOG.JSON").symlink_to(valid_json)
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "ambiguous case-colliding"):
+                mod_starter.discover_catalog_targets(cat_dir)
+            (cat_dir / "CATALOG.JSON").unlink()
+
+            (cat_dir / "extra.json").symlink_to(valid_json)
+            with self.assertRaisesRegex(mod_starter.ModStarterError, "symlink"):
+                mod_starter.discover_catalog_targets(cat_dir)
+            (cat_dir / "extra.json").unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError
 
 
@@ -76,21 +77,14 @@ def _assert_regular_dir(path: Path) -> Path:
 
 
 def _iter_video_files(video_root: Path) -> list[Path]:
-    """Return sorted regular non-symlink *.vid files under video_root without following symlinked directories."""
+    """Return sorted regular non-symlink *.vid files under video_root, failing closed on links, collisions, or unreadable dirs."""
     video_root = _assert_regular_dir(video_root)
-    found: list[Path] = []
-    for root_dir, dirnames, filenames in os.walk(video_root, followlinks=False):
-        root_path = Path(root_dir)
-        dirnames[:] = sorted(d for d in dirnames if not (root_path / d).is_symlink())
-        for name in sorted(filenames):
-            if not name.lower().endswith(".vid"):
-                continue
-            candidate = root_path / name
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            found.append(Path(os.path.abspath(candidate)))
-    found.sort()
-    return found
+    try:
+        return sorted(
+            discovery.matching_files(video_root, lambda name: name.endswith(".vid"), recursive=True)
+        )
+    except discovery.ReparseError as exc:
+        raise UnsafeGeneratedOutputError(str(exc)) from exc
 
 
 def _read_video_facts(path: Path) -> tuple[int, str, str]:
@@ -165,8 +159,6 @@ def build_manifest(
     total_bytes = 0
 
     for path in files:
-        if path.is_symlink() or not path.is_file():
-            continue
         relative_path = path.relative_to(video_root).as_posix()
         family, sequence_id = classify_family(relative_path)
         size, magic, sha256 = _read_video_facts(path)
@@ -269,15 +261,6 @@ def run_self_test() -> int:
         (briefing_dir / "PC_100_exact.vid").write_bytes(b"BIKi" + b"\x00" * 12)
         (root / "01.vid").write_bytes(b"BIKi" + b"\x01" * 8)
         (root / "intro.vid").write_bytes(b"A\t\r\n" + b"\x02" * 4)
-        # Directories named *.vid and symlinked files/dirs must be skipped, not crashed on or followed.
-        (root / "dir.vid").mkdir()
-        outside_vid = Path(tmp) / "outside.vid"
-        outside_vid.write_bytes(b"BIKi" + b"\x03" * 4)
-        (root / "linked.vid").symlink_to(outside_vid)
-        outside_dir = Path(tmp) / "outside_dir"
-        outside_dir.mkdir()
-        (outside_dir / "nested.vid").write_bytes(b"BIKi" + b"\x04" * 4)
-        (root / "linked_dir").symlink_to(outside_dir, target_is_directory=True)
 
         missing = Path(tmp) / "missing-video-root"
         if missing.is_dir():
@@ -291,6 +274,70 @@ def run_self_test() -> int:
         assert summary["cutscene_range_min"] == 1
         assert summary["cutscene_range_max"] == 1
         assert 32 in summary["missing_cutscene_numbers"]
+
+        # Directories named *.vid, symlinked files/dirs, case collisions, and unreadable/unsearchable dirs must fail closed.
+        dir_vid = root / "dir.vid"
+        dir_vid.mkdir()
+        try:
+            build_manifest(root)
+            raise AssertionError("directory named *.vid should fail closed")
+        except discovery.DiscoveryError:
+            pass
+        finally:
+            dir_vid.rmdir()
+
+        outside_vid = Path(tmp) / "outside.vid"
+        outside_vid.write_bytes(b"BIKi" + b"\x03" * 4)
+        linked_vid = root / "linked.vid"
+        linked_vid.symlink_to(outside_vid)
+        try:
+            build_manifest(root)
+            raise AssertionError("symlinked .vid should fail closed")
+        except UnsafeGeneratedOutputError:
+            pass
+        finally:
+            linked_vid.unlink()
+
+        outside_dir = Path(tmp) / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "nested.vid").write_bytes(b"BIKi" + b"\x04" * 4)
+        linked_dir = root / "linked_dir"
+        linked_dir.symlink_to(outside_dir, target_is_directory=True)
+        try:
+            build_manifest(root)
+            raise AssertionError("symlinked subdirectory should fail closed")
+        except UnsafeGeneratedOutputError:
+            pass
+        finally:
+            linked_dir.unlink()
+
+        for collision_path, make_collision in (
+            (root / "01.VID", lambda p: p.write_bytes(b"BIKi" + b"\x09" * 8)),
+            (root / "01.VID", lambda p: p.symlink_to(outside_vid)),
+            (root / "BRIEFINGS", lambda p: p.mkdir()),
+        ):
+            make_collision(collision_path)
+            try:
+                build_manifest(root)
+                raise AssertionError(f"case-colliding entry should fail closed: {collision_path}")
+            except discovery.DiscoveryError as exc:
+                assert "ambiguous case-colliding" in str(exc)
+            finally:
+                if collision_path.is_dir() and not collision_path.is_symlink():
+                    collision_path.rmdir()
+                else:
+                    collision_path.unlink()
+
+        if os.name != "nt" and os.geteuid() != 0:
+            for mode in (0o000, 0o400, 0o100):
+                briefing_dir.chmod(mode)
+                try:
+                    build_manifest(root)
+                    raise AssertionError(f"unreadable/unsearchable dir mode {oct(mode)} should fail closed")
+                except discovery.DiscoveryError:
+                    pass
+                finally:
+                    briefing_dir.chmod(0o700)
 
         clean_out = Path(tmp) / "clean-out"
         _, tsv_path, _ = write_manifest_outputs(root, clean_out)
@@ -381,14 +428,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _assert_regular_dir(args.video_root)
-    except (FileNotFoundError, UnsafeGeneratedOutputError) as exc:
-        print(f"ERROR: video root does not exist or is not a regular directory: {exc}")
+        json_path, tsv_path, summary_path = write_manifest_outputs(
+            args.video_root,
+            args.out_dir,
+        )
+    except (FileNotFoundError, UnsafeGeneratedOutputError, discovery.DiscoveryError) as exc:
+        print(f"ERROR: video root cannot be exported safely: {exc}")
         return 1
-
-    json_path, tsv_path, summary_path = write_manifest_outputs(
-        args.video_root,
-        args.out_dir,
-    )
 
     print(json.dumps({"json": str(json_path), "tsv": str(tsv_path), "summary": str(summary_path)}, indent=2))
     return 0

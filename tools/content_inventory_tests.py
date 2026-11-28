@@ -2441,6 +2441,43 @@ class BoundaryTests(unittest.TestCase):
                         finally:
                             os.chmod(target, 0o700)
 
+            # code_words returns empty when src/ is genuinely absent, and fails closed on symlinks or case collisions.
+            no_src = root / "decomp-no-src"
+            no_src.mkdir()
+            self.assertEqual(inv.code_words(no_src), frozenset())
+            for label, bad_path, make_bad in (
+                ("symlink-dir", src / "linked_sub", lambda p: p.symlink_to(sub, target_is_directory=True)),
+                ("symlink-cpp", src / "linked.cpp", lambda p: p.symlink_to(src / "Hud.cpp")),
+                ("symlink-h", sub / "linked.h", lambda p: p.symlink_to(src / "Hud.cpp")),
+                ("case-collision-cpp", src / "hud.cpp", lambda p: p.write_text('const char *x = "dup";\n', encoding="latin-1")),
+                ("case-collision-symlink", src / "hud.cpp", lambda p: p.symlink_to(src / "Hud.cpp")),
+            ):
+                make_bad(bad_path)
+                try:
+                    with self.subTest(code_words_bad=label), self.assertRaises(inv.cc.CatalogInputError):
+                        inv.code_words(decomp)
+                finally:
+                    bad_path.unlink()
+
+            # gate.walk_folder must classify simulated Windows reparse junctions as irregular without descending.
+            from types import SimpleNamespace
+            junc_game = root / "junc-game"
+            junc = junc_game / "data" / "junc"
+            junc.mkdir(parents=True)
+            (junc / "inside.dat").write_bytes(b"hidden")
+            real_lstat = Path.lstat
+
+            def fake_lstat(path: Path):
+                info = real_lstat(path)
+                if path == junc:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_size=0, st_file_attributes=0x400)
+                return info
+
+            with patch.object(Path, "lstat", fake_lstat):
+                found_map, irregular_list = gate.walk_folder(junc_game)
+            self.assertEqual(found_map, {})
+            self.assertEqual(irregular_list, ["data/junc"])
+
             # Out-of-range OP_CALL native index in RLWD script does not crash build_inventory.
             import world_resources_decode as wrd
             import world_resources_encode as wre

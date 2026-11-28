@@ -1434,8 +1434,7 @@ class LoaderRulesFilesControls(FilesBase):
             )
         outside = self.root / "outside.dat"
         outside.write_bytes(b"outside")
-        (self.game / "data").mkdir(parents=True, exist_ok=True)
-        (self.game / "data" / "linked.dat").symlink_to(outside)
+        (self.physics_path.parent / "linked.dat").symlink_to(outside)
         self.assertFalse(stage.game_has_file(self.game, "data/linked.dat"))
         sym_game = self.root / "sym-game"
         sym_game.symlink_to(self.game, target_is_directory=True)
@@ -1460,6 +1459,45 @@ class LoaderRulesFilesControls(FilesBase):
             with self.assertRaises(stage.ModStageError):
                 stage.stage_mod(bad_out, bad_game, "world-mod", {200: self.edited_body}, name="World Mod")
             self.assertFalse(bad_out.exists())
+
+        # Case collisions (regular+regular or regular+symlink) and unreadable/unsearchable directories must fail closed
+        # in game_has_file() and refuse staging in stage_mod() instead of misclassifying an existing 850..899 archive.
+        existing_857 = self.resources / "857_res_PC.aya"
+        existing_857.write_bytes(level_archive(857))
+        self.assertTrue(stage.game_has_file(self.game, "data/resources/857_res_PC.aya"))
+        for label, create in (
+            ("regular-collision", lambda p: p.write_bytes(level_archive(857))),
+            ("symlink-collision", lambda p: p.symlink_to(existing_857)),
+        ):
+            alias = self.resources / "857_RES_PC.AYA"
+            create(alias)
+            try:
+                self.assertFalse(stage.game_has_file(self.game, "data/resources/857_res_PC.aya"))
+                bad_out = self.root / f"collide-{label}"
+                with self.subTest(label=label), self.assertRaisesRegex(stage.ModStageError, "ambiguous case-colliding"):
+                    stage.stage_mod(
+                        bad_out, self.game, "mod-857", name="Mod 857",
+                        files={"data/resources/857_res_PC.aya": level_archive(857)},
+                    )
+                self.assertFalse(bad_out.exists())
+            finally:
+                alias.unlink()
+
+        if os.name != "nt" and os.geteuid() != 0:
+            for mode in (0o000, 0o400):
+                self.resources.chmod(mode)
+                try:
+                    self.assertFalse(stage.game_has_file(self.game, "data/resources/857_res_PC.aya"))
+                    bad_out = self.root / f"unsearchable-{mode:o}"
+                    with self.subTest(mode=oct(mode)), self.assertRaisesRegex(stage.ModStageError, "cannot be searched"):
+                        stage.stage_mod(
+                            bad_out, self.game, "mod-857", name="Mod 857",
+                            files={"data/resources/857_res_PC.aya": level_archive(857)},
+                        )
+                    self.assertFalse(bad_out.exists())
+                finally:
+                    self.resources.chmod(0o700)
+        existing_857.unlink()
 
     @staticmethod
     def rewrite_path(mod: Path, old: str, new: str) -> None:

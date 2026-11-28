@@ -1280,6 +1280,42 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
             found = inventory.iter_archive_paths([real_dir], "*.aya")
             self.assertEqual([upper_archive], found)
 
+            # Symlinked matches stay in iter_archive_paths so observe_archive records reparse_input.
+            linked_archive = real_dir / "linked.aya"
+            linked_archive.symlink_to(upper_archive)
+            self.assertEqual(sorted([upper_archive, linked_archive]), inventory.iter_archive_paths([real_dir], "*.aya"))
+            linked_archive.unlink()
+
+            # Recursive globs match case-insensitively across subdirs and never follow symlinked subdirs.
+            nested_dir = real_dir / "SUB"
+            nested_dir.mkdir()
+            nested_archive = nested_dir / "NESTED.AYA"
+            nested_archive.write_bytes(fixture)
+            self.assertEqual(
+                sorted([upper_archive, nested_archive]),
+                inventory.iter_archive_paths([real_dir], "**/*.aya"),
+            )
+
+            # Unreadable or unsearchable directories must fail closed instead of silently returning [].
+            if os.name != "nt" and os.geteuid() != 0:
+                for mode in (0o000, 0o400, 0o100):
+                    with self.subTest(dir="nested", mode=oct(mode)):
+                        nested_dir.chmod(mode)
+                        try:
+                            with self.assertRaises(OSError):
+                                inventory.iter_archive_paths([real_dir], "**/*.aya")
+                        finally:
+                            nested_dir.chmod(0o700)
+                    with self.subTest(dir="root", mode=oct(mode)):
+                        real_dir.chmod(mode)
+                        try:
+                            with self.assertRaises(OSError):
+                                inventory.iter_archive_paths([real_dir], "*.aya")
+                        finally:
+                            real_dir.chmod(0o700)
+            nested_archive.unlink()
+            nested_dir.rmdir()
+
             # CLI main() must not collapse sym_dir/../real/TEST.AYA before read_held_archive().
             traversed = sym_dir / ".." / "real" / "TEST.AYA"
             captured = io.StringIO()

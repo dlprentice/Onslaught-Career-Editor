@@ -1814,6 +1814,37 @@ class BoundaryTests(unittest.TestCase):
             upper_refs = catalog.code_references(upper_source)
             self.assertEqual([r["name"] for r in upper_refs["videos"]], ["intro.vid"])
 
+            # Case-colliding .cpp files (regular+regular or regular+symlink) must fail closed.
+            (source / "src" / "test.cpp").write_text("void dup() {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous case-colliding"):
+                catalog.code_references(source)
+            (source / "src" / "test.cpp").unlink()
+            (source / "src" / "test.cpp").symlink_to(source / "src" / "Test.CPP")
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous case-colliding"):
+                catalog.code_references(source)
+            (source / "src" / "test.cpp").unlink()
+
+    def test_walk_install_classifies_windows_reparse_junction_as_non_regular(self) -> None:
+        from types import SimpleNamespace
+        import stat as stat_mod
+
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp) / "game"
+            junc = game / "data" / "junc"
+            junc.mkdir(parents=True)
+            (junc / "secret.dat").write_bytes(b"hidden")
+            real_lstat = Path.lstat
+
+            def fake_lstat(path: Path):
+                info = real_lstat(path)
+                if path == junc:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_size=0, st_file_attributes=0x400)
+                return info
+
+            with patch.object(Path, "lstat", fake_lstat):
+                rows = catalog.walk_install(game)
+            self.assertEqual(rows, [{"path": "data/junc", "size": None, "family": "non-regular", "sha256": None}])
+
     def test_language_and_symbols_are_parsed_and_inventoried_from_one_admitted_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             game = Path(temp)

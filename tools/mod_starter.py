@@ -39,6 +39,7 @@ from pathlib import Path, PurePosixPath
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
+import install_discovery as discovery  # noqa: E402
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError  # noqa: E402
 
 SCHEMA = 1
@@ -385,55 +386,43 @@ def read_regular_bounded(path: Path, max_bytes: int = MAX_FILE_BYTES, *, allow_e
         os.close(fd)
 
 
-def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
-    """Resolve `rel_path` (`data/...`) inside `game_dir` case-insensitively without following symlinks."""
+def _resolve_optional_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path] | None:
+    """Resolve `rel_path` (`data/...`) inside `game_dir` case-insensitively without following symlinks.
+
+    Returns None only when a component below `game_dir` is genuinely absent. Raises ModStarterError
+    on invalid game roots, symlinks/reparse points, case collisions, wrong entry types, or unreadable dirs.
+    """
     check_mod_path(rel_path)
     raw_game = Path(game_dir)
-    if _has_traversal_or_reparse(raw_game):
-        if raw_game.exists() or raw_game.is_symlink() or ".." in raw_game.parts:
-            raise ModStarterError(f"refusing symlink or traversal in game directory: {game_dir}")
-        raise ModStarterError(f"game directory not found: {game_dir}")
-    if not raw_game.is_dir():
-        raise ModStarterError(f"game directory not found: {game_dir}")
-    cur = Path(os.path.abspath(raw_game))
-    actual_parts: list[str] = []
-    parts = rel_path.split("/")
-    for index, part in enumerate(parts):
-        try:
-            entries = sorted(os.listdir(cur))
-        except OSError as error:
-            raise ModStarterError(f"cannot search {cur}: {error}") from error
-        low = part.casefold()
-        matches = [e for e in entries if e.casefold() == low]
-        if len(matches) > 1:
-            raise ModStarterError(f"ambiguous case-colliding path for {rel_path!r} under {cur}")
-        match = matches[0] if matches else None
-        if match is None:
-            raise ModStarterError(f"game file not found for {rel_path!r} under {game_dir}")
-        nxt = cur / match
-        if nxt.is_symlink():
-            raise ModStarterError(f"refusing symlink in game directory: {nxt}")
-        if index < len(parts) - 1 and not nxt.is_dir():
-            raise ModStarterError(f"game path component is not a directory: {nxt}")
-        actual_parts.append(match)
-        cur = nxt
-    if not cur.is_file():
-        raise ModStarterError(f"game target is not a regular file: {cur}")
-    canonical = "/".join(actual_parts)
+    try:
+        resolved = discovery.resolve_path(raw_game, rel_path)
+    except discovery.DiscoveryError as error:
+        raise ModStarterError(str(error)) from error
+    if resolved is None:
+        return None
+    game_abs = Path(os.path.abspath(raw_game))
+    canonical = resolved.relative_to(game_abs).as_posix()
     # Normalize leading Data/ to lowercase data/ as expected by mods.cpp.
     if canonical.casefold().startswith("data/"):
         canonical = "data/" + canonical[5:]
     check_mod_path(canonical)
-    return canonical, cur
+    return canonical, resolved
+
+
+def resolve_game_file(game_dir: Path, rel_path: str) -> tuple[str, Path]:
+    """Resolve `rel_path` (`data/...`) inside `game_dir` case-insensitively without following symlinks."""
+    found = _resolve_optional_game_file(game_dir, rel_path)
+    if found is None:
+        raise ModStarterError(f"game file not found for {rel_path!r} under {game_dir}")
+    return found
 
 
 def pick_default_game_target(game_dir: Path) -> tuple[str, Path]:
     """Select the first present safe replaceable file in `game_dir`."""
     for candidate in DEFAULT_SAFE_TARGETS:
-        try:
-            return resolve_game_file(game_dir, candidate)
-        except ModStarterError:
-            continue
+        found = _resolve_optional_game_file(game_dir, candidate)
+        if found is not None:
+            return found
     raise ModStarterError(
         f"none of the default starter targets ({', '.join(DEFAULT_SAFE_TARGETS)}) exist under {game_dir}; "
         "pass --target <data/...> or --world-level <NNN>"
@@ -648,23 +637,17 @@ def _iter_catalog_records(catalog_path: Path):
         raise ModStarterError(f"catalog not found: {catalog_path}")
     target = Path(os.path.abspath(raw))
     if target.is_dir():
-        jsonl = target / "assets.jsonl"
-        if jsonl.is_symlink():
-            raise ModStarterError(f"refusing symlink catalog file: {jsonl}")
-        if jsonl.is_file():
+        try:
+            jsonl = discovery.resolve_path(target, "assets.jsonl")
+        except discovery.DiscoveryError as error:
+            raise ModStarterError(f"{catalog_path}: {error}") from error
+        if jsonl is not None:
             target = jsonl
         else:
             try:
-                with os.scandir(target) as entries:
-                    candidates = sorted(
-                        Path(entry.path)
-                        for entry in entries
-                        if entry.name.casefold().endswith(".json")
-                        and not entry.is_symlink()
-                        and entry.is_file(follow_symlinks=False)
-                    )
-            except OSError as error:
-                raise ModStarterError(f"{catalog_path}: cannot list catalog directory: {error}") from error
+                candidates = sorted(discovery.matching_files(target, lambda name: name.endswith(".json")))
+            except discovery.DiscoveryError as error:
+                raise ModStarterError(f"{catalog_path}: {error}") from error
             if not candidates:
                 raise ModStarterError(f"{catalog_path}: directory contains no assets.jsonl or .json catalog")
             target = candidates[0]

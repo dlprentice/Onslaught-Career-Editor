@@ -42,7 +42,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import struct
 import sys
 import zlib
@@ -52,6 +51,7 @@ from typing import Callable
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
+import install_discovery as discovery  # noqa: E402
 from inline_mesh_walk import check_inline_mesh  # noqa: E402
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError  # noqa: E402
 
@@ -388,60 +388,21 @@ def _absolutize_preserving_traversal(path: Path) -> Path:
     return Path(os.path.abspath(raw))
 
 
-def _is_regular_directory_chain(path: Path) -> bool:
-    """True only if path has no '..' traversal and every component from anchor through leaf is a real directory."""
-    raw = Path(path)
-    if ".." in raw.parts:
-        return False
-    abs_path = Path(os.path.abspath(raw))
-    current = Path(abs_path.anchor)
+def _checked_game_has_file(game: Path, rel: str) -> bool:
+    """Resolve `rel` under `game` fail-closed; return False only when a component is genuinely absent."""
     try:
-        root_info = os.lstat(current)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(root_info.st_mode):
-        return False
-    for component in abs_path.parts[1:]:
-        current /= component
-        try:
-            info = os.lstat(current)
-        except OSError:
-            return False
-        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
-            return False
-        if not stat.S_ISDIR(info.st_mode):
-            return False
-    return True
+        return discovery.resolve_path(game, rel) is not None
+    except discovery.DiscoveryError as error:
+        raise ModStageError(f"selected game folder cannot be verified for {rel}: {error}") from error
 
 
 def game_has_file(game: Path, rel: str) -> bool:
     """Whether the selected game folder has the file a manifest path names, each component matched without regard to case
-    (the loader's PortGameHasFile): a regular file, reached through folders."""
-    game_path = Path(game)
-    if not _is_regular_directory_chain(game_path):
+    (the loader's PortGameHasFile): an unambiguous regular file, reached through plain searchable folders."""
+    try:
+        return discovery.resolve_path(game, rel) is not None
+    except discovery.DiscoveryError:
         return False
-    game_abs = Path(os.path.abspath(game_path))
-
-    def walk(folder: Path, parts: list[str]) -> bool:
-        wanted = parts[0].lower()
-        try:
-            matches = [entry for entry in os.scandir(folder) if entry.name.lower() == wanted]
-        except OSError:
-            return False
-        for entry in matches:
-            if len(parts) == 1:
-                if entry.is_file(follow_symlinks=False):
-                    return True
-            elif entry.is_dir(follow_symlinks=False) and walk(Path(entry.path), parts[1:]):
-                return True
-        return False
-
-    if "\\" in rel:
-        return False
-    parts = [part for part in rel.split("/") if part]
-    if not parts or any(part in (".", "..") for part in parts):
-        return False
-    return walk(game_abs, parts)
 
 
 def file_kind(path: str, data: bytes, game_has: Callable[[str], bool]) -> tuple[str, str | None]:
@@ -550,7 +511,7 @@ def stage_mod(parent: Path, game: Path, mod_id: str, worlds: dict[int, bytes] | 
                 raise ModStageError(f"{path}: given both as a world and as a file")
         payload.update(files)
         manifest = build_files_manifest(mod_id, name, version, payload,
-                                        game_has=lambda rel: game_has_file(raw_game, rel),
+                                        game_has=lambda rel: _checked_game_has_file(raw_game, rel),
                                         author=author, description=description, ce_min=ce_min, ce_max=ce_max)
     files = payload
     root = _absolutize_preserving_traversal(raw_parent) / mod_id

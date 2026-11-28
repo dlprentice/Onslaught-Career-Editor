@@ -54,7 +54,6 @@ import math
 import os
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -73,6 +72,7 @@ import cmsh_static_preview as preview  # noqa: E402
 import content_catalog as cc  # noqa: E402
 import dds_census  # noqa: E402
 import game_tables_decode as gtd  # noqa: E402
+import install_discovery as discovery  # noqa: E402
 import goodie_resource_walk as goodies  # noqa: E402
 import language_dat_decode  # noqa: E402
 import media_readers as media  # noqa: E402
@@ -1506,56 +1506,22 @@ def code_words(decomp: Path | None) -> frozenset[str]:
     """The folded words of every string literal in the selected source, to test a file's stem against."""
     if decomp is None:
         return frozenset()
-    raw_decomp = Path(decomp)
-    if cc._has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
-        raise cc.CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
-    decomp_abs = Path(os.path.abspath(raw_decomp))
+    try:
+        src_dir = discovery.resolve_path(decomp, "src", want_dir=True)
+        if src_dir is None:
+            return frozenset()
+        source_paths = discovery.matching_files(
+            src_dir,
+            lambda name: name.endswith((".cpp", ".h")),
+            recursive=True,
+        )
+    except discovery.DiscoveryError as error:
+        raise cc.CatalogInputError(f"the selected source cannot be read: {error}") from error
     words: set[str] = set()
-    try:
-        with os.scandir(decomp_abs) as entries:
-            src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
-    except OSError as error:
-        raise cc.CatalogInputError(f"the selected source cannot be read: {error}") from error
-    if len(src_matches) > 1:
-        names = ", ".join(sorted(entry.name for entry in src_matches))
-        raise cc.CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
-    if not src_matches:
-        return frozenset()
-    try:
-        src_info = src_matches[0].stat(follow_symlinks=False)
-    except OSError as error:
-        raise cc.CatalogInputError(f"the selected source cannot be read: {error}") from error
-    if stat.S_ISLNK(src_info.st_mode):
-        raise cc.CatalogInputError("the selected source and its src directory must not be symlinks")
-    if not stat.S_ISDIR(src_info.st_mode):
-        return frozenset()
-    src_dir = Path(src_matches[0].path)
-
-    def unlistable(error: OSError) -> None:
-        where = Path(error.filename) if error.filename else src_dir
-        name = where.relative_to(decomp_abs).as_posix() if where.is_relative_to(decomp_abs) else "src"
-        raise cc.CatalogInputError(f"the selected source {name} cannot be read: {error}") from error
-
-    for dirpath, dirnames, filenames in os.walk(src_dir, onerror=unlistable, followlinks=False):
-        dir_path = Path(dirpath)
-        try:
-            os.stat(os.path.join(dirpath, "."))
-            kept_dirs = []
-            for name in sorted(dirnames):
-                if not stat.S_ISLNK((dir_path / name).lstat().st_mode):
-                    kept_dirs.append(name)
-            dirnames[:] = kept_dirs
-            for filename in sorted(filenames):
-                path = dir_path / filename
-                if path.suffix.casefold() not in (".cpp", ".h"):
-                    continue
-                if stat.S_ISREG(path.lstat().st_mode):
-                    text = cc.read_install_file(path).decode("latin-1")
-                    for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
-                        words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
-        except OSError as error:
-            name = dir_path.relative_to(decomp_abs).as_posix()
-            raise cc.CatalogInputError(f"the selected source {name} cannot be searched: {error}") from error
+    for path in source_paths:
+        text = cc.read_install_file(path).decode("latin-1")
+        for literal in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
+            words.update(re.split(r"[\\/.\s%]+", literal.casefold()))
     return frozenset(words)
 
 

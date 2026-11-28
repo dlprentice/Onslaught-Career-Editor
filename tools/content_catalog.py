@@ -375,13 +375,16 @@ def walk_install(game: Path) -> list[dict]:
         dirnames.sort()
         try:
             os.stat(os.path.join(dirpath, "."))
-            linked = sorted(name for name in dirnames if (Path(dirpath) / name).is_symlink())
+            linked = sorted(
+                name for name in dirnames
+                if discovery.is_reparse((Path(dirpath) / name).lstat())
+            )
             dirnames[:] = [name for name in dirnames if name not in linked]
             for filename in sorted(filenames + linked):
                 full = Path(dirpath) / filename
                 info = full.lstat()
                 rel = full.relative_to(game).as_posix()
-                if not stat.S_ISREG(info.st_mode):
+                if discovery.is_reparse(info) or not stat.S_ISREG(info.st_mode):
                     rows.append({"path": rel, "size": None, "family": "non-regular", "sha256": None})
                     continue
                 rows.append({"path": rel, "size": info.st_size, "family": classify(rel)})
@@ -2675,40 +2678,21 @@ def code_references(decomp: Path | None) -> dict:
     refs = {"textures": [], "meshes": [], "effects": [], "particles": [], "videos": [], "source": None}
     if decomp is None:
         return refs
-    raw_decomp = Path(decomp)
-    if _has_traversal_or_reparse(raw_decomp) or not raw_decomp.is_dir():
-        raise CatalogInputError("the selected source and its src directory must not be symlinks or use '..' traversal")
-    decomp = Path(os.path.abspath(raw_decomp))
     try:
-        with os.scandir(decomp) as entries:
-            src_matches = [entry for entry in entries if entry.name.casefold() == "src"]
-    except OSError as error:
-        raise CatalogInputError(f"the selected source cannot be read: {error}") from error
-    if len(src_matches) > 1:
-        names = ", ".join(sorted(entry.name for entry in src_matches))
-        raise CatalogInputError(f"ambiguous case-colliding src directories under selected source: {names}")
-    if not src_matches:
+        src = discovery.resolve_path(decomp, "src", want_dir=True)
+    except discovery.DiscoveryError as error:
+        raise CatalogInputError(f"the selected source src directory is invalid: {error}") from error
+    if src is None:
         raise CatalogInputError("the selected source has no src directory")
-    try:
-        src_info = src_matches[0].stat(follow_symlinks=False)
-    except OSError as error:
-        raise CatalogInputError(f"the selected source cannot be read: {error}") from error
-    if stat.S_ISLNK(src_info.st_mode):
-        raise CatalogInputError("the selected source and its src directory must not be symlinks")
-    if not stat.S_ISDIR(src_info.st_mode):
-        raise CatalogInputError("the selected source has no src directory")
-    src = Path(src_matches[0].path)
+    decomp = src.parent
     head = git_head_of(decomp)
     refs["source"] = (f"selected source src/ (git HEAD {head}; working tree not verified)" if head else
                       "selected source src/ (unknown commit)")
     try:
-        os.stat(os.path.join(os.fspath(src), "."))
-        with os.scandir(src) as entries:
-            cpp_paths = sorted(
-                (Path(entry.path) for entry in entries if entry.name.casefold().endswith(".cpp")),
-                key=lambda p: p.name.casefold(),
-            )
-    except OSError as error:
+        cpp_paths = discovery.matching_files(src, lambda name: name.endswith(".cpp"))
+    except discovery.ReparseError as error:
+        raise CatalogInputError(f"not a regular file (symlink or reparse entry): {error}") from error
+    except discovery.DiscoveryError as error:
         raise CatalogInputError(f"the selected source src directory cannot be read: {error}") from error
     for path in cpp_paths:
         function = None

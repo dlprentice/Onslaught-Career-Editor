@@ -44,6 +44,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
+import fnmatch
 import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError
 
@@ -1752,19 +1753,95 @@ def render_observation_records(report: dict[str, object]) -> bytes:
     ).encode("ascii")
 
 
+def _glob_parts_match(path_parts: tuple[str, ...], pattern_parts: tuple[str, ...]) -> bool:
+    states = {0}
+    for segment in path_parts:
+        folded = segment.casefold()
+        expanded = set(states)
+        while True:
+            added = {
+                idx + 1
+                for idx in expanded
+                if idx < len(pattern_parts) and pattern_parts[idx] == "**"
+            } - expanded
+            if not added:
+                break
+            expanded |= added
+        next_states: set[int] = set()
+        for idx in expanded:
+            if idx >= len(pattern_parts):
+                continue
+            pat = pattern_parts[idx]
+            if pat == "**":
+                next_states.add(idx)
+            elif fnmatch.fnmatchcase(folded, pat):
+                next_states.add(idx + 1)
+        states = next_states
+        if not states:
+            return False
+    while True:
+        added = {
+            idx + 1
+            for idx in states
+            if idx < len(pattern_parts) and pattern_parts[idx] == "**"
+        } - states
+        if not added:
+            break
+        states |= added
+    return len(pattern_parts) in states
+
+
 def iter_archive_paths(inputs: Iterable[Path], glob_pattern: str) -> list[Path]:
     out: list[Path] = []
+    normalized = glob_pattern.replace("\\", "/")
+    pattern_parts = tuple(part.casefold() for part in normalized.split("/") if part and part != ".")
     for item in inputs:
-        if item.is_symlink() or item.is_file():
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            raise FileNotFoundError(str(item)) from None
+        if discovery.is_reparse(info) or stat.S_ISREG(info.st_mode):
             out.append(item)
             continue
-        if item.is_dir():
-            out.extend(
-                sorted(
-                    p for p in item.glob(glob_pattern, case_sensitive=False)
-                    if p.is_symlink() or p.is_file()
-                )
-            )
+        if stat.S_ISDIR(info.st_mode):
+            os.stat(os.path.join(os.fspath(item), "."))
+            if "/" not in normalized:
+                folded_pattern = normalized.casefold()
+                with os.scandir(item) as entries:
+                    matched = []
+                    for entry in entries:
+                        entry_info = entry.stat(follow_symlinks=False)
+                        if (discovery.is_reparse(entry_info) or stat.S_ISREG(entry_info.st_mode)) and fnmatch.fnmatchcase(
+                            entry.name.casefold(), folded_pattern
+                        ):
+                            matched.append(item / entry.name)
+                out.extend(sorted(matched))
+            else:
+                def _raise_walk_error(error: OSError) -> None:
+                    raise error
+
+                matched = []
+                for dirpath, dirnames, filenames in os.walk(item, onerror=_raise_walk_error, followlinks=False):
+                    os.stat(os.path.join(dirpath, "."))
+                    dir_path = Path(dirpath)
+                    reparse_dirs: list[str] = []
+                    plain_dirs: list[str] = []
+                    for name in sorted(dirnames):
+                        sub_info = (dir_path / name).lstat()
+                        if discovery.is_reparse(sub_info):
+                            reparse_dirs.append(name)
+                        else:
+                            plain_dirs.append(name)
+                    dirnames[:] = plain_dirs
+                    for name in sorted(filenames + reparse_dirs):
+                        candidate = dir_path / name
+                        entry_info = candidate.lstat()
+                        if not (discovery.is_reparse(entry_info) or stat.S_ISREG(entry_info.st_mode)):
+                            continue
+                        rel_parts = candidate.relative_to(item).parts
+                        if _glob_parts_match(rel_parts, pattern_parts):
+                            matched.append(candidate)
+                out.extend(sorted(matched))
             continue
         raise FileNotFoundError(str(item))
     return sorted(dict.fromkeys(out))

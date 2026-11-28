@@ -67,6 +67,7 @@ import aya_texture_fidelity_census as texture_layout  # noqa: E402  (the PC text
 import cmsh_animation_usage_census as meshcensus  # noqa: E402
 import cmsh_grammar_walk as grammar  # noqa: E402
 import content_inventory as inv  # noqa: E402
+import install_discovery as discovery  # noqa: E402
 import xap_bank_walk  # noqa: E402
 
 try:
@@ -117,12 +118,18 @@ def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
     for folder, dirs, names in os.walk(game, onerror=unlistable, followlinks=False):
         try:
             os.stat(os.path.join(folder, "."))
-            irregular += [(Path(folder) / name).relative_to(game).as_posix() for name in dirs
-                          if (Path(folder) / name).is_symlink()]
+            reparse_dirs = [
+                name for name in dirs
+                if discovery.is_reparse((Path(folder) / name).lstat())
+            ]
+            if reparse_dirs:
+                reparse_set = set(reparse_dirs)
+                dirs[:] = [name for name in dirs if name not in reparse_set]
+                irregular += [(Path(folder) / name).relative_to(game).as_posix() for name in reparse_dirs]
             for name in names:
                 path = Path(folder) / name
                 info = path.lstat()
-                if stat.S_ISREG(info.st_mode):
+                if not discovery.is_reparse(info) and stat.S_ISREG(info.st_mode):
                     found[path.relative_to(game).as_posix()] = info.st_size
                 else:
                     irregular.append(path.relative_to(game).as_posix())

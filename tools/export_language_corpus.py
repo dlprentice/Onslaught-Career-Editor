@@ -18,6 +18,7 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+import install_discovery as discovery
 import language_dat_decode as langdat
 from safe_generated_output import SecuredOutputRoot
 
@@ -189,10 +190,10 @@ def export_corpus(language_dir: Path, stf_path: Path | None, out_dir: Path) -> d
         id_to_name = langdat.parse_text_stf_bytes(stf_bytes)
         stf_abs = Path(os.path.abspath(raw_stf_path))
 
-    files = sorted(
-        p for p in language_dir.glob("*.dat", case_sensitive=False)
-        if not p.is_symlink() and p.is_file()
-    )
+    try:
+        files = sorted(discovery.matching_files(language_dir, lambda name: name.endswith(".dat")))
+    except discovery.DiscoveryError as exc:
+        raise SystemExit(str(exc)) from None
     if not files:
         raise SystemExit(f"no language dat files found under {language_dir}")
 
@@ -316,11 +317,8 @@ def run_self_test() -> int:
             + struct.pack("<I", 0)
         )
         (lang_dir / "ENGLISH.DAT").write_bytes(dat)
-        # Directories named *.dat and symlinked .dat files must be skipped, not crashed on or followed.
-        (lang_dir / "folder.dat").mkdir()
         outside = root / "outside.dat"
         outside.write_bytes(dat)
-        (lang_dir / "french.dat").symlink_to(outside)
 
         stf = root / "text.stf"
         stf.write_text("#define TEXT_HELLO 42\n", encoding="utf-8")
@@ -338,16 +336,39 @@ def run_self_test() -> int:
         assert len(tsv_lines[1].split("\t")) == 5
         assert "Hello\\tWorld" in tsv_lines[1]
 
-        # Case-colliding stems on case-sensitive filesystems must be refused rather than silently overwriting.
-        (lang_dir / "english.dat").write_bytes(dat)
-        collide_out = root / "collide-out"
-        try:
-            export_corpus(lang_dir, stf, collide_out)
-            raise AssertionError("case-colliding language files should be refused")
-        except SystemExit as exc:
-            assert "case-colliding" in str(exc)
-        assert not collide_out.exists()
-        (lang_dir / "english.dat").unlink()
+        # Directories named *.dat, symlinked .dat files, and regular/regular or regular/symlink collisions must fail closed.
+        for label, bad_path, create, expect in (
+            ("directory", lang_dir / "folder.dat", lambda p: p.mkdir(), "regular file"),
+            ("symlink", lang_dir / "french.dat", lambda p: p.symlink_to(outside), "symlink"),
+            ("regular-collision", lang_dir / "english.dat", lambda p: p.write_bytes(dat), "case-colliding"),
+            ("symlink-collision", lang_dir / "english.dat", lambda p: p.symlink_to(outside), "case-colliding"),
+        ):
+            create(bad_path)
+            bad_out = root / f"bad-{label}-out"
+            try:
+                export_corpus(lang_dir, stf, bad_out)
+                raise AssertionError(f"{label} should fail closed")
+            except SystemExit as exc:
+                assert expect in str(exc), f"{label}: {exc}"
+            finally:
+                if bad_path.is_dir() and not bad_path.is_symlink():
+                    bad_path.rmdir()
+                else:
+                    bad_path.unlink()
+            assert not bad_out.exists()
+
+        if os.name != "nt" and os.geteuid() != 0:
+            for mode in (0o000, 0o400, 0o100):
+                lang_dir.chmod(mode)
+                bad_out = root / f"bad-mode-{mode:o}-out"
+                try:
+                    export_corpus(lang_dir, stf, bad_out)
+                    raise AssertionError(f"unreadable/unsearchable language_dir mode {oct(mode)} should fail closed")
+                except SystemExit:
+                    pass
+                finally:
+                    lang_dir.chmod(0o700)
+                assert not bad_out.exists()
 
         # Ancestor symlinks and symlink/.. traversal in language_dir or stf_path must be refused before abspath.
         sym_parent = root / "sym_parent"
