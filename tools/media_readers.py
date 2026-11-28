@@ -530,7 +530,7 @@ def walk_png(data: bytes) -> Walk:
         pixels = inflater.decompress(bytes(idat), expected_bytes + 1)
     except zlib.error as error:
         raise FormatError("image data does not inflate") from error
-    if not inflater.eof or inflater.unconsumed_tail or len(pixels) != expected_bytes:
+    if not inflater.eof or inflater.unconsumed_tail or inflater.unused_data or len(pixels) != expected_bytes:
         raise FormatError("inflated image data has the wrong size")
     at = 0
     for rows, size in passes:
@@ -631,6 +631,8 @@ def walk_jpeg(data: bytes) -> Walk:
             raise FormatError("truncated marker")
         marker = data[position]
         position += 1
+        if marker == 0x00:
+            raise FormatError("invalid marker 0x00")
         if marker == 0xD9:
             walk.add(start, position - start, DECODED, "jpeg/markers")
             ended = True

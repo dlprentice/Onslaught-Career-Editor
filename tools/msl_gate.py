@@ -80,8 +80,9 @@ def scripts_of(game: Path, only_level: int | None = None):
         if only_level is not None and level != only_level:
             continue
         worlds = wre.level_worlds(b"".join(wre.inflate(wre.read_members(wre.read_retail(path)))))
+        names = wre.world_names(worlds)
         for tag, body in sorted(worlds["bodies"].items()):
-            folder_level = worlds["realLevel"] if tag == "RLWD" else worlds["baseLevel"]
+            folder_level = names[tag]
             for record in wre.read_world_model(body)["scripts"]:
                 yield level, tag, folder_level, record
 

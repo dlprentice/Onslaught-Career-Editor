@@ -86,6 +86,11 @@ class GoodieWalkTests(unittest.TestCase):
         with self.assertRaises(walk.GoodieError):
             walk.read_goodie(stream(8, walk.MODEL, chunk(b"MDAT", struct.pack("<i", -1))))
 
+    def test_empty_game_cli_argument_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            walk.main(["--game", ""])
+        self.assertEqual(caught.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

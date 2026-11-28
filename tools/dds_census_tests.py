@@ -120,6 +120,24 @@ class CensusTests(unittest.TestCase):
             self.run_census(zero_dds)
         self.assertEqual(census.alpha_use("A1R5G5B5", b"\x00", 2, 2), "unknown")
 
+    def test_empty_game_cli_argument_is_refused(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            census.main(["--game", ""])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("non-empty path", err.getvalue())
+
+    def test_unbounded_mips_and_trailing_or_truncated_aya_zlib_are_refused(self):
+        with self.assertRaisesRegex(census.TextureError, "implausible mip count"):
+            census.chain({"flags": census.DDSD_MIPMAPCOUNT, "mips": 0xFFFFFFFF, "width": 4, "height": 4, "layout": "DXT1"})
+        with self.assertRaisesRegex(census.TextureError, "truncated"):
+            census.inflate_aya(b"\x01\x00")
+        member = zlib.compress(b"hello") + b"junk"
+        with self.assertRaisesRegex(census.TextureError, "trailing"):
+            census.inflate_aya(struct.pack("<I", len(member)) + member)
+
 
 if __name__ == "__main__":
     unittest.main()

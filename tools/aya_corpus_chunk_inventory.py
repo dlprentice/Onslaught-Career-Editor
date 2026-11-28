@@ -96,6 +96,8 @@ def inflate_aya(source: bytes) -> bytes:
             raise ValueError("inflate limit")
         if not dec.eof:
             raise ValueError("incomplete zlib member")
+        if dec.unused_data:
+            raise ValueError("trailing zlib data")
         out.extend(inflated + dec.flush())
         members += 1
     return bytes(out)
@@ -200,15 +202,36 @@ def _read_bounded_aya(path: Path) -> bytes:
     return raw
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
+def _iter_regular_ayas(resources: Path) -> list[Path]:
+    found: list[Path] = []
+    for root_dir, dirnames, filenames in os.walk(resources, followlinks=False):
+        root_path = Path(root_dir)
+        dirnames[:] = sorted(d for d in dirnames if not (root_path / d).is_symlink())
+        for name in sorted(filenames):
+            if not name.lower().endswith(".aya"):
+                continue
+            candidate = root_path / name
+            if not candidate.is_symlink() and candidate.is_file():
+                found.append(candidate)
+    found.sort()
+    return found
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--resources", required=True, type=Path)
-    ap.add_argument("--json", type=Path)
+    ap.add_argument("--resources", required=True, type=_nonempty_path)
+    ap.add_argument("--json", type=_nonempty_path)
     args = ap.parse_args()
 
     resources = Path(os.path.abspath(args.resources))
-    if not resources.is_dir():
-        raise SystemExit(f"resources directory does not exist: {resources}")
+    if resources.is_symlink() or not resources.is_dir():
+        raise SystemExit(f"resources directory does not exist or is not a regular directory: {resources}")
     json_out = Path(os.path.abspath(args.json)) if args.json is not None else None
 
     started = time.perf_counter()
@@ -220,7 +243,7 @@ def main() -> int:
     inflate_seconds = 0.0
     total_files = 0
 
-    for path in sorted(resources.rglob("*.aya", case_sensitive=False)):
+    for path in _iter_regular_ayas(resources):
         raw = _read_bounded_aya(path)
         t0 = time.perf_counter()
         data = inflate_aya(raw)

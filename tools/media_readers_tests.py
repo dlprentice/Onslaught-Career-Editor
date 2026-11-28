@@ -624,6 +624,13 @@ class PngTests(unittest.TestCase):
             + png_chunk(b"IDAT", b"not deflate") + png_chunk(b"IEND", b"")
         refusal(self, media.walk_png, broken, "image data does not inflate")
         refusal(self, media.walk_png, png_file(rows=b"\x00" * 5), "inflated image data has the wrong size")
+        trailing_idat = (
+            media.PNG_SIGNATURE
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes(6)) * 2) + b"junk")
+            + png_chunk(b"IEND", b"")
+        )
+        refusal(self, media.walk_png, trailing_idat, "inflated image data has the wrong size")
         refusal(self, media.walk_png, png_file(rows=b"\x07" + bytes(6) + b"\x00" + bytes(6)), "unknown row filter")
 
 
@@ -677,6 +684,8 @@ class JpegTests(unittest.TestCase):
         good = jpeg_file()
         refusal(self, media.walk_jpeg, b"\x00" + good[1:], "no JPEG start of image")
         refusal(self, media.walk_jpeg, good[:2] + segment(0xE0, b"x") + b"\x00", "expected a marker")
+        refusal(self, media.walk_jpeg, good[:2] + b"\xff\x00\x00\x02", "invalid marker 0x00")
+        refusal(self, media.walk_jpeg, jpeg_file(scan=b"\x12\xff\xff\x00\x00\x02"), "invalid marker 0x00")
         refusal(self, media.walk_jpeg, good[:2] + b"\xff\xff", "truncated marker")
         refusal(self, media.walk_jpeg, good[:2] + b"\xff\xe0\x00", "truncated segment length")
         refusal(self, media.walk_jpeg, good[:2] + b"\xff\xe0\x00\x40", "segment runs past the file")

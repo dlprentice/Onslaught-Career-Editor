@@ -233,11 +233,17 @@ def parse_physics(data: bytes) -> dict:
     return {"version": version, "statements": statements, "end": offset, "trailingBytes": len(data) - offset}
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read")
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read")
     args = parser.parse_args(argv)
-    if args.game is None or not str(args.game):
+    if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
     parsed = parse_physics((Path(args.game) / "data" / "default physics.dat").read_bytes())
     kinds = collections.Counter(s["kind"] for s in parsed["statements"])

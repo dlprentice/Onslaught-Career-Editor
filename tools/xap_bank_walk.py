@@ -88,14 +88,23 @@ def read_bank(data: bytes) -> tuple[str, list[tuple[str, int, bytes]]]:
     return magic, samples
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--pcm-digests", action="store_true", help="print a SHA-256 of every decoded sample")
     args = parser.parse_args(argv)
-    if args.game is None or not str(args.game):
+    if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    banks = sorted((Path(args.game) / "data/sounds").glob("*.xap"))
+    banks = sorted(
+        p for p in (Path(args.game) / "data/sounds").glob("*.xap", case_sensitive=False)
+        if not p.is_symlink() and p.is_file()
+    )
     if not banks:
         print(f"no sample banks under {args.game}", file=sys.stderr)
         return 2

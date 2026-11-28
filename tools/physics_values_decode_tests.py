@@ -165,6 +165,11 @@ class RebuildTableTests(unittest.TestCase):
         # weapon.cpp:526-536 + Shell.cpp:21-41 pass mode->mClipName to CShell -> CRTMesh::Init (CMesh::GetMesh).
         self.assertEqual(physics.named_references("weapon-mode", 15, ["casing.msh"]), [("mesh", "casing.msh")])
 
+    def test_empty_game_cli_argument_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            physics.main(["--game", ""])
+        self.assertEqual(caught.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

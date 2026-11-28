@@ -100,15 +100,25 @@ def floats(data: bytes) -> list[float]:
     return list(struct.unpack(f"<{len(data) // 4}f", data))
 
 
-def walk_mesh(s: Stream) -> None:
+MAX_CHAIN_DEPTH = 16
+MAX_GRID_CELLS = 1 << 20
+
+
+def walk_mesh(s: Stream, depth: int = 0) -> None:
+    if depth >= MAX_CHAIN_DEPTH:
+        raise GrammarError(f"chained mesh depth exceeds {MAX_CHAIN_DEPTH}")
     s.meshes.append([])
     s.header("mesh")
     mesh = s.take(MESH_RECORD)
     textures, chained, sequences, modes, emitters, parts = (i32(mesh, o) for o in (0x04, 0x08, 0x0C, 0x14, 0x1C, 0x15C))
+    if textures < 0 or parts < 0 or sequences < 0 or modes < 0 or emitters < 0:
+        raise GrammarError("negative mesh header count")
     s.header("mesh textures")
     records = s.take(36 * textures)
     for t in range(textures):
         frames = i32(records, 36 * t + 8)
+        if frames < 0:
+            raise GrammarError(f"negative texture frame count {frames}")
         s.header("texture wrapper")
         s.header("texture lanes")
         s.take(4 * 5 * frames + 128)
@@ -128,6 +138,8 @@ def walk_mesh(s: Stream) -> None:
     if emitters > 0:
         s.header("emitters")
         size = i32(s.take(4), 0)
+        if size < 0x44:
+            raise GrammarError(f"emitter record size {size} smaller than 0x44")
         for _ in range(emitters):
             if i32(s.take(size), 0x40):
                 s.take(4)
@@ -138,7 +150,7 @@ def walk_mesh(s: Stream) -> None:
             s.header("chained reference")
             if b"\0" not in s.take(MESH_REFERENCE)[:MESH_NAME]:
                 raise GrammarError("the chained reference's name has no terminator")
-        walk_mesh(s)
+        walk_mesh(s, depth + 1)
 
 
 def walk_box(s: Stream, owner: str) -> None:
@@ -218,7 +230,11 @@ def walk_grid(s: Stream) -> None:
     s.header("grid wrapper")
     s.header("grid")
     grid = s.take(s.size)
+    if len(grid) < 0x70:
+        raise GrammarError(f"grid record of {len(grid)} bytes")
     width, height = i32(grid, 0x68), i32(grid, 0x6C)
+    if width < 0 or height < 0 or width * height > MAX_GRID_CELLS:
+        raise GrammarError(f"implausible grid dimensions {width}x{height}")
     s.header("grid sizes")
     s.take(8)
     for _ in range(width * height):
@@ -226,15 +242,23 @@ def walk_grid(s: Stream) -> None:
         if i32(s.take(4), 0) == 1:
             s.header("grid list wrapper")
             s.header("grid list")
-            s.take(2 * i32(s.take(4), 0))
+            list_len = i32(s.take(4), 0)
+            if list_len < 0:
+                raise GrammarError(f"negative grid list count {list_len}")
+            s.take(2 * list_len)
     s.header("grid triangle count")
     triangles = i32(s.take(4), 0)
+    if triangles < 0:
+        raise GrammarError(f"negative grid triangle count {triangles}")
     s.header("grid triangles")
     for _ in range(triangles):
         s.header("grid triangle")
         s.take(12)
     s.header("grid vertex count")
-    for _ in range(i32(s.take(4), 0)):
+    vertices = i32(s.take(4), 0)
+    if vertices < 0:
+        raise GrammarError(f"negative grid vertex count {vertices}")
+    for _ in range(vertices):
         s.header("grid vertex")
         s.take(6)
 
@@ -244,9 +268,13 @@ def walk_vertex_buffer(s: Stream) -> None:
     s.header("vertex buffer")
     vb = s.take(VB_RECORD)
     pieces, stride = i32(vb, 0x108), i32(vb, 0x114)
+    if pieces < 0 or stride < 0:
+        raise GrammarError(f"negative vertex buffer pieces ({pieces}) or stride ({stride})")
     for piece in range(pieces):
         s.header("piece counts")
         counts = struct.unpack("<6i", s.take(24))
+        if counts[2] < 0 or counts[3] < 0:
+            raise GrammarError("negative vertex buffer piece count")
         s.header("piece indices")
         s.take(2 * counts[2])
         s.header("piece vertices")
@@ -305,6 +333,8 @@ def model_space(parts: list[dict], index: int, frame: int, _visiting: set[int] |
 def check_caches(meshes: list[list[dict]], totals: collections.Counter, worst: list[float]) -> None:
     for parts in meshes:
         for index, part in enumerate(parts):
+            if "cached positions" not in part and "cached orientations" not in part:
+                continue
             for frame in range(part["cached"]):
                 orientation, position = model_space(parts, index, frame)
                 if "cached positions" in part:
@@ -320,17 +350,26 @@ def check_caches(meshes: list[list[dict]], totals: collections.Counter, worst: l
                     totals["orientation frames" if error <= 1e-5 else "orientation mismatches"] += 1
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None,
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None,
                         help="the game folder, which is only read (default: $BEA_GAME)")
     parser.add_argument("--compose", action="store_true",
                         help="also check every cached frame against the composed parent-relative keys")
     args = parser.parse_args(argv)
-    if args.game is None or not str(args.game):
+    if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
     args.game = Path(args.game)
-    files = sorted((args.game / "data/resources/meshes").glob("*.aya", case_sensitive=False))
+    files = sorted(
+        p for p in (args.game / "data/resources/meshes").glob("*.aya", case_sensitive=False)
+        if not p.is_symlink() and p.is_file()
+    )
     if not files:
         print(f"no mesh files under {args.game}", file=sys.stderr)
         return 2

@@ -579,6 +579,44 @@ class StreamOutputTests(unittest.TestCase):
         with self.assertRaises(enc.EncodeError):
             enc.write_world_body(bad_legacy)
 
+    def test_parse_sshd_allows_uninitialized_dimensions_on_unshadowed_part_maps(self) -> None:
+        def chunk(tag: bytes, payload: bytes = b"") -> bytes:
+            return tag + struct.pack("<I", len(payload)) + payload
+
+        def build_sshd(part_maps: list[tuple[int, int, int, bytes]]) -> bytes:
+            body = chunk(b"SHDW") + chunk(b"DATA") + struct.pack("<i", 1) + chunk(b"LIST")
+            body += chunk(b"ITEM") + struct.pack("<6i", 0, 0, 1, 1, len(part_maps), 0)
+            for mw, mh, is_shadowed, cells in part_maps:
+                body += chunk(b"PMAP") + struct.pack("<5i", 0, 0, mw, mh, is_shadowed)
+                if is_shadowed:
+                    body += chunk(b"CELL") + cells
+            return body
+
+        # Retail unshadowed part maps (is_shadowed == 0) contain uninitialized mw/mh values (negative or huge).
+        unshadowed = build_sshd([
+            (-12345, -67890, 0, b""),
+            (1 << 20, 1 << 20, 0, b""),
+            (1, 1, 1, struct.pack("<i", 1) + bytes(0x200)),
+        ])
+        decoded = worlddec.parse_sshd(unshadowed)
+        self.assertEqual(decoded, {"shadows": 1, "partMaps": 3, "shadowedMaps": 1, "cells": 1})
+
+        # Shadowed part maps (is_shadowed != 0) must still reject negative or excessive dimensions.
+        for bad_w, bad_h in ((-1, 1), (1, -1), (2048, 2048)):
+            with self.subTest(mw=bad_w, mh=bad_h), self.assertRaises(worlddec.DecodeError):
+                worlddec.parse_sshd(build_sshd([(bad_w, bad_h, 1, b"")]))
+
+        # parse_surf treats 0 bytes as empty and rejects 1..7-byte truncated payloads.
+        self.assertEqual(worlddec.parse_surf(b""), {"strips": 0, "steps": 0, "vertices": 0, "empty": True})
+        with self.assertRaisesRegex(worlddec.DecodeError, "truncated"):
+            worlddec.parse_surf(b"\x01\x02\x03")
+
+        # Bool influenceMap/occupancyGrid versions are rejected as non-integers.
+        bad_bool = json.loads(json.dumps(enc.read_world_model(fixtures.world_body())))
+        bad_bool["influenceMap"]["version"] = True
+        with self.assertRaises(enc.EncodeError):
+            enc.write_world_body(bad_bool)
+
 
 if __name__ == "__main__":
     unittest.main()

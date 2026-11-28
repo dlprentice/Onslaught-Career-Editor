@@ -89,6 +89,14 @@ class MixerDataTests(unittest.TestCase):
         with self.assertRaises(hf.DecodeError):
             hf.read_heightfield(bytes(carrying))
 
+    def test_unused_mip_counts_are_not_rejected_when_pointers_are_null(self) -> None:
+        plain = bytearray(eres_with_heightfield(ramp_samples(), 0.5, -2.0, mixer_data=False))
+        # First mip has data_ptr=0 and extra_ptr=0; uninitialized negative tex_size/num must not break decode.
+        record = 12 + 16
+        struct.pack_into("<ii", plain, record + 16, -64, -99)
+        self.assertEqual(hf.read_heightfield(bytes(plain)), hf.read_heightfield(eres_with_heightfield(ramp_samples(), 0.5, -2.0)))
+        self.assertEqual(wrd.parse_eres(bytes(plain))["mapNumber"], 7)
+
 
 class LookupTests(unittest.TestCase):
     @classmethod

@@ -72,12 +72,14 @@ def read_heightfield(eres: bytes) -> Heightfield:
         r.chunk_header()
         fields = struct.unpack(wrd.MAPTEX_FMT, r.take(0x4C))
         data_ptr, extra_ptr, tex_size, num = fields[0], fields[2], fields[4], fields[5]
-        if num < 0 or tex_size < 0:
-            raise DecodeError("negative mixer mip count or texture byte size")
         if data_ptr:
+            if num < 0 or tex_size < 0:
+                raise DecodeError("negative mixer mip count or texture byte size")
             r.chunk_header()
             r.take(num * tex_size)
         if extra_ptr:
+            if num < 0:
+                raise DecodeError("negative mixer mip count")
             r.chunk_header()
             r.take(num * 1024)
     r.chunk_header()

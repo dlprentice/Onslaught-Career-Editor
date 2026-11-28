@@ -312,14 +312,27 @@ def read_texture_metadata(path: Path, *, envelope: str = "aya", limits: TextureM
         os.close(fd)
 
 
+MAX_CENSUS_INFLATED_BYTES = 128 * 1024 * 1024
+MAX_CENSUS_MIPS = 32
+
+
 def inflate_aya(data: bytes) -> bytes:
     out, position = bytearray(), 0
     while position < len(data):
+        if position + 4 > len(data):
+            raise TextureError("truncated AYA member length")
         (length,) = struct.unpack_from("<I", data, position)
         member = data[position + 4:position + 4 + length]
         if length == 0 or len(member) != length:
             raise TextureError("bad AYA member length")
-        out += zlib.decompress(member)
+        remaining = MAX_CENSUS_INFLATED_BYTES - len(out)
+        dec = zlib.decompressobj()
+        block = dec.decompress(member, remaining + 1)
+        if len(block) > remaining or dec.unconsumed_tail:
+            raise TextureError("AYA inflated byte limit exceeded")
+        if not dec.eof or dec.unused_data:
+            raise TextureError("incomplete or trailing zlib data in AYA member")
+        out += block + dec.flush()
         position += 4 + length
     return bytes(out)
 
@@ -361,6 +374,8 @@ def level_bytes(layout: str, width: int, height: int) -> int:
 def chain(h: dict) -> list[tuple[int, int, int]]:
     """The mip levels the header declares: (width, height, bytes), largest first."""
     levels = max(1, h["mips"]) if h["flags"] & DDSD_MIPMAPCOUNT else 1
+    if levels > MAX_CENSUS_MIPS:
+        raise TextureError(f"implausible mip count {levels}")
     out, w, hh = [], h["width"], h["height"]
     for _ in range(levels):
         out.append((w, hh, level_bytes(h["layout"], w, hh)))
@@ -509,8 +524,8 @@ def alpha_use(layout: str, top: bytes, width: int, height: int) -> str:
     return "unknown"
 
 
-def census(path: Path, mips: bool = False) -> dict:
-    dds = inflate_aya(path.read_bytes())
+def census_bytes(raw: bytes, mips: bool = False) -> dict:
+    dds = inflate_aya(raw)
     h = header(dds)
     if not h["width"] or not h["height"]:
         raise TextureError("zero DDS dimension")
@@ -539,14 +554,28 @@ def census(path: Path, mips: bool = False) -> dict:
             "levels_rgba": decode_chain(dds, h) if mips and not problems and len(levels) > 1 else []}
 
 
+def census(path: Path, mips: bool = False) -> dict:
+    return census_bytes(path.read_bytes(), mips)
+
+
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--mips", action="store_true", help="decode every mip level and compare it with the level above")
     args = parser.parse_args(argv)
-    if args.game is None or not str(args.game):
+    if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
-    files = [p for shelf in SHELVES for p in sorted((Path(args.game) / "data/resources" / shelf).glob("*.aya"))]
+    files = [
+        p for shelf in SHELVES
+        for p in sorted((Path(args.game) / "data/resources" / shelf).glob("*.aya", case_sensitive=False))
+        if not p.is_symlink() and p.is_file()
+    ]
     if not files:
         print(f"no textures under {args.game}", file=sys.stderr)
         return 2
@@ -559,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         raw = path.read_bytes()
         digest.update(f"{path.parent.name}/{path.name} {hashlib.sha256(raw).hexdigest()}\n".encode())
         try:
-            row = census(path, args.mips)
+            row = census_bytes(raw, args.mips)
         except (TextureError, zlib.error, struct.error) as error:
             failures.append(f"{path.name}: {error}")
             continue

@@ -238,12 +238,18 @@ def entry_record(
     }
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("path", type=Path, help="Path to language .dat (e.g. <game>/data/language/english.dat)")
+    ap.add_argument("path", type=_nonempty_path, help="Path to language .dat (e.g. <game>/data/language/english.dat)")
     ap.add_argument(
         "--stf",
-        type=Path,
+        type=_nonempty_path,
         default=Path("data/MissionScripts/text/text.stf"),
         help="Optional text.stf to map numeric IDs to token names (default: data/MissionScripts/text/text.stf)",
     )
@@ -260,7 +266,7 @@ def main(argv: list[str]) -> int:
     lang = parse_lang_dat_bytes(data, path=args.path)
     id_to_name: dict[int, str] = {}
     name_to_id: dict[str, int] = {}
-    if not args.no_stf and args.stf.exists():
+    if not args.no_stf and not args.stf.is_symlink() and args.stf.is_file():
         id_to_name = parse_text_stf(args.stf)
         name_to_id = {v: k for k, v in id_to_name.items()}
 

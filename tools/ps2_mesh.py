@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 from dataclasses import dataclass
@@ -309,6 +310,9 @@ def triangles(vertices: Sequence, strip_indices: Sequence[int]) -> collections.C
     degenerate when two of its vertices are the same by key: a pool may hold one vertex twice, and a strip may name either."""
     out = collections.Counter()
     keys = [vertex_key(v) for v in vertices]
+    for idx in strip_indices:
+        if not 0 <= idx < len(keys):
+            raise Ps2MeshError(f"strip vertex index {idx} out of bounds for {len(keys)} vertices")
     for i in range(len(strip_indices) - 2):
         a, b, c = keys[strip_indices[i]], keys[strip_indices[i + 1]], keys[strip_indices[i + 2]]
         if len({a, b, c}) < 3:
@@ -389,8 +393,31 @@ def compare(ps2_stream: bytes, texture_names: Sequence[str], pc_stream: bytes) -
 
 
 # ---- command line -----------------------------------------------------------------------------------------------------------
+def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise Ps2MeshError(f"{path}: cannot open ({error.strerror or error})") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Ps2MeshError(f"{path} is not a regular file")
+        if info.st_size > max_bytes:
+            raise Ps2MeshError(f"{path} exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as error:
+        raise Ps2MeshError(f"{path}: cannot read ({error.strerror or error})") from None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise Ps2MeshError(f"{path} exceeds {max_bytes} bytes")
+    return data
+
+
 def _member(path: Path) -> bytes:
-    data = path.read_bytes()
+    data = _read_regular_bounded(path, MAX_STREAM)
     if data[:4] != b"LVLR":
         raise Ps2MeshError(f"{path.name} is not an extracted level archive (LVLR)")
     return data
@@ -418,7 +445,16 @@ def cmd_census(args) -> int:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import cmsh_static_preview as cs
-    loose = {p.name.lower(): p for p in (args.game / "data" / "resources" / "meshes").glob("*.aya")}
+    loose: dict[str, Path] = {}
+    mesh_dir = args.game / "data" / "resources" / "meshes"
+    if not mesh_dir.is_symlink() and mesh_dir.is_dir():
+        for p in sorted(mesh_dir.glob("*.aya", case_sensitive=False)):
+            if p.is_symlink() or not p.is_file():
+                continue
+            key = p.name.lower()
+            if key in loose:
+                raise Ps2MeshError(f"ambiguous case-colliding loose mesh archive: {loose[key].name} and {p.name}")
+            loose[key] = p
     total, seen, bad = collections.Counter(), set(), []
     for member_path in args.members:
         member = _member(member_path)
@@ -432,8 +468,8 @@ def cmd_census(args) -> int:
                 total["meshes without a loose PC twin"] += 1
                 continue
             try:
-                result = compare(mesh_stream(payload), names, cs.inflate_aya(twin.read_bytes()))
-            except (Ps2MeshError, cs.CmshProfileError, zlib.error, struct.error, ValueError) as error:
+                result = compare(mesh_stream(payload), names, cs.inflate_aya(_read_regular_bounded(twin, enc.MAX_ARCHIVE_BYTES)))
+            except (Ps2MeshError, cs.CmshProfileError, zlib.error, struct.error, ValueError, OSError) as error:
                 total["meshes that could not be converted or read"] += 1
                 bad.append((hashlib.sha1(name.encode()).hexdigest()[:6], str(error)[:60]))
                 continue
@@ -450,11 +486,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("convert", help="write the PC mesh stream of one mesh of an extracted PS2 level archive")
-    c.add_argument("member", type=Path)
+    c.add_argument("member", type=enc.nonempty_path)
     c.add_argument("name")
-    c.add_argument("--out", type=Path, required=True)
+    c.add_argument("--out", type=enc.nonempty_path, required=True)
     k = sub.add_parser("census", help="convert every mesh that has a loose PC twin and print how many agree (counts only)")
-    k.add_argument("members", type=Path, nargs="+")
+    k.add_argument("members", type=enc.nonempty_path, nargs="+")
     k.add_argument("--game", type=enc.nonempty_path, default=os.environ.get("BEA_GAME") or None, required=not os.environ.get("BEA_GAME"))
     args = parser.parse_args(argv)
     if args.command == "census":
@@ -465,6 +501,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (Ps2MeshError, enc.EncodeError) as error:
+    except (Ps2MeshError, enc.EncodeError, OSError) as error:
         print(f"ps2 mesh: {error}", file=sys.stderr)
         sys.exit(2)

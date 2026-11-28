@@ -602,7 +602,10 @@ def _parsed_mesh_record(mesh: Any) -> dict[str, object]:
 
 def _animation_calls(script_root: Path) -> dict[str, object]:
     rows: list[dict[str, object]] = []
-    for path in sorted(script_root.rglob("*.msl"), key=lambda item: item.as_posix().casefold()):
+    for path in sorted(
+        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+        key=lambda item: item.as_posix().casefold(),
+    ):
         text = read_held_archive(path).decode("utf-8")
         for line_number, line in enumerate(text.splitlines(), 1):
             active = line.split("//", 1)[0]
@@ -1008,7 +1011,10 @@ def _world_instance_join(
 
     script_files: dict[str, str] = {}
     script_root = data_root / "MissionScripts"
-    for path in sorted(script_root.rglob("*.msl"), key=lambda item: item.as_posix().casefold()):
+    for path in sorted(
+        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+        key=lambda item: item.as_posix().casefold(),
+    ):
         coordinate = path.relative_to(data_root).as_posix()
         key = coordinate.casefold()
         if key in script_files:
@@ -1027,8 +1033,8 @@ def _world_instance_join(
     archives = sorted(
         (
             path
-            for path in resource_root.glob("*_res_PC.aya")
-            if path.name.split("_", 1)[0].isdigit()
+            for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
+            if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
         ),
         key=lambda item: item.name.casefold(),
     )
@@ -1330,8 +1336,8 @@ def _level_mesh_membership(
     unresolved: collections.Counter[str] = collections.Counter()
     archives = [
         path
-        for path in resource_root.glob("*_res_PC.aya")
-        if path.name.split("_", 1)[0].isdigit()
+        for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
+        if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
     ]
     for path in sorted(archives, key=lambda item: item.name.casefold()):
         level = path.name.split("_", 1)[0]
@@ -1385,7 +1391,8 @@ def _verify_index(
     index_path: Path,
     selected_paths: list[Path],
 ) -> dict[str, object]:
-    lines = read_held_archive(index_path).decode("utf-8").splitlines()
+    index_raw = read_held_archive(index_path)
+    lines = index_raw.decode("utf-8").splitlines()
     if not lines:
         raise ValueError("mirror index is empty")
     header = json.loads(lines[0])
@@ -1408,7 +1415,7 @@ def _verify_index(
             raise ValueError(f"input hash disagrees with mirror index: {relative}")
     return {
         "schema": INDEX_SCHEMA,
-        "indexSha256": _sha256(index_path),
+        "indexSha256": hashlib.sha256(index_raw).hexdigest(),
         "verifiedFiles": len(selected_paths),
     }
 
@@ -1431,7 +1438,7 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
         )
 
     mesh_paths = sorted(
-        mesh_root.glob("*.msh.aya", case_sensitive=False),
+        (p for p in mesh_root.glob("*.msh.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
         key=lambda item: item.name.casefold(),
     )
     outcomes = [_mesh_record(path, source_root=data_root, source_context="loose-mesh") for path in mesh_paths]
@@ -1441,12 +1448,15 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
     membership = _level_mesh_membership(resource_root, parsed)
     calls = _animation_calls(script_root)
     world_instances = _world_instance_join(data_root, parsed, membership, calls)
-    scripts = sorted(script_root.rglob("*.msl", case_sensitive=False), key=lambda item: item.as_posix().casefold())
+    scripts = sorted(
+        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
+        key=lambda item: item.as_posix().casefold(),
+    )
     numeric_archives = sorted(
         (
             path
             for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-            if path.name.split("_", 1)[0].isdigit()
+            if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
         ),
         key=lambda item: item.name.casefold(),
     )
@@ -1507,11 +1517,17 @@ def _output_is_ignored(path: Path) -> bool:
     return False
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--mirror-index", type=Path)
-    parser.add_argument("--json-out", type=Path, required=True)
+    parser.add_argument("--data-root", type=_nonempty_path, required=True)
+    parser.add_argument("--mirror-index", type=_nonempty_path)
+    parser.add_argument("--json-out", type=_nonempty_path, required=True)
     args = parser.parse_args(argv)
     output = Path(os.path.abspath(args.json_out))
     if not _output_is_ignored(output):

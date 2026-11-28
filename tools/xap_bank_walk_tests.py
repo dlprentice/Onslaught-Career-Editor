@@ -45,6 +45,11 @@ class BankTests(unittest.TestCase):
         with self.assertRaises(walker.BankError):
             walker.decode_ima(b"\x00", 4)
 
+    def test_empty_game_cli_argument_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            walker.main(["--game", ""])
+        self.assertEqual(caught.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

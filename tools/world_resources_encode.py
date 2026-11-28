@@ -464,7 +464,7 @@ def _write_world_body_inner(model: dict) -> bytes:
             w.floats((x, y))
             w.i32(k)
     im = model["influenceMap"]
-    if im["version"] not in (0, 1):
+    if type(im["version"]) is not int or im["version"] not in (0, 1):
         raise EncodeError(f"influence map version {im['version']!r} must be 0 or 1")
     w.pack("H", im["version"])
     nodes, links = unblob(im["nodeBytes"]), unblob(im["linkBytes"])
@@ -495,6 +495,8 @@ def _write_world_body_inner(model: dict) -> bytes:
         if len(model["occupancyGrids"]) != 3:
             raise EncodeError("a world has exactly three occupancy grids")
         for g in model["occupancyGrids"]:
+            if type(g["version"]) is not int:
+                raise EncodeError(f"occupancy grid version {g['version']!r} must be an integer")
             data = unblob(g["data"])
             if len(data) != {1: 0x8000, 2: 0x2000}.get(g["version"], 0):
                 raise EncodeError(f"occupancy grid version {g['version']} with {len(data)} bytes")
@@ -599,6 +601,8 @@ def shadow_archive(source: bytes, wdat_level: int = NO_LEVEL) -> bytes:
     blocks = inflate(members)
     raw = b"".join(blocks)
     worlds = level_worlds(raw)
+    if "wdatOffset" not in worlds:
+        raise EncodeError("archive WRES/WRLD lacks WDAT")
     at = worlds["wdatOffset"] + 4  # mWorldLevel follows mBaseWorldLevel (CWorld::Deserialize)
     patched = bytearray(raw)
     struct.pack_into("<i", patched, at, wdat_level)
@@ -639,6 +643,8 @@ def level_archives(game: Path, *, allow_dir_symlinks: bool = True) -> dict[int, 
     def is_dir(p: Path) -> bool:
         return p.is_dir() if allow_dir_symlinks else (not p.is_symlink() and p.is_dir())
 
+    if not is_dir(game):
+        raise EncodeError("selected game folder is not a regular directory" if not allow_dir_symlinks else "selected game folder is not a directory")
     try:
         data_dirs = [p for p in game.iterdir() if p.name.casefold() == "data" and is_dir(p)]
     except OSError as error:
@@ -664,6 +670,8 @@ def level_archives(game: Path, *, allow_dir_symlinks: bool = True) -> dict[int, 
         m = LEVEL_ARCHIVE_RE.match(p.name)
         if not m:
             continue
+        if not allow_dir_symlinks and (p.is_symlink() or not p.is_file()):
+            raise EncodeError(f"level archive is not a regular file: {p.name}")
         level = int(m.group(1))
         if level in found:
             raise EncodeError(f"ambiguous level archive for level {level:03d}")
@@ -827,10 +835,12 @@ def cmd_stage_mod(args) -> int:
             raise EncodeError(f"{game}: no level archive for level {args.level}")
         source = read_retail(archives[args.level])
         worlds = level_worlds(b"".join(inflate(read_members(source))))
+        if "realLevel" not in worlds or "RLWD" not in worlds.get("bodies", {}):
+            raise EncodeError("archive WRES/WRLD lacks WDAT or RLWD")
         if worlds["realLevel"] != args.level:
             raise EncodeError(f"the archive's WDAT names level {worlds['realLevel']}, not {args.level}")
         bodies = worlds["bodies"]
-        archive_base = worlds["baseLevel"] if "BSWD" in bodies and worlds["baseLevel"] >= 0 else None
+        archive_base = worlds["baseLevel"] if "BSWD" in bodies and worlds.get("baseLevel", -1) >= 0 else None
         staged: dict[int, bytes] = {}
         wanted_base = archive_base
         if args.world is not None:
@@ -977,6 +987,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except EncodeError as error:
+    except (EncodeError, wrd.DecodeError, OSError) as error:
         print(f"world encoder: {error}", file=sys.stderr)
         sys.exit(2)

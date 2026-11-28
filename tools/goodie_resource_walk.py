@@ -201,16 +201,24 @@ def read_goodie(data: bytes) -> dict:
     return goodie
 
 
+def _nonempty_path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("a non-empty path is required")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--game", type=Path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
+    parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
     parser.add_argument("--list", action="store_true", help="print one line per Goodie")
     args = parser.parse_args(argv)
-    if args.game is None or not str(args.game):
+    if args.game is None:
         parser.error("name the game folder with --game or BEA_GAME")
     resources = Path(args.game) / "data" / "resources"
     matched_files = []
     for path in resources.glob("goodie_*_res_PC.aya", case_sensitive=False):
+        if path.is_symlink() or not path.is_file():
+            continue
         m = re.search(r"goodie_(\d+)_", path.name, re.IGNORECASE)
         if m:
             matched_files.append((int(m.group(1)), path))
@@ -219,10 +227,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"no Goodie resources under {args.game}", file=sys.stderr)
         return 2
     shelf = {p.relative_to(resources).as_posix().lower(): p for folder in ("dxtntextures", "textures", "meshes")
-             for p in (resources / folder).glob("*.aya", case_sensitive=False)}
+             for p in (resources / folder).glob("*.aya", case_sensitive=False)
+             if not p.is_symlink() and p.is_file()}
     video_root = Path(args.game) / "data" / "video"
     videos = {p.relative_to(video_root).as_posix().lower()[:-4]
-              for p in video_root.rglob("*.vid", case_sensitive=False)} if video_root.is_dir() else set()
+              for p in video_root.rglob("*.vid", case_sensitive=False)
+              if not p.is_symlink() and p.is_file()} if not video_root.is_symlink() and video_root.is_dir() else set()
     digest, content, failures, failed_archives, tally = hashlib.sha256(), hashlib.sha256(), [], set(), {}
     references = set()
     for expected, path in matched_files:

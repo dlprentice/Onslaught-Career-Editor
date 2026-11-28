@@ -146,6 +146,9 @@ class WalkTests(unittest.TestCase):
             os.environ.pop("BEA_GAME", None)
             with self.assertRaises(SystemExit):
                 walker.main([])
+        with self.assertRaises(SystemExit) as caught:
+            walker.main(["--game", ""])
+        self.assertEqual(caught.exception.code, 2)
 
     def test_stream_skip_oob_and_parent_cycle_are_refused(self):
         slots = collections.defaultdict(collections.Counter)
@@ -161,6 +164,17 @@ class WalkTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(walker.GrammarError, "cycle"):
             walker.model_space(cycle_parts, 0, 0)
+
+    def test_negative_mesh_counts_and_short_grid_are_refused(self):
+        slots = collections.defaultdict(collections.Counter)
+        bad_mesh = bytearray(mesh())
+        # Mesh record starts right after CMSH header (8 bytes); offset 0x04 is texture count.
+        struct.pack_into("<i", bad_mesh, 8 + 0x04, -1)
+        with self.assertRaisesRegex(walker.GrammarError, "negative"):
+            walker.walk_stream(bytes(bad_mesh), slots)
+        short_grid = b"GRID" + struct.pack("<I", 12) + b"DATA" + struct.pack("<I", 4) + b"\x00" * 4
+        with self.assertRaisesRegex(walker.GrammarError, "grid record"):
+            walker.walk_grid(walker.Stream(short_grid, slots))
 
 
 if __name__ == "__main__":
