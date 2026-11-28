@@ -157,6 +157,14 @@ class CensusTests(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertIn("DDS_CENSUS: 1 textures; 0 problems", out.getvalue())
 
+            alias = tex_dir / "t.aya"
+            alias.symlink_to(tex_file)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(2, census.main(["--game", str(real_game)]))
+            self.assertIn("ambiguous case-colliding", err.getvalue())
+            alias.unlink()
+
             sym_game = root / "sym_game"
             sym_game.symlink_to(real_game, target_is_directory=True)
             leaf_link = root / "leaf.aya"

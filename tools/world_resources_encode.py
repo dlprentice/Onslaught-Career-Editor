@@ -64,6 +64,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
+import install_discovery as discovery  # noqa: E402
 import world_resources_decode as wrd  # noqa: E402
 import aya_archive_inventory as archive_limits  # noqa: E402
 
@@ -719,47 +720,27 @@ def read_retail(path: Path) -> bytes:
         os.close(fd)
 
 
-def level_archives(game: Path, *, allow_dir_symlinks: bool = False) -> dict[int, Path]:
-    def is_dir(p: Path) -> bool:
-        return p.is_dir() if allow_dir_symlinks else (not p.is_symlink() and p.is_dir())
-
-    raw_game = Path(game)
-    if not allow_dir_symlinks and _has_traversal_or_reparse(raw_game):
-        raise EncodeError("selected game folder must not contain symlinks or '..' traversal")
-    game = Path(os.path.abspath(raw_game))
-    if not is_dir(game):
-        raise EncodeError("selected game folder is not a regular directory" if not allow_dir_symlinks else "selected game folder is not a directory")
+def level_archives(
+    game: Path, *, allow_dir_symlinks: bool = False, missing_ok: bool = False,
+) -> dict[int, Path]:
     try:
-        data_dirs = [p for p in game.iterdir() if p.name.casefold() == "data" and is_dir(p)]
-    except OSError as error:
-        raise EncodeError(f"cannot list selected game folder ({error.strerror or error})") from None
-    if len(data_dirs) > 1:
-        raise EncodeError("ambiguous data folder")
-    if not data_dirs:
-        raise EncodeError("no data/resources folder")
-    try:
-        res_dirs = [p for p in data_dirs[0].iterdir() if p.name.casefold() == "resources" and is_dir(p)]
-    except OSError as error:
-        raise EncodeError(f"cannot list data folder ({error.strerror or error})") from None
-    if len(res_dirs) > 1:
-        raise EncodeError("ambiguous resources folder")
-    if not res_dirs:
-        raise EncodeError("no data/resources folder")
+        resources = discovery.resolve_path(game, "data/resources", want_dir=True, allow_dir_symlinks=allow_dir_symlinks)
+        if resources is None:
+            if missing_ok:
+                return {}
+            raise EncodeError("no data/resources folder")
+        paths = discovery.matching_files(
+            resources, lambda name: LEVEL_ARCHIVE_RE.fullmatch(name) is not None,
+            allow_dir_symlinks=allow_dir_symlinks,
+        )
+    except discovery.DiscoveryError as error:
+        raise EncodeError(str(error)) from error
     found: dict[int, Path] = {}
-    try:
-        entries = sorted(res_dirs[0].iterdir())
-    except OSError as error:
-        raise EncodeError(f"cannot list data/resources folder ({error.strerror or error})") from None
-    for p in entries:
-        m = LEVEL_ARCHIVE_RE.match(p.name)
-        if not m:
-            continue
-        if not allow_dir_symlinks and (p.is_symlink() or not p.is_file()):
-            raise EncodeError(f"level archive is not a regular file: {p.name}")
-        level = int(m.group(1))
+    for path in paths:
+        level = int(path.name.split("_", 1)[0])
         if level in found:
             raise EncodeError(f"ambiguous level archive for level {level:03d}")
-        found[level] = p
+        found[level] = path
     return found
 
 

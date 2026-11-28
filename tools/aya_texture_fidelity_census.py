@@ -31,6 +31,7 @@ from zipfile import ZipFile, ZipInfo
 
 import aya_archive_inventory as aya
 import aya_cross_platform_compare as cross
+import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, validate_disjoint_output_root
 
 
@@ -735,34 +736,15 @@ def parse_dds_filename(
     )
 
 
-def _resolve_child_dir_ci(parent: Path, expected_name: str) -> Path:
-    wanted = expected_name.casefold()
-    with os.scandir(parent) as entries:
-        matches = [entry for entry in entries if entry.name.casefold() == wanted]
-    if len(matches) > 1:
-        names = ", ".join(sorted(entry.name for entry in matches))
-        raise ValueError(f"ambiguous case-colliding directory under {parent}: {names}")
-    if not matches:
-        raise FileNotFoundError(parent / expected_name)
-    entry = matches[0]
-    info = entry.stat(follow_symlinks=False)
-    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
-        raise ValueError(f"symlink or reparse path component is not allowed: {entry.path}")
-    if not stat.S_ISDIR(info.st_mode):
-        raise FileNotFoundError(entry.path)
-    return _validate_input_path(Path(entry.path), expect_dir=True)
-
-
 def scan_dds_shelves(
     pc_resource_root: Path,
     selected_names: frozenset[str],
 ) -> tuple[dict[tuple[str, int, int], DdsFrame], dict[str, object]]:
     pc_resource_root = _validate_input_path(pc_resource_root, expect_dir=True)
-    try:
-        dxt_root = _resolve_child_dir_ci(pc_resource_root, "dxtntextures")
-        mustbe_root = _resolve_child_dir_ci(pc_resource_root, "textures")
-    except FileNotFoundError as error:
-        raise ValueError("PC resource root lacks dxtntextures/textures") from error
+    dxt_root = discovery.resolve_path(pc_resource_root, "dxtntextures", want_dir=True)
+    mustbe_root = discovery.resolve_path(pc_resource_root, "textures", want_dir=True)
+    if dxt_root is None or mustbe_root is None:
+        raise ValueError("PC resource root lacks dxtntextures/textures")
 
     selected: dict[tuple[str, int, int], DdsFrame] = {}
     manifests: dict[str, list[str]] = {"dxtntextures": [], "textures": []}
@@ -776,10 +758,7 @@ def scan_dds_shelves(
         ("dxtntextures", dxt_root, False),
         ("textures", mustbe_root, True),
     ):
-        paths = sorted(
-            root.glob("*.aya", case_sensitive=False),
-            key=lambda path: path.name.casefold(),
-        )
+        paths = discovery.matching_files(root, lambda name: name.endswith(".aya"))
         for path in paths:
             stored = aya.read_held_archive(path)
             inflated = aya.inflate_aya_bytes(stored)
@@ -1178,7 +1157,7 @@ def process_corpus(
         by_resource[pair.resource_id].append(pair)
 
     pc_paths: dict[str, Path] = {}
-    for path in pc_resource_root.glob("*_res_PC.aya", case_sensitive=False):
+    for path in discovery.pc_resource_files(pc_resource_root):
         key = cross.resource_id(path.name, "_res_pc.aya")
         if key in pc_paths:
             raise ValueError("duplicate PC resource id")
@@ -1813,11 +1792,7 @@ def main(argv: list[str] | None = None) -> int:
         dds_frames=dds_frames,
         zip_identity_out=zip_identity,
     )
-    pc_resource_count = sum(
-        1
-        for path in pc_resource_root.glob("*_res_PC.aya", case_sensitive=False)
-        if not path.is_symlink() and path.is_file()
-    )
+    pc_resource_count = len(discovery.pc_resource_files(pc_resource_root))
     source_sha256 = sha256_file(source_file)
     xbox_length = int(zip_identity["zipLength"])
     xbox_sha256 = str(zip_identity["zipSha256"])

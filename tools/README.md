@@ -1,7 +1,7 @@
 # Tools
 
 Status: active — the Onslaught Modding & Content Toolkit surface
-Last updated: 2026-11-28 (updated `inline_mesh_walk.py` description to cover all six admitted part types)
+Last updated: 2026-11-28 (added shared fail-closed `install_discovery.py` input-discovery helper)
 Summary: what each tool in `tools/` does, Python prerequisites, how to run the JSON Content Catalogue and Content Inventory, and the safety and documentation gates.
 
 `tools/` is the executable core of the **Onslaught Modding & Content Toolkit**: the `src/`-verified JSON Content Catalogue, byte-level Content Inventory, read-only format decoders, round-trip world and Mission Script Language tools, Onslaught CE mod stagers, and repository safety/documentation gates.
@@ -45,6 +45,7 @@ python -m pip install numpy Pillow jsonschema
 ## Payload and output safety
 
 - [`public_allowlist_safety_check.py`](public_allowlist_safety_check.py): rejects tracked retail binaries/assets, generated catalogues (via the generated-retail-derived JSON marker), secrets, debugger transcripts, quoted retail byte runs, unreviewed long hex strings and private path markers across tracked files and `references/` submodules, while preserving the two reviewed SHA-256 fixtures (`tests_shared/fixtures/gold_career_save.bin` and `references/AYAResourceExtractor/BoxWithTextures.fbx`). Reviewed text exceptions fail as stale if their target text is removed.
+- [`install_discovery.py`](install_discovery.py) ([tests](install_discovery_tests.py)): fail-closed, case-insensitive input discovery behind Toolkit readers; checks directory searchability (including empty `0o400` folders), rejects case-colliding entries before filtering by type, and refuses symlinks/reparse points and `..` traversal.
 - [`safe_generated_output.py`](safe_generated_output.py) ([tests](safe_generated_output_tests.py)): POSIX descriptor-relative no-follow publication helper behind Toolkit writers (`aya_archive_inventory.py`, `aya_corpus_chunk_inventory.py`, `aya_cross_platform_compare.py`, `aya_texture_fidelity_census.py`, `cmsh_animation_usage_census.py`, `cmsh_static_preview.py`, `content_catalog.py`, `content_inventory.py`, `export_asset_catalog.py`, `export_language_corpus.py`, `export_video_manifest.py`, `mod_starter.py`, `ps2_mesh.py`, `world_mod_stage.py`). Refuses symlinks, hard links, existing targets and destinations overlapping a protected game installation. Note: directory-identity re-checks detect concurrent moves rather than locking the parent directory, so do not aim writers at directories another process can rename.
 
 ## Content catalogue

@@ -69,6 +69,22 @@ class BankTests(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertIn("XAP_WALK: 1 of 1 banks", out.getvalue())
 
+            alias = sounds / "test.xap"
+            alias.symlink_to(sounds / "TEST.XAP")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(2, walker.main(["--game", str(real_game)]))
+            self.assertIn("ambiguous case-colliding", err.getvalue())
+            alias.unlink()
+
+            linked = sounds / "extra.xap"
+            linked.symlink_to(sounds / "TEST.XAP")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(2, walker.main(["--game", str(real_game)]))
+            self.assertIn("symlink", err.getvalue())
+            linked.unlink()
+
             sym_game = root / "sym_game"
             sym_game.symlink_to(real_game, target_is_directory=True)
             for bad_game in (sym_game, sym_game / ".." / "real_game"):

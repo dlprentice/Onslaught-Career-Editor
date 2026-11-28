@@ -537,6 +537,13 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(1, counts.get("meshes compared"))
             self.assertNotIn("meshes without a loose PC twin", counts)
 
+            alias = mesh_dir / "m_fenrir-test.msh.aya"
+            alias.symlink_to(mesh_dir / "M_FENRIR-TEST.MSH.AYA")
+            code, _out, err = self.run_main("census", str(member_path), "--game", str(real_game))
+            self.assertEqual(2, code, err)
+            self.assertIn("ambiguous case-colliding", err)
+            alias.unlink()
+
             sym_game = root / "sym_game"
             sym_game.symlink_to(real_game, target_is_directory=True)
             for bad_game in (sym_game, sym_game / ".." / "real_game"):

@@ -98,6 +98,13 @@ class AyaCrossPlatformCompareTests(unittest.TestCase):
             self.assertEqual(0, report["summary"]["tagSequenceDivergentCount"])
             self.assertEqual(4, report["summary"]["geometryRowCount"])
 
+    def test_build_refuses_a_non_regular_unpaired_pc_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pc_root, xbox_zip = _build_fixture_corpus(Path(tmp))
+            (pc_root / "200_res_PC.aya").symlink_to(pc_root / "100_res_PC.aya")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                cross.build(pc_root, xbox_zip)
+
     def test_traversal_and_ancestor_symlinks_are_refused(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aya-cross-guard-") as tmp:
             root = Path(tmp)

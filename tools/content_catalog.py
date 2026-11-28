@@ -57,6 +57,7 @@ import cmsh_animation_usage_census as meshcensus  # noqa: E402
 import dds_census  # noqa: E402
 import game_tables_decode as gtd  # noqa: E402
 import imposter_records  # noqa: E402
+import install_discovery as discovery  # noqa: E402
 import language_dat_decode  # noqa: E402
 import media_readers  # noqa: E402
 import named_things  # noqa: E402
@@ -620,35 +621,12 @@ def expected_texture_file(name: str, frame: int, tex_format: int, compressible: 
     return f"data/resources/{shelf}/{file_part}"
 
 
-def _find_walked_file(game: Path, files: list[dict] | None, target_lower: str) -> Path | None:
-    """Resolve one install file case-insensitively without following symlinks."""
-    if files is not None:
-        matches = [
-            game / row["path"] for row in files
-            if row.get("size") is not None and row["path"].casefold() == target_lower
-        ]
-        return matches[0] if len(matches) == 1 else None
-    raw_game = Path(game)
-    if _has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
-        return None
-    here = Path(os.path.abspath(raw_game))
-    parts = target_lower.split("/")
-    for index, part in enumerate(parts):
-        want_dir = index < len(parts) - 1
-        try:
-            entries = sorted(here.iterdir())
-        except OSError:
-            return None
-        matches = [
-            p for p in entries
-            if p.name.casefold() == part
-            and not p.is_symlink()
-            and (p.is_dir() if want_dir else p.is_file())
-        ]
-        if len(matches) != 1:
-            return None
-        here = matches[0]
-    return here
+def find_install_file(game: Path, rel: str) -> Path | None:
+    """Resolve a loader path including directories and non-regular entries absent from the file survey."""
+    try:
+        return discovery.resolve_path(game, rel)
+    except discovery.DiscoveryError as error:
+        raise CatalogInputError(str(error)) from error
 
 
 def parse_text_record(payload: bytes) -> dict:
@@ -673,17 +651,20 @@ ARCHIVE_RE = re.compile(r"^(?:(?P<level>[0-9]{3})|goodie_(?P<goodie>[0-9]+)|(?P<
                         r"_res_pc\.aya$", re.IGNORECASE)
 
 
-def catalog_archives(game: Path, files: list[dict], texture_index: dict[str, dict], loose_meshes: dict[str, dict],
+def catalog_archives(game: Path, texture_index: dict[str, dict], loose_meshes: dict[str, dict],
                      collect: dict | None = None) -> tuple[list[dict], list[dict], list[tuple[str, bytes, dict]], dict]:
     """Archive records, texture-descriptor records, anonymous embedded mesh streams and per-archive mesh names."""
     archives, descriptors = [], {}
     embedded: list[tuple[str, bytes, dict]] = []
     stats = collections.Counter()
-    for row in files:
-        if row["family"] != "lvlr-resource-archive":
-            continue
-        rel = row["path"]
-        source = read_install_file(game / rel)
+    try:
+        resource_root = discovery.resolve_path(game, "data/resources", want_dir=True)
+        paths = sorted(discovery.pc_resource_files(resource_root)) if resource_root is not None else []
+    except discovery.DiscoveryError as error:
+        raise CatalogInputError(str(error)) from error
+    for path in paths:
+        rel = path.relative_to(Path(os.path.abspath(game))).as_posix()
+        source = read_install_file(path)
         source_sha = sha256(source)
         match = ARCHIVE_RE.match(PurePosixPath(rel).name)
         kind = ("level" if match and match.group("level") else "goodie" if match and match.group("goodie")
@@ -1734,13 +1715,13 @@ def names_thing_relation(name: str, natives: list[str], entries: list[dict], thi
 
 
 def catalog_world(collect: dict, game: Path, loose: dict, archives: list[dict], script_ids: set[str],
-                  text: dict, stats: collections.Counter, files: list[dict] | None = None) -> dict:
+                  text: dict, stats: collections.Counter) -> dict:
     """WRES world bodies decoded in CWorld::LoadWorld's order: definitions (all 9 physics statement kinds),
     placements (things naming a physics definition), markers (every other thing), waypoint paths and the compiled
     mission scripts, with their joins."""
     out = {"definitions": [], "defByKindName": {}, "defByKindFold": {}, "physicsStatements": [],
            "placements": [], "markers": [], "paths": [], "scripts": [], "worlds": {}, "registries": {}}
-    physics_path = _find_walked_file(game, files, "data/default physics.dat")
+    physics_path = find_install_file(game, "data/default physics.dat")
     if physics_path is None:
         return out
     physics_bytes = read_install_file(physics_path)
@@ -3058,7 +3039,7 @@ def catalog_levels(archives: list[dict], placements: list[dict], videos: list[di
                    worlds: dict | None = None, payloads: list[dict] | None = None,
                    registries: dict | None = None) -> list[dict]:
     headers = {}
-    wh_path = _find_walked_file(game, files, "data/worldheaders.dat")
+    wh_path = find_install_file(game, "data/worldheaders.dat")
     if wh_path is not None:
         try:
             for r in worldheaders_decode.parse_worldheaders(read_install_file(wh_path)).records:
@@ -3282,14 +3263,6 @@ L_FE_CONFIG = cite("FEPBEConfig.cpp", "CFEPBEConfig::Load (worldheaders.dat: a l
                    "GetConfigName, then UBattleEngineDataManager::GetConfiguration(name)", "0x0044fe70")
 
 
-def install_path(files: list[dict], family: str, wanted: str | None = None) -> str | None:
-    """The install-relative path of a family's file (the one whose lower-cased path is wanted, when given)."""
-    rows = [r["path"] for r in files if r["family"] == family and r["size"] is not None]
-    if wanted is not None:
-        rows = [r for r in rows if r.casefold() == wanted]
-    return rows[0] if len(rows) == 1 else None
-
-
 def float_field(value: dict | None) -> float | None:
     return None if value is None else value["value"]
 
@@ -3297,10 +3270,12 @@ def float_field(value: dict | None) -> float | None:
 def catalog_configurations(game: Path, files: list[dict], defs_by_kind_name: dict, loose: dict, text: dict,
                            stats: collections.Counter) -> tuple[list[dict], dict | None]:
     """The battle engine configurations as CBattleEngineData::Load reads them, with what each names."""
-    rel = install_path(files, "battle-engine-config-dat")
-    if rel is None:
+    del files
+    path = find_install_file(game, "data/battle engine configurations.dat")
+    if path is None:
         return [], None
-    data = read_install_file(game / rel)
+    rel = path.relative_to(Path(os.path.abspath(game))).as_posix()
+    data = read_install_file(path)
     try:
         parsed = gtd.parse_battle_engine_configurations(data)
     except gtd.DecodeError as error:
@@ -3436,10 +3411,12 @@ def sample_relation(name: str, samples: dict, ev: list[dict], **extra) -> dict:
 def catalog_sound_effects(game: Path, files: list[dict], samples: dict, stats: collections.Counter
                           ) -> tuple[list[dict], dict | None]:
     """The sound effects as CEffect::LoadSFXFile reads data\\sounds\\sounds.sfx, each joined to its bank samples."""
-    rel = install_path(files, "sfx-catalog", "data/sounds/sounds.sfx")
-    if rel is None:
+    del files
+    path = find_install_file(game, "data/sounds/sounds.sfx")
+    if path is None:
         return [], None
-    data = read_install_file(game / rel)
+    rel = path.relative_to(Path(os.path.abspath(game))).as_posix()
+    data = read_install_file(path)
     try:
         parsed = gtd.parse_sfx(data)
     except gtd.DecodeError as error:
@@ -3564,7 +3541,7 @@ def build_catalog(game: Path, decomp: Path | None = None) -> dict:
         animations.extend(anims)
         loose[rel.casefold()] = rec
     collect = {"imposters": [], "platform": [], "goodies": [], "wres": {}, "payloads": [], "meshIds": {}}
-    archives, descriptors, embedded, archive_stats = catalog_archives(game, files, texture_index, loose, collect)
+    archives, descriptors, embedded, archive_stats = catalog_archives(game, texture_index, loose, collect)
     for rel, stream, where in embedded:
         rec, anims, _uv = catalog_mesh(stream, asset_id=f"mesh:embedded:{rel.casefold()}#{where['chunk']}", name="",
                                        container=rel, container_sha=where["archiveSha"],
@@ -3585,7 +3562,7 @@ def build_catalog(game: Path, decomp: Path | None = None) -> dict:
                archive_stats)
     goodies = catalog_goodies(collect, game, loose, dindex, {v["id"]: v["id"] for v in video}, text)
     script_ids = {"script:" + r["path"].casefold() for r in files if r["family"] == "mission-script-msl"}
-    world = catalog_world(collect, game, loose, archives, script_ids, text, archive_stats, files=files)
+    world = catalog_world(collect, game, loose, archives, script_ids, text, archive_stats)
     definitions, placements = world["definitions"], world["placements"]
     effects = catalog_particles(game, files, dindex, loose, archive_stats)
     mainset_effects, frontend_effects = effect_index_by_set(effects)

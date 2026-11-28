@@ -20,6 +20,8 @@ import struct
 import sys
 from pathlib import Path
 
+import install_discovery as discovery
+
 SAMPLE_RATE = 44_100
 NAME_BYTES = 64
 MAX_BANK_BYTES = 256 * 1024 * 1024
@@ -163,27 +165,6 @@ def _read_regular_bounded(path: Path, max_bytes: int = MAX_BANK_BYTES) -> bytes:
     return data
 
 
-def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
-    current = root
-    for part in components:
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise BankError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise BankError(f"ambiguous case-colliding directory under {current}: {names}")
-        if not matches:
-            return None
-        entry = matches[0]
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            raise BankError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
@@ -205,21 +186,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
         return 2
     try:
-        sounds_dir = _resolve_subdir_ci(game_dir, "data", "sounds")
-        banks = []
-        if sounds_dir is not None:
-            with os.scandir(sounds_dir) as entries:
-                banks = sorted(
-                    (
-                        Path(entry.path)
-                        for entry in entries
-                        if entry.name.lower().endswith(".xap")
-                        and not entry.is_symlink()
-                        and entry.is_file(follow_symlinks=False)
-                    ),
-                    key=lambda p: p.name.casefold(),
-                )
-    except BankError as error:
+        sounds_dir = discovery.resolve_path(game_dir, "data/sounds", want_dir=True)
+        banks = discovery.matching_files(sounds_dir, lambda name: name.endswith(".xap")) if sounds_dir is not None else []
+    except discovery.DiscoveryError as error:
         print(str(error), file=sys.stderr)
         return 2
     if not banks:

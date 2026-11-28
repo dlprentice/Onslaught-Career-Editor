@@ -1336,6 +1336,24 @@ class PayloadGateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("base_res_PC.aya DMKR at", out)
 
+    def test_imps_requires_a_decodable_btxt_matching_data_dimensions(self) -> None:
+        atlas = text_record("AuthoredAtlas", tag=b"BTXT")
+        for btxt, dimensions, failure in (
+            (b"", (64, 64), "missing BTXT"),
+            (chunk(b"BTXT", b"NOT_A_DXTX"), (64, 64), "BTXT does not decode"),
+            (atlas, (0, 0), "DATA does not carry positive dimensions"),
+            (atlas, (64, 64), "DATA words disagree with enclosing BTXT dimensions"),
+            (atlas, (4, 4), None),
+        ):
+            with self.subTest(dimensions=dimensions, failure=failure):
+                imps = chunk(b"DATA", struct.pack("<2i", *dimensions)) + btxt + chunk(b"IMPO", bytes(4))
+                code, out = self.run_gate(resource_archive(chunk(b"IMPS", chunk(b"IMPS", imps))))
+                if failure is None:
+                    self.assertEqual(code, 0, out)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(failure, out)
+
     def test_the_tables_are_decoded_and_what_they_name_is_counted(self) -> None:
         code, out = self.run_gate(resource_archive(), headers=worldheader_fixtures.fixture(
             (201, ["Racer"], (0, 0, 0, 0))))
@@ -2832,15 +2850,18 @@ class FullAuditRegressionTests(unittest.TestCase):
             real.write_bytes(b"real")
             outside = root / "outside.dat"
             outside.write_bytes(b"outside")
-            # Symlink colliding case-insensitively with a real file must not shadow the real file.
-            (game / "data" / "WORLDHEADERS.DAT").symlink_to(outside)
-            self.assertEqual(catalog._find_walked_file(game, None, "data/worldheaders.dat"), real)
             self.assertEqual(gate.find_file(game, "data/worldheaders.dat"), real)
-            # Two real files with colliding names must be refused deterministically (not arbitrarily picked).
+            (game / "data" / "WORLDHEADERS.DAT").symlink_to(outside)
+            self.assertIsNone(gate.find_file(game, "data/worldheaders.dat"))
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous"):
+                catalog.catalog_levels([], [], [], game, catalog.walk_install(game))
             (game / "data" / "sounds.sfx").write_bytes(b"one")
             (game / "data" / "SOUNDS.SFX").write_bytes(b"two")
-            self.assertIsNone(catalog._find_walked_file(game, None, "data/sounds.sfx"))
             self.assertIsNone(gate.find_file(game, "data/sounds.sfx"))
+            self.assertEqual(gate.find_dir(game, "data"), game / "data")
+            (game / "DATA").symlink_to(game / "data", target_is_directory=True)
+            self.assertIsNone(gate.find_dir(game, "data"))
+            (game / "DATA").unlink()
             # Symlinked data/resources must be refused by level_archives_checked.
             ext_res = root / "ext_res"
             ext_res.mkdir()
@@ -2868,7 +2889,8 @@ class FullAuditRegressionTests(unittest.TestCase):
                         catalog.walk_install(bad_game)
                     with self.assertRaises(ValueError):
                         catalog.read_install_file(bad_game / "data" / "worldheaders.dat")
-                    self.assertIsNone(catalog._find_walked_file(bad_game, None, "data/worldheaders.dat"))
+                    with self.assertRaises(catalog.CatalogInputError):
+                        catalog.catalog_levels([], [], [], bad_game, [])
                     self.assertIsNone(gate.find_dir(bad_game, "data"))
                     self.assertIsNone(gate.find_file(bad_game, "data/worldheaders.dat"))
             for bad_decomp in (sym_parent / "decomp", sym_parent / ".." / "real" / "decomp"):
@@ -3028,6 +3050,67 @@ class FullAuditRegressionTests(unittest.TestCase):
                     catalog.walk_install(game)
             finally:
                 os.chmod(empty_dir, 0o700)
+
+    def test_catalog_world_refuses_ambiguous_physics_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            data = game / "data"
+            data.mkdir()
+            physics = data / "default physics.dat"
+            physics.write_bytes(named.GATE_PHYSICS)
+            for collision in (data / "DEFAULT PHYSICS.DAT", game / "DATA"):
+                with self.subTest(collision=collision.name):
+                    if collision.parent == data:
+                        collision.write_bytes(named.GATE_PHYSICS)
+                    else:
+                        collision.mkdir()
+                    try:
+                        with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous"):
+                            catalog.build_catalog(game)
+                    finally:
+                        if collision.is_dir():
+                            collision.rmdir()
+                        else:
+                            collision.unlink()
+
+    def test_catalog_refuses_colliding_regular_and_non_regular_level_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            archive = resources / "200_res_PC.aya"
+            archive.write_bytes(resource_archive())
+            self.assertEqual(len(catalog.build_catalog(game)["assets"]), 2)
+            (resources / "200_RES_PC.AYA").symlink_to(archive)
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous case-colliding"):
+                catalog.build_catalog(game)
+
+    def test_catalog_table_lookups_refuse_symlinks_and_case_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            (game / "data" / "sounds").mkdir(parents=True)
+            cfg = game / "data" / "battle engine configurations.dat"
+            sfx = game / "data" / "sounds" / "sounds.sfx"
+            outside = root / "outside.dat"
+            outside.write_bytes(b"outside")
+            cfg.write_bytes(b"cfg")
+            sfx.write_bytes(b"sfx")
+
+            (game / "data" / "BATTLE ENGINE CONFIGURATIONS.DAT").symlink_to(outside)
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous case-colliding"):
+                catalog.catalog_configurations(game, [], {}, {}, {}, collections.Counter())
+            (game / "data" / "BATTLE ENGINE CONFIGURATIONS.DAT").unlink()
+
+            (game / "data" / "sounds" / "SOUNDS.SFX").symlink_to(outside)
+            with self.assertRaisesRegex(catalog.CatalogInputError, "ambiguous case-colliding"):
+                catalog.catalog_sound_effects(game, [], {}, collections.Counter())
+            (game / "data" / "sounds" / "SOUNDS.SFX").unlink()
+
+            sfx.unlink()
+            sfx.symlink_to(outside)
+            with self.assertRaisesRegex(catalog.CatalogInputError, "symlink"):
+                catalog.catalog_sound_effects(game, [], {}, collections.Counter())
 
     def test_script_non_string_and_bool_literal_arguments_do_not_crash_or_leak(self) -> None:
         import content_inventory as inv

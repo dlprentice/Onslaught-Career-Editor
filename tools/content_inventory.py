@@ -188,9 +188,8 @@ class Context:
     """What the readers share: the selected game, the lookups a world body needs and the per-run proofs."""
 
     def __init__(self, game: Path, *, media_results: dict | None = None, msl_verdicts: dict | None = None,
-                 msl_unread: dict[str, str] | None = None, files: list[dict] | None = None):
+                 msl_unread: dict[str, str] | None = None):
         self.game = game
-        self.files = files
         self.lookup: dict | None = None
         self.media = media_results if media_results is not None else {}
         self.msl = msl_verdicts if msl_verdicts is not None else {}
@@ -202,35 +201,13 @@ class Context:
         self.physics: dict | None = None
 
     def _find_regular_file(self, target_lower: str) -> Path:
-        if self.files is not None:
-            matches = [
-                self.game / row["path"] for row in self.files
-                if row.get("size") is not None and row["path"].casefold() == target_lower
-            ]
-            if len(matches) == 1:
-                return matches[0]
-            raise AccountError(f"{'ambiguous' if len(matches) > 1 else 'missing'} {target_lower}")
-        raw_game = Path(self.game)
-        if cc._has_traversal_or_reparse(raw_game) or not raw_game.is_dir():
+        try:
+            path = cc.find_install_file(self.game, target_lower)
+        except cc.CatalogInputError as error:
+            raise AccountError(str(error)) from error
+        if path is None:
             raise AccountError(f"missing {target_lower}")
-        here = Path(os.path.abspath(raw_game))
-        parts = target_lower.split("/")
-        for index, part in enumerate(parts):
-            want_dir = index < len(parts) - 1
-            try:
-                entries = sorted(here.iterdir())
-            except OSError:
-                raise AccountError(f"missing {target_lower}") from None
-            matches = [
-                p for p in entries
-                if p.name.casefold() == part
-                and not p.is_symlink()
-                and (p.is_dir() if want_dir else p.is_file())
-            ]
-            if len(matches) != 1:
-                raise AccountError(f"{'ambiguous' if len(matches) > 1 else 'missing'} {target_lower}")
-            here = matches[0]
-        return here
+        return path
 
     def world_lookup(self) -> dict:
         """The physics names parse_world_body needs (the same derivation as tools/content_catalog_gate.py)."""
@@ -1452,23 +1429,9 @@ def shipped_scripts(game: Path, unread: dict[str, str]):
     its install path mapped to the reason, instead of stopping the run; read_mission_script then judges no level
     folder's source."""
     try:
-        archives = wre.level_archives(game, allow_dir_symlinks=False)
+        archives = wre.level_archives(game, missing_ok=True)
     except wre.EncodeError as error:
-        has_resources_entry = False
-        try:
-            for d in game.iterdir():
-                if d.name.casefold() == "data" and (d.is_symlink() or d.is_dir()):
-                    if d.is_symlink():
-                        has_resources_entry = True
-                    else:
-                        for p in d.iterdir():
-                            if p.name.casefold() == "resources":
-                                has_resources_entry = True
-                                break
-        except OSError:
-            has_resources_entry = True
-        if str(error) != "no data/resources folder" or has_resources_entry:
-            unread["data/resources"] = f"EncodeError: {error}"
+        unread["data/resources"] = f"EncodeError: {error}"
         return
     for _level, path in archives.items():
         try:
@@ -1483,7 +1446,7 @@ def shipped_scripts(game: Path, unread: dict[str, str]):
                 for record in wre.read_world_model(body)["scripts"]:
                     yield folder, record
         except (wre.EncodeError, ValueError, KeyError, OSError, struct.error) as error:
-            unread[path.relative_to(game).as_posix()] = f"{type(error).__name__}: {error}"
+            unread[path.relative_to(Path(os.path.abspath(game))).as_posix()] = f"{type(error).__name__}: {error}"
 
 
 def judge_mission_scripts(game: Path, unread: dict[str, str] | None = None) -> dict[str, list[str]]:
@@ -2271,7 +2234,7 @@ def build_inventory(game: Path, decomp: Path | None = None, *, decoder: str | No
     media_results = decode_all_media(game, catalog["files"], decoder, jobs) if decoder else {}
     unread: dict[str, str] = {}
     ctx = Context(game, media_results=media_results, msl_verdicts=judge_mission_scripts(game, unread),
-                  msl_unread=unread, files=catalog["files"])
+                  msl_unread=unread)
     ctx.proofs[MSL_UNREAD] = len(unread)  # recorded even when 0: the gate requires it to be 0
     rows, found = [], []
     for row in catalog["files"]:

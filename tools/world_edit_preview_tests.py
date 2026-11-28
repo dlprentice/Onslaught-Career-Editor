@@ -291,7 +291,8 @@ class PreviewFileTests(unittest.TestCase):
         isolated.mkdir()
         source = Path(preview.__file__).parent
         for name in ("world_edit_preview.py", "world_resources_encode.py", "world_resources_decode.py",
-                     "mission_script_inspect.py", "aya_archive_inventory.py", "safe_generated_output.py"):
+                     "mission_script_inspect.py", "aya_archive_inventory.py", "install_discovery.py",
+                     "safe_generated_output.py"):
             shutil.copyfile(source / name, isolated / name)
 
         def tree_snapshot():

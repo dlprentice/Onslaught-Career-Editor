@@ -27,6 +27,8 @@ import struct
 import sys
 from pathlib import Path
 
+import install_discovery as discovery
+
 SUPPORTED_VERSION = 18
 MAX_STATEMENTS = 10_000
 MAX_VALUES = 1_024
@@ -308,33 +310,6 @@ def _read_regular_bounded(path: Path, max_bytes: int = MAX_PHYSICS_FILE_BYTES) -
     return data
 
 
-def _resolve_file_ci(root: Path, *components: str) -> Path:
-    current = root
-    for index, part in enumerate(components):
-        is_last = index == len(components) - 1
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise PhysicsError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise PhysicsError(f"ambiguous case-colliding path under {current}: {names}")
-        if not matches:
-            raise PhysicsError(f"missing {'/'.join(components)} under {root}")
-        entry = matches[0]
-        if entry.is_symlink():
-            raise PhysicsError(f"{entry.path}: symlink is not allowed")
-        if is_last:
-            if not entry.is_file(follow_symlinks=False):
-                raise PhysicsError(f"{entry.path}: expected a regular file")
-        elif not entry.is_dir(follow_symlinks=False):
-            raise PhysicsError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read")
@@ -355,9 +330,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
         return 2
     try:
-        physics_path = _resolve_file_ci(game_dir, "data", "default physics.dat")
+        physics_path = discovery.resolve_path(game_dir, "data/default physics.dat")
+        if physics_path is None:
+            raise PhysicsError(f"missing data/default physics.dat under {game_dir}")
         parsed = parse_physics(_read_regular_bounded(physics_path))
-    except (PhysicsError, OSError) as error:
+    except (discovery.DiscoveryError, PhysicsError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 2
     kinds = collections.Counter(s["kind"] for s in parsed["statements"])

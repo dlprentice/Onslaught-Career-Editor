@@ -17,12 +17,13 @@ import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import stat
 import struct
 import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+
+import install_discovery as discovery
 
 from cmsh_static_preview import CmshProfileError, inflate_aya, parse_cmsh_stream  # noqa: E402
 from aya_archive_inventory import (  # noqa: E402
@@ -613,10 +614,7 @@ def _animation_calls(
     targets = (
         script_paths
         if script_paths is not None
-        else sorted(
-            (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-            key=lambda item: item.as_posix().casefold(),
-        )
+        else _script_inputs(script_root)
     )
     for path in targets:
         raw = held_bytes[path] if held_bytes is not None and path in held_bytes else read_held_archive(path)
@@ -990,39 +988,49 @@ def _loose_mesh_key(value: str) -> str:
     return ("m_" + _normalized_mesh_identity(value) + ".aya").casefold()
 
 
-def _resolve_child_ci(parent: Path, expected_name: str, *, expect_dir: bool) -> Path:
-    wanted = expected_name.casefold()
-    with os.scandir(parent) as entries:
-        matches = [entry for entry in entries if entry.name.casefold() == wanted]
-    if len(matches) > 1:
-        names = ", ".join(sorted(entry.name for entry in matches))
-        raise ValueError(f"ambiguous case-colliding path under {parent}: {names}")
-    if not matches:
-        raise FileNotFoundError(parent / expected_name)
-    entry = matches[0]
-    info = entry.stat(follow_symlinks=False)
-    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
-        raise ArchiveObservationError("reparse_input")
-    if expect_dir:
-        if not stat.S_ISDIR(info.st_mode):
-            raise FileNotFoundError(entry.path)
-    elif not stat.S_ISREG(info.st_mode):
-        raise FileNotFoundError(entry.path)
-    return Path(entry.path)
+def _required_input(parent: Path, name: str, *, want_dir: bool = False) -> Path:
+    try:
+        path = discovery.resolve_path(parent, name, want_dir=want_dir)
+    except discovery.ReparseError as error:
+        raise ArchiveObservationError("reparse_input") from error
+    if path is None:
+        raise FileNotFoundError(parent / name)
+    return path
 
 
 def _resolve_data_root_layout(data_root: Path) -> tuple[Path, Path, Path, Path]:
     try:
-        resource_root = _resolve_child_ci(data_root, "resources", expect_dir=True)
-        mesh_root = _resolve_child_ci(resource_root, "meshes", expect_dir=True)
-        script_root = _resolve_child_ci(data_root, "MissionScripts", expect_dir=True)
-        physics_path = _resolve_child_ci(data_root, "default physics.dat", expect_dir=False)
+        resource_root = _required_input(data_root, "resources", want_dir=True)
+        mesh_root = _required_input(resource_root, "meshes", want_dir=True)
+        script_root = _required_input(data_root, "MissionScripts", want_dir=True)
+        physics_path = _required_input(data_root, "default physics.dat")
     except FileNotFoundError as error:
         raise ValueError(
             "data root does not contain resources/meshes, resources, "
             "MissionScripts, and default physics.dat"
         ) from error
     return resource_root, mesh_root, script_root, physics_path
+
+
+def _matching_inputs(root: Path, matches_name, *, recursive: bool = False) -> list[Path]:
+    try:
+        return discovery.matching_files(root, matches_name, recursive=recursive)
+    except discovery.ReparseError as error:
+        raise ArchiveObservationError("reparse_input") from error
+
+
+def _script_inputs(script_root: Path) -> list[Path]:
+    return _matching_inputs(script_root, lambda name: name.endswith(".msl"), recursive=True)
+
+
+def _level_archive_inputs(resource_root: Path) -> list[Path]:
+    def is_numeric_level_archive(name: str) -> bool:
+        if not name.endswith("_res_pc.aya"):
+            return False
+        prefix = name.split("_", 1)[0]
+        return prefix.isascii() and prefix.isdigit()
+
+    return _matching_inputs(resource_root, is_numeric_level_archive)
 
 
 def _world_instance_join(
@@ -1075,13 +1083,10 @@ def _world_instance_join(
     script_list = (
         script_paths
         if script_paths is not None
-        else sorted(
-            (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-            key=lambda item: item.as_posix().casefold(),
-        )
+        else _script_inputs(script_root)
     )
     for path in script_list:
-        coordinate = path.relative_to(data_root).as_posix()
+        coordinate = Path(os.path.abspath(path)).relative_to(script_root.parent).as_posix()
         key = coordinate.casefold()
         if key in script_files:
             raise ValueError(f"duplicate MSL coordinate: {coordinate}")
@@ -1098,14 +1103,7 @@ def _world_instance_join(
     archives = (
         archive_paths
         if archive_paths is not None
-        else sorted(
-            (
-                path
-                for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-                if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
-            ),
-            key=lambda item: item.name.casefold(),
-        )
+        else _level_archive_inputs(resource_root)
     )
     for path in archives:
         level = path.name.split("_", 1)[0]
@@ -1416,14 +1414,7 @@ def _level_mesh_membership(
     archives = (
         archive_paths
         if archive_paths is not None
-        else sorted(
-            (
-                path
-                for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-                if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
-            ),
-            key=lambda item: item.name.casefold(),
-        )
+        else _level_archive_inputs(resource_root)
     )
     for path in archives:
         level = path.name.split("_", 1)[0]
@@ -1543,22 +1534,9 @@ def build_census(data_root: Path, mirror_index: Path | None = None) -> dict[str,
         mirror_index = _validate_no_reparse_or_traversal(mirror_index)
     resource_root, mesh_root, script_root, physics_path = _resolve_data_root_layout(data_root)
 
-    mesh_paths = sorted(
-        (p for p in mesh_root.glob("*.msh.aya", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-        key=lambda item: item.name.casefold(),
-    )
-    scripts = sorted(
-        (p for p in script_root.rglob("*.msl", case_sensitive=False) if not p.is_symlink() and p.is_file()),
-        key=lambda item: item.as_posix().casefold(),
-    )
-    numeric_archives = sorted(
-        (
-            path
-            for path in resource_root.glob("*_res_PC.aya", case_sensitive=False)
-            if not path.is_symlink() and path.is_file() and path.name.split("_", 1)[0].isdigit()
-        ),
-        key=lambda item: item.name.casefold(),
-    )
+    mesh_paths = _matching_inputs(mesh_root, lambda name: name.endswith(".msh.aya"))
+    scripts = _script_inputs(script_root)
+    numeric_archives = _level_archive_inputs(resource_root)
     selected_paths = [*mesh_paths, *numeric_archives, *scripts, physics_path]
     # Read every input once via no-follow held descriptor and verify against mirror_index before parsing.
     held_bytes = {path: read_held_archive(path) for path in selected_paths}

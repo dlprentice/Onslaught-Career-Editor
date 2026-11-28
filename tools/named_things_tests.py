@@ -454,7 +454,7 @@ class GateTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 code = gate.main(["--game", str(game)])
         self.assertEqual(code, 1, out.getvalue())
-        self.assertIn("ambiguous level archive", out.getvalue())
+        self.assertIn("ambiguous case-colliding entries (201_res_PC.aya, 201_res_pc.aya)", out.getvalue())
 
     def test_case_colliding_resource_directories_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -471,7 +471,7 @@ class GateTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 code = gate.main(["--game", str(game)])
         self.assertEqual(code, 1, out.getvalue())
-        self.assertIn("ambiguous resources folder", out.getvalue())
+        self.assertIn("ambiguous case-colliding entries (Resources, resources)", out.getvalue())
 
     def test_case_colliding_non_numeric_resource_archives_fail_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -490,7 +490,7 @@ class GateTests(unittest.TestCase):
                 code = gate.main(["--game", str(game)])
         self.assertEqual(code, 1, out.getvalue())
         self.assertIn("FAIL", out.getvalue())
-        self.assertIn("ambiguous resource archive name", out.getvalue())
+        self.assertIn("ambiguous case-colliding entries (BASE_RES_PC.AYA, base_res_PC.aya)", out.getvalue())
         self.assertIn("content catalogue gate: failed", out.getvalue())
 
     def test_malformed_physics_and_helper_io_errors_fail_cleanly(self) -> None:

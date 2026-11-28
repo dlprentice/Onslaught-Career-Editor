@@ -53,6 +53,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
+import install_discovery as discovery  # noqa: E402
 import msl_compile as msl  # noqa: E402
 import world_mod_stage as stage  # noqa: E402
 import world_resources_decode as wrd  # noqa: E402
@@ -262,25 +263,13 @@ class Install:
         parts = rel.split("/")
         if not parts or any(part in ("", ".", "..") for part in parts):
             return None
-        at = Path(os.path.abspath(self.root))
-        for index, part in enumerate(parts):
-            try:
-                names = sorted(entry.name for entry in os.scandir(at) if entry.name.lower() == part.lower())
-            except OSError:
-                return None
-            if not names:
-                return None
-            if len(names) > 1:
-                raise BuildError(f"{rel}: ambiguous case-colliding entries in {at}: {names}")
-            nxt = at / names[0]
-            if index < len(parts) - 1 and (nxt.is_symlink() or not nxt.is_dir()):
-                return None
-            at = nxt
-        return at
+        try:
+            return discovery.resolve_path(self.root, rel)
+        except discovery.DiscoveryError as error:
+            raise BuildError(str(error)) from error
 
     def has(self, rel: str) -> bool:
-        found = self.find(rel)
-        return found is not None and not found.is_symlink() and found.is_file()
+        return self.find(rel) is not None
 
     def read(self, rel: str, limit: int) -> bytes:
         key = rel.lower()

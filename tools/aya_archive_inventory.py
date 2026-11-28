@@ -44,6 +44,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
+import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError
 
 
@@ -538,27 +539,18 @@ def _texture_refs_from_loose_name(file_name: str) -> set[str]:
     return refs
 
 
-def _resolve_resource_subdir_ci(resource_root: Path, wanted_lower: str) -> Path | None:
+def _resolve_resource_subdir_ci(resource_root: Path, name: str) -> Path | None:
     try:
-        with os.scandir(resource_root) as entries:
-            matches = [entry for entry in entries if entry.name.lower() == wanted_lower]
-    except OSError as error:
-        raise ArchiveObservationError("unavailable_input") from error
-    if len(matches) > 1:
-        names = ", ".join(sorted(entry.name for entry in matches))
-        raise ValueError(f"ambiguous case-colliding resource directory under {resource_root}: {names}")
-    if not matches:
-        return None
-    entry = matches[0]
+        return discovery.resolve_path(resource_root, name, want_dir=True)
+    except discovery.ReparseError as error:
+        raise ArchiveObservationError("reparse_input") from error
+
+
+def _matching_archives(folder: Path) -> list[Path]:
     try:
-        info = os.lstat(entry.path)
-    except OSError as error:
-        raise ArchiveObservationError("unavailable_input") from error
-    if _metadata_is_reparse(info):
-        raise ArchiveObservationError("reparse_input")
-    if not stat.S_ISDIR(info.st_mode):
-        return None
-    return Path(entry.path)
+        return discovery.matching_files(folder, lambda name: name.endswith(".aya"))
+    except discovery.ReparseError as error:
+        raise ArchiveObservationError("reparse_input") from error
 
 
 def build_asset_resolver(resource_root: Path) -> AssetResolver:
@@ -601,17 +593,7 @@ def build_asset_resolver(resource_root: Path) -> AssetResolver:
         texture_root = _resolve_resource_subdir_ci(abs_root, texture_dir_name)
         if texture_root is None:
             continue
-        with os.scandir(texture_root) as entries:
-            candidates = sorted(
-                (
-                    Path(entry.path)
-                    for entry in entries
-                    if entry.name.lower().endswith(".aya")
-                    and not entry.is_symlink()
-                    and entry.is_file(follow_symlinks=False)
-                ),
-                key=lambda p: p.name.casefold(),
-            )
+        candidates = _matching_archives(texture_root)
         for path in candidates:
             refs = _texture_refs_from_loose_name(path.name)
             for ref in refs:
@@ -619,21 +601,8 @@ def build_asset_resolver(resource_root: Path) -> AssetResolver:
 
     mesh_root = _resolve_resource_subdir_ci(abs_root, "meshes")
     if mesh_root is not None:
-        with os.scandir(mesh_root) as entries:
-            candidates = sorted(
-                (
-                    Path(entry.path)
-                    for entry in entries
-                    if entry.name.lower().endswith(".aya")
-                    and not entry.is_symlink()
-                    and entry.is_file(follow_symlinks=False)
-                ),
-                key=lambda p: p.name.casefold(),
-            )
-        for path in candidates:
+        for path in _matching_archives(mesh_root):
             name = path.name.lower()
-            if not name.endswith(".aya"):
-                continue
             stem = name[:-4]
             aliases = {stem}
             if stem.startswith("m_"):

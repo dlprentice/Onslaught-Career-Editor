@@ -27,6 +27,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+import install_discovery as discovery
+
 DDSD_PITCH, DDSD_MIPMAPCOUNT, DDSD_LINEARSIZE = 0x8, 0x20000, 0x80000
 DDSCAPS_COMPLEX, DDSCAPS_TEXTURE, DDSCAPS_MIPMAP = 0x8, 0x1000, 0x400000
 SHELVES = ("dxtntextures", "textures")
@@ -609,27 +611,6 @@ def _read_regular_bounded(path: Path, max_bytes: int = MAX_CENSUS_SOURCE_BYTES) 
     return data
 
 
-def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
-    current = root
-    for part in components:
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise TextureError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise TextureError(f"ambiguous case-colliding directory under {current}: {names}")
-        if not matches:
-            return None
-        entry = matches[0]
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            raise TextureError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def census(path: Path, mips: bool = False) -> dict:
     return census_bytes(_read_regular_bounded(path), mips)
 
@@ -662,25 +643,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     files: list[tuple[str, Path]] = []
     try:
-        resources = _resolve_subdir_ci(game_dir, "data", "resources")
+        resources = discovery.resolve_path(game_dir, "data/resources", want_dir=True)
         if resources is not None:
             for shelf in SHELVES:
-                shelf_dir = _resolve_subdir_ci(resources, shelf)
-                if shelf_dir is None:
-                    continue
-                with os.scandir(shelf_dir) as entries:
-                    found = sorted(
-                        (
-                            Path(entry.path)
-                            for entry in entries
-                            if entry.name.lower().endswith(".aya")
-                            and not entry.is_symlink()
-                            and entry.is_file(follow_symlinks=False)
-                        ),
-                        key=lambda p: p.name.casefold(),
-                    )
-                files.extend((shelf, p) for p in found)
-    except TextureError as error:
+                shelf_dir = discovery.resolve_path(resources, shelf, want_dir=True)
+                if shelf_dir is not None:
+                    paths = discovery.matching_files(shelf_dir, lambda name: name.endswith(".aya"))
+                    files.extend((shelf, path) for path in paths)
+    except discovery.DiscoveryError as error:
         print(str(error), file=sys.stderr)
         return 2
     if not files:

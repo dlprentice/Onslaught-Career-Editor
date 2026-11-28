@@ -1928,13 +1928,14 @@ class BoundaryTests(unittest.TestCase):
             real.write_bytes(b"real")
             outside = root / "outside.dat"
             outside.write_bytes(b"outside")
+            self.assertEqual(inv.Context(game)._find_regular_file("data/default physics.dat"), real)
             (game / "data" / "DEFAULT PHYSICS.DAT").symlink_to(outside)
-            ctx = inv.Context(game)
-            self.assertEqual(ctx._find_regular_file("data/default physics.dat"), real)
+            with self.assertRaisesRegex(inv.AccountError, "ambiguous"):
+                inv.Context(game)._find_regular_file("data/default physics.dat")
             (game / "data" / "dup.dat").write_bytes(b"one")
             (game / "data" / "DUP.DAT").write_bytes(b"two")
             with self.assertRaises(inv.AccountError):
-                ctx._find_regular_file("data/dup.dat")
+                inv.Context(game)._find_regular_file("data/dup.dat")
             # Symlinked data/resources must not be followed by shipped_scripts, and must be reported in unread.
             ext_res = root / "ext_res"
             ext_res.mkdir()
@@ -1949,6 +1950,17 @@ class BoundaryTests(unittest.TestCase):
             unread_absent: dict[str, str] = {}
             self.assertEqual(list(inv.shipped_scripts(game, unread_absent)), [])
             self.assertEqual(unread_absent, {})
+            # Empty unsearchable data/resources must record unread rather than silently returning {}.
+            if os.name != "nt" and os.geteuid() != 0:
+                empty_res = game / "data" / "resources"
+                empty_res.mkdir()
+                empty_res.chmod(0o400)
+                try:
+                    unread_unsearchable: dict[str, str] = {}
+                    self.assertEqual(list(inv.shipped_scripts(game, unread_unsearchable)), [])
+                    self.assertIn("data/resources", unread_unsearchable)
+                finally:
+                    empty_res.chmod(0o700)
 
     def test_jpeg_fields_parity_with_media_readers_and_symlink_traversal_refusals(self):
         # Zero dimensions, zero components, bad SOF length, bad sampling factors, bad quant selector,
@@ -2231,6 +2243,7 @@ class BoundaryTests(unittest.TestCase):
                     (g / "data/Resources").mkdir(parents=True, exist_ok=True),
                     (g / "data/resources").mkdir(parents=True, exist_ok=True),
                 )),
+                ("wrong-type resources alias", lambda g: (g / "data/RESOURCES").touch()),
             ):
                 with self.subTest(label=label):
                     game = root / label.replace(" ", "_")

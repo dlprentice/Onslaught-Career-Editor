@@ -24,6 +24,8 @@ import sys
 import zlib
 from pathlib import Path
 
+import install_discovery as discovery
+
 IMAGE, MODEL, VIDEO, LEVEL = 0, 1, 2, 3
 TYPE_NAMES = {IMAGE: "image", MODEL: "model", VIDEO: "video", LEVEL: "level"}
 TEXTURE_RECORD = 344
@@ -276,27 +278,6 @@ def _read_regular_bounded(path: Path, max_bytes: int = MAX_GOODIE_ARCHIVE_BYTES)
     return data
 
 
-def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
-    current = root
-    for part in components:
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise GoodieError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise GoodieError(f"ambiguous case-colliding directory under {current}: {names}")
-        if not matches:
-            return None
-        entry = matches[0]
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            raise GoodieError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None, help="the game folder, only read (default $BEA_GAME)")
@@ -321,37 +302,22 @@ def main(argv: list[str] | None = None) -> int:
     shelf: dict[str, Path] = {}
     videos: set[str] = set()
     try:
-        resources = _resolve_subdir_ci(game_dir, "data", "resources")
+        resources = discovery.resolve_path(game_dir, "data/resources", want_dir=True)
         if resources is not None:
-            with os.scandir(resources) as entries:
-                for entry in entries:
-                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                        continue
-                    m = re.fullmatch(r"goodie_(\d+)_res_pc\.aya", entry.name, re.IGNORECASE)
-                    if m:
-                        matched_files.append((int(m.group(1)), Path(entry.path)))
+            pattern = re.compile(r"goodie_(\d+)_res_pc\.aya")
+            for path in discovery.matching_files(resources, lambda name: pattern.fullmatch(name) is not None):
+                number = int(path.name.split("_")[1])
+                matched_files.append((number, path))
             for folder in ("dxtntextures", "textures", "meshes"):
-                folder_dir = _resolve_subdir_ci(resources, folder)
-                if folder_dir is None:
-                    continue
-                with os.scandir(folder_dir) as entries:
-                    for entry in entries:
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                            continue
-                        if entry.name.lower().endswith(".aya"):
-                            shelf[f"{folder}/{entry.name}".lower()] = Path(entry.path)
-        video_root = _resolve_subdir_ci(game_dir, "data", "video")
+                folder_dir = discovery.resolve_path(resources, folder, want_dir=True)
+                if folder_dir is not None:
+                    for path in discovery.matching_files(folder_dir, lambda name: name.endswith(".aya")):
+                        shelf[f"{folder}/{path.name.lower()}"] = path
+        video_root = discovery.resolve_path(game_dir, "data/video", want_dir=True)
         if video_root is not None:
-            for root_dir, dirnames, filenames in os.walk(video_root, followlinks=False):
-                root_path = Path(root_dir)
-                dirnames[:] = sorted(d for d in dirnames if not (root_path / d).is_symlink())
-                for fname in filenames:
-                    if not fname.lower().endswith(".vid"):
-                        continue
-                    candidate = root_path / fname
-                    if not candidate.is_symlink() and candidate.is_file():
-                        videos.add(candidate.relative_to(video_root).as_posix().lower()[:-4])
-    except GoodieError as error:
+            for path in discovery.matching_files(video_root, lambda name: name.endswith(".vid"), recursive=True):
+                videos.add(path.relative_to(video_root).as_posix().lower()[:-4])
+    except discovery.DiscoveryError as error:
         print(str(error), file=sys.stderr)
         return 2
     matched_files.sort(key=lambda pair: (pair[0], pair[1].name.lower()))

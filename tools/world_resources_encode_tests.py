@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import content_catalog_tests as fixtures
+import msl_gate
 import world_resources_decode as worlddec
 import world_resources_encode as enc
 
@@ -172,6 +173,78 @@ def game_sized_world_archive() -> bytes:
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_level_discovery_rejects_case_collisions_before_filtering_by_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            archive = resources / "200_res_PC.aya"
+            archive.touch()
+            self.assertEqual(enc.level_archives(game), {200: archive})
+            for path, target in (
+                (game / "DATA", resources.parent),
+                (resources.parent / "RESOURCES", resources),
+                (resources.parent / "RESOURCES", None),
+                (resources / "200_RES_PC.AYA", archive),
+            ):
+                with self.subTest(path=path.name, symlink=target is not None):
+                    if target is None:
+                        path.touch()
+                    else:
+                        path.symlink_to(target, target_is_directory=target.is_dir())
+                    try:
+                        with self.assertRaisesRegex(enc.EncodeError, "ambiguous"):
+                            enc.level_archives(game)
+                        with self.assertRaisesRegex(enc.EncodeError, "ambiguous"):
+                            next(msl_gate.scripts_of(game))
+                    finally:
+                        path.unlink()
+
+    def test_level_discovery_rejects_empty_unsearchable_directories(self) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("POSIX non-root chmod test")
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            resources = game / "data" / "resources"
+            resources.mkdir(parents=True)
+            self.assertEqual(enc.level_archives(game), {})
+            for path in (game, resources.parent, resources):
+                for mode in (0o000, 0o400):
+                    with self.subTest(path=path, mode=oct(mode)):
+                        path.chmod(mode)
+                        try:
+                            with self.assertRaisesRegex(enc.EncodeError, "cannot be searched"):
+                                enc.level_archives(game)
+                        finally:
+                            path.chmod(0o700)
+
+    def test_level_discovery_allow_dir_symlinks_still_rejects_file_links_and_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_game = root / "real_game"
+            real_res = root / "real_res"
+            (real_game / "data").mkdir(parents=True)
+            real_res.mkdir()
+            archive = real_res / "200_res_PC.aya"
+            archive.touch()
+            (real_game / "data" / "resources").symlink_to(real_res, target_is_directory=True)
+            sym_game = root / "sym_game"
+            sym_game.symlink_to(real_game, target_is_directory=True)
+
+            with self.assertRaisesRegex(enc.EncodeError, "symlink"):
+                enc.level_archives(sym_game)
+            found = enc.level_archives(sym_game, allow_dir_symlinks=True)
+            self.assertEqual(list(found), [200])
+            self.assertEqual(found[200].name, "200_res_PC.aya")
+
+            (real_res / "201_res_PC.aya").symlink_to(archive)
+            with self.assertRaisesRegex(enc.EncodeError, "symlink"):
+                enc.level_archives(sym_game, allow_dir_symlinks=True)
+            (real_res / "201_res_PC.aya").unlink()
+            (real_res / "200_RES_PC.AYA").symlink_to(archive)
+            with self.assertRaisesRegex(enc.EncodeError, "ambiguous"):
+                enc.level_archives(sym_game, allow_dir_symlinks=True)
+
     def test_valid_zlib_member_at_exact_inflated_limits(self) -> None:
         original = b"x" * 1024
         with patch.object(enc, "MAX_INFLATED_MEMBER_BYTES", 1024), \
@@ -517,7 +590,7 @@ class StreamOutputTests(unittest.TestCase):
         tools_copy = self.root / "fresh-tools"
         tools_copy.mkdir()
         names = ("world_resources_encode.py", "world_resources_decode.py", "aya_archive_inventory.py",
-                 "safe_generated_output.py")
+                 "install_discovery.py", "safe_generated_output.py")
         for name in names:
             shutil.copyfile(Path(enc.__file__).parent / name, tools_copy / name)
         env = os.environ.copy()

@@ -189,6 +189,14 @@ class RebuildTableTests(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertIn("statements 1", out.getvalue())
 
+            alias = data_dir / "default physics.dat"
+            alias.symlink_to(data_dir / "DEFAULT PHYSICS.DAT")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(2, physics.main(["--game", str(real_game)]))
+            self.assertIn("ambiguous case-colliding", err.getvalue())
+            alias.unlink()
+
             sym_game = root / "sym_game"
             sym_game.symlink_to(real_game, target_is_directory=True)
             for bad_game in (sym_game, sym_game / ".." / "real_game"):

@@ -32,7 +32,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # One entry per registered command. Paths are repository-relative
 # and are resolved against ROOT so the gate behaves the same from any cwd.
 SUITES: tuple[tuple[str, ...], ...] = (
-    # Publication helper behind Toolkit writers.
+    # Shared input-discovery and output-publication helpers behind Toolkit tools.
+    ("tools/install_discovery_tests.py",),
     ("tools/safe_generated_output.py", "--self-test"),
     ("tools/safe_generated_output_tests.py",),
     # AYA archive, texture and CMSH mesh/animation inspection suites.

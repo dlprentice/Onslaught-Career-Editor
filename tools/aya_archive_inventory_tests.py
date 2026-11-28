@@ -702,16 +702,23 @@ class AyaArchiveInventoryObservationTests(unittest.TestCase):
             self._assert_category("reparse_input", lambda: self._api("read_held_archive")(traversed))
 
             # build_asset_resolver must match .AYA and resource subdirs case-insensitively,
-            # skip symlinked entries, and reject symlinked or traversed resource roots.
+            # reject symlinked archive inputs and symlinked or traversed resource roots.
             res_root = Path(temporary) / "resources"
             (res_root / "DXTNTEXTURES").mkdir(parents=True)
             (res_root / "MESHES").mkdir(parents=True)
             (res_root / "DXTNTEXTURES" / "TEX_A.TGA(0)dxt1.AYA").write_bytes(b"")
             (res_root / "MESHES" / "M_SHIP.MSH.AYA").write_bytes(b"")
-            (res_root / "MESHES" / "m_link.msh.aya").symlink_to(real_src)
+            link = res_root / "MESHES" / "m_link.msh.aya"
+            link.symlink_to(real_src)
+            self._assert_category("reparse_input", lambda: inventory.build_asset_resolver(res_root))
+            link.unlink()
+            collision = res_root / "MESHES" / "m_ship.msh.aya"
+            collision.symlink_to(real_src)
+            with self.assertRaisesRegex(ValueError, "ambiguous case-colliding"):
+                inventory.build_asset_resolver(res_root)
+            collision.unlink()
             resolver = inventory.build_asset_resolver(res_root)
             self.assertIn("ship.msh", resolver.mesh_index)
-            self.assertNotIn("link.msh", resolver.mesh_index)
             self.assertIn("tex_a.tga", resolver.texture_index)
             sym_res = Path(temporary) / "sym_res"
             sym_res.symlink_to(res_root, target_is_directory=True)

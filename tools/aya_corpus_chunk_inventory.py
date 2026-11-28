@@ -38,6 +38,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import install_discovery as discovery  # noqa: E402
 from safe_generated_output import SecuredOutputRoot  # noqa: E402
 
 MAX_SOURCE = 64 * 1024 * 1024
@@ -263,18 +264,7 @@ def _nonempty_path(value: str) -> Path:
 
 
 def _iter_regular_ayas(resources: Path) -> list[Path]:
-    found: list[Path] = []
-    for root_dir, dirnames, filenames in os.walk(resources, followlinks=False):
-        root_path = Path(root_dir)
-        dirnames[:] = sorted(d for d in dirnames if not (root_path / d).is_symlink())
-        for name in sorted(filenames):
-            if not name.lower().endswith(".aya"):
-                continue
-            candidate = root_path / name
-            if not candidate.is_symlink() and candidate.is_file():
-                found.append(candidate)
-    found.sort()
-    return found
+    return sorted(discovery.matching_files(resources, lambda name: name.endswith(".aya"), recursive=True))
 
 
 def run_self_test() -> int:
@@ -290,6 +280,16 @@ def run_self_test() -> int:
         aya_bytes = struct.pack("<I", len(compressed)) + compressed
         aya_path = res / "sample.aya"
         aya_path.write_bytes(aya_bytes)
+        assert _iter_regular_ayas(res) == [aya_path]
+        alias = res / "SAMPLE.AYA"
+        alias.symlink_to(aya_path)
+        try:
+            _iter_regular_ayas(res)
+        except discovery.DiscoveryError as error:
+            assert "ambiguous case-colliding" in str(error)
+        else:
+            raise AssertionError("case-colliding archive was accepted")
+        alias.unlink()
 
         # Normal POSIX read + inflate round-trip.
         assert _read_bounded_aya(aya_path) == aya_bytes
@@ -380,7 +380,11 @@ def main(argv: list[str] | None = None) -> int:
     inflate_seconds = 0.0
     total_files = 0
 
-    for path in _iter_regular_ayas(resources):
+    try:
+        paths = _iter_regular_ayas(resources)
+    except discovery.DiscoveryError as error:
+        raise SystemExit(str(error)) from error
+    for path in paths:
         raw = _read_bounded_aya(path)
         t0 = time.perf_counter()
         data = inflate_aya(raw)

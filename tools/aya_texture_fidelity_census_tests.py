@@ -730,6 +730,18 @@ class AyaTextureFidelityCensusCliTests(unittest.TestCase):
             with self.assertRaises((ValueError, aya.ArchiveObservationError)):
                 census.scan_dds_shelves(sym_parent / ".." / "real" / "pc", frozenset({"meshtex\\test.tga"}))
 
+    def test_scan_dds_shelves_refuses_case_collision_even_for_unselected_textures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shelf = root / "dxtntextures"
+            shelf.mkdir()
+            (root / "textures").mkdir()
+            fixture = self._pack_aya(dds(width=4, height=4, mip_count=1, storage="DXT1"))
+            for name in ("one.aya", "ONE.AYA"):
+                (shelf / name).write_bytes(fixture)
+            with self.assertRaisesRegex(ValueError, "ambiguous case-colliding"):
+                census.scan_dds_shelves(root, frozenset())
+
     def test_scan_dds_shelves_resolves_mixed_case_and_refuses_symlink_or_collision(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aya-fidelity-ci-") as tmp:
             root = Path(tmp)

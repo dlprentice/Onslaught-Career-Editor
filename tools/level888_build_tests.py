@@ -733,12 +733,13 @@ class BuildTests(FolderTest):
         install = lvl.Install(self.game)
         self.assertEqual(self.game / "data/default physics.dat", install.find("DATA/Default PHYSICS.dat"))
         self.assertIsNone(install.find("data/nothing"))
-        self.assertFalse(install.has("data"))
+        with self.assertRaisesRegex(lvl.BuildError, "expected a regular file"):
+            install.has("data")
         self.assertTrue(install.has("data/worldheaders.dat"))
         with self.assertRaisesRegex(lvl.BuildError, "larger than 10 bytes"):
             install.read("data/worldheaders.dat", 10)
         (self.game / "data/link.dat").symlink_to(self.game / "data/worldheaders.dat")
-        with self.assertRaisesRegex(lvl.BuildError, "cannot be opened"):
+        with self.assertRaisesRegex(lvl.BuildError, "symlink"):
             install.read("data/link.dat", 1 << 20)
         # Non-POSIX fallback must also refuse leaf symlinks when O_DIRECTORY/O_NOFOLLOW are absent.
         real_o_dir = getattr(os, "O_DIRECTORY", None)
@@ -980,6 +981,9 @@ class CommandLineTests(FolderTest):
         (self.game / "data/dup.dat").write_bytes(b"b")
         with self.assertRaisesRegex(lvl.BuildError, "ambiguous"):
             lvl.Install(self.game).find("data/dup.dat")
+        (self.game / "data/resources/888_res_PC.aya").symlink_to(self.game / "data/resources/857_res_PC.aya")
+        with self.assertRaisesRegex(lvl.BuildError, "symlink"):
+            lvl.Install(self.game).has(lvl.ARCHIVE_PATH)
 
     def test_physics_deep_acyclic_chains_do_not_hit_recursion_limit(self) -> None:
         depth = 1500

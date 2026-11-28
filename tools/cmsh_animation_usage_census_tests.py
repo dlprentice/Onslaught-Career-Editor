@@ -686,6 +686,96 @@ def _with_invalid_part_name(stream: bytes) -> bytes:
 
 
 class WorldInstanceParsingTests(unittest.TestCase):
+    def test_script_discovery_fails_on_links_and_unsearchable_subfolders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_census_root(root, loose={}, embedded={})
+            scripts = root / "MissionScripts"
+            folder = scripts / "level999"
+            folder.mkdir()
+            (folder / "Actor.MSL").write_text('PlayAnimation("Idle", FALSE, TRUE);\n', encoding="utf-8")
+            self.assertEqual(census._animation_calls(scripts)["sites"], 1)
+            discover = (
+                lambda: census.build_census(root),
+                lambda: census._animation_calls(scripts),
+                lambda: census._world_instance_join(root, [], {"rows": []}, {"rows": []}),
+            )
+            for link, target in ((scripts / "alias", folder), (folder / "alias.msl", folder / "Actor.MSL")):
+                with self.subTest(link=link.name):
+                    link.symlink_to(target, target_is_directory=target.is_dir())
+                    try:
+                        for run in discover:
+                            with self.assertRaises(census.ArchiveObservationError) as caught:
+                                run()
+                            self.assertEqual(caught.exception.category, "reparse_input")
+                    finally:
+                        link.unlink()
+
+            if os.name == "nt" or os.geteuid() == 0:
+                self.skipTest("POSIX non-root chmod test")
+            for mode in (0o000, 0o400):
+                with self.subTest(mode=oct(mode)):
+                    folder.chmod(mode)
+                    try:
+                        for run in discover:
+                            with self.assertRaisesRegex(ValueError, "cannot be searched"):
+                                run()
+                    finally:
+                        folder.chmod(0o700)
+            meshes = root / "resources" / "meshes"
+            meshes.chmod(0o000)
+            try:
+                with self.assertRaisesRegex(ValueError, "cannot be searched"):
+                    census.build_census(root)
+            finally:
+                meshes.chmod(0o700)
+
+    def test_resource_discovery_rejects_links_and_case_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = _write_census_root(
+                root, loose={"m_authored.msh.aya": _catalog_stream(name="Loose")},
+                embedded={200: _catalog_stream(name="Embedded")},
+            )
+            resources = root / "resources"
+            mesh = resources / "meshes" / "m_authored.msh.aya"
+            linked_mesh = mesh.with_name("m_bad.msh.aya")
+            linked_mesh.symlink_to(mesh)
+            with self.assertRaises(census.ArchiveObservationError) as caught_mesh:
+                census.build_census(root)
+            self.assertEqual(caught_mesh.exception.category, "reparse_input")
+            linked_mesh.unlink()
+
+            archive = resources / "200_res_PC.aya"
+            linked_archive = resources / "201_res_PC.aya"
+            linked_archive.symlink_to(archive)
+            for run in (
+                lambda: census.build_census(root),
+                lambda: census._level_mesh_membership(resources, []),
+                lambda: census._world_instance_join(root, [], {"rows": []}, {"rows": []}),
+            ):
+                with self.assertRaises(census.ArchiveObservationError) as caught_archive:
+                    run()
+                self.assertEqual(caught_archive.exception.category, "reparse_input")
+            linked_archive.unlink()
+
+            for kind in ("regular", "symlink"):
+                collision = resources / "200_RES_PC.AYA"
+                if kind == "regular":
+                    collision.write_bytes(saved[archive])
+                else:
+                    collision.symlink_to(archive)
+                try:
+                    for run in (
+                        lambda: census.build_census(root),
+                        lambda: census._level_mesh_membership(resources, []),
+                        lambda: census._world_instance_join(root, [], {"rows": []}, {"rows": []}),
+                    ):
+                        with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "ambiguous case-colliding"):
+                            run()
+                finally:
+                    collision.unlink()
+
     def test_anonymous_mesh_name_unknown_reaches_the_actual_join_summary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="authored-census-") as directory:
             root = Path(directory)

@@ -27,6 +27,8 @@ import sys
 import zlib
 from pathlib import Path
 
+import install_discovery as discovery
+
 MESH_RECORD, PART_RECORD, VB_RECORD = 372, 316, 296
 MESH_REFERENCE = 309
 MESH_NAME = 300  # the reference's name buffer, read as tools/goodie_resource_walk.py reads a Goodie's mesh reference
@@ -476,27 +478,6 @@ def _read_regular_bounded(path: Path, max_bytes: int = MAX_SOURCE_BYTES) -> byte
     return data
 
 
-def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
-    current = root
-    for part in components:
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise GrammarError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise GrammarError(f"ambiguous case-colliding directory under {current}: {names}")
-        if not matches:
-            return None
-        entry = matches[0]
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            raise GrammarError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None,
@@ -520,21 +501,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"game folder is not a regular directory: {args.game}", file=sys.stderr)
         return 2
     try:
-        mesh_dir = _resolve_subdir_ci(game_dir, "data", "resources", "meshes")
-        files: list[Path] = []
-        if mesh_dir is not None:
-            with os.scandir(mesh_dir) as entries:
-                files = sorted(
-                    (
-                        Path(entry.path)
-                        for entry in entries
-                        if entry.name.lower().endswith(".aya")
-                        and not entry.is_symlink()
-                        and entry.is_file(follow_symlinks=False)
-                    ),
-                    key=lambda p: p.name.casefold(),
-                )
-    except GrammarError as error:
+        mesh_dir = discovery.resolve_path(game_dir, "data/resources/meshes", want_dir=True)
+        files = discovery.matching_files(mesh_dir, lambda name: name.endswith(".aya")) if mesh_dir is not None else []
+    except discovery.DiscoveryError as error:
         print(str(error), file=sys.stderr)
         return 2
     if not files:

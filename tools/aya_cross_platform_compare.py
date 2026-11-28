@@ -27,6 +27,7 @@ from typing import Iterable
 from zipfile import ZipFile, ZipInfo
 
 import aya_archive_inventory as aya
+import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, validate_disjoint_output_root
 
 
@@ -542,7 +543,7 @@ def build(
     pc_root = _validate_input_path(pc_root, expect_dir=True)
     xbox_zip = _validate_input_path(xbox_zip, expect_dir=False)
     pc: dict[str, Path] = {}
-    for path in pc_root.glob("*_res_PC.aya", case_sensitive=False):
+    for path in discovery.pc_resource_files(pc_root):
         key = resource_id(path.name, "_res_pc.aya")
         if key in pc:
             raise ValueError("duplicate PC resource id")

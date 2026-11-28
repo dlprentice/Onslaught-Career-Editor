@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import install_discovery as discovery  # noqa: E402
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError  # noqa: E402
 import world_resources_encode as enc  # noqa: E402
 
@@ -432,27 +433,6 @@ def _has_traversal_or_reparse(path: Path) -> bool:
     return False
 
 
-def _resolve_subdir_ci(root: Path, *components: str) -> Path | None:
-    current = root
-    for part in components:
-        wanted = part.lower()
-        try:
-            with os.scandir(current) as entries:
-                matches = [entry for entry in entries if entry.name.lower() == wanted]
-        except OSError as error:
-            raise Ps2MeshError(f"{current}: cannot list directory ({error.strerror or error})") from None
-        if len(matches) > 1:
-            names = ", ".join(sorted(entry.name for entry in matches))
-            raise Ps2MeshError(f"ambiguous case-colliding directory under {current}: {names}")
-        if not matches:
-            return None
-        entry = matches[0]
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            raise Ps2MeshError(f"{entry.path}: expected a regular directory")
-        current = Path(entry.path)
-    return current
-
-
 def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
     raw = Path(path)
     if ".." in raw.parts:
@@ -542,22 +522,12 @@ def cmd_census(args) -> int:
         raise Ps2MeshError(f"{args.game}: cannot inspect game folder ({error.strerror or error})") from None
     if stat.S_ISLNK(game_info.st_mode) or not stat.S_ISDIR(game_info.st_mode):
         raise Ps2MeshError(f"{args.game}: game folder is not a regular directory")
-    loose: dict[str, Path] = {}
-    mesh_dir = _resolve_subdir_ci(game_dir, "data", "resources", "meshes")
-    if mesh_dir is not None:
-        with os.scandir(mesh_dir) as entries:
-            aya_entries = sorted(
-                (entry for entry in entries if entry.name.lower().endswith(".aya")),
-                key=lambda entry: entry.name.casefold(),
-            )
-        for entry in aya_entries:
-            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                continue
-            p = Path(entry.path)
-            key = p.name.lower()
-            if key in loose:
-                raise Ps2MeshError(f"ambiguous case-colliding loose mesh archive: {loose[key].name} and {p.name}")
-            loose[key] = p
+    try:
+        mesh_dir = discovery.resolve_path(game_dir, "data/resources/meshes", want_dir=True)
+        paths = discovery.matching_files(mesh_dir, lambda name: name.endswith(".aya")) if mesh_dir is not None else []
+    except discovery.DiscoveryError as error:
+        raise Ps2MeshError(str(error)) from error
+    loose = {path.name.lower(): path for path in paths}
     total, seen, bad = collections.Counter(), set(), []
     for member_path in args.members:
         member = _member(member_path)
