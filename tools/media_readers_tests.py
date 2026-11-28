@@ -300,6 +300,13 @@ class OggTests(unittest.TestCase):
                 "first page lacks the beginning-of-stream flag")
         refusal(self, media.walk_ogg, good[:first] + refresh(good[first:first + 5] + b"\x02" + good[first + 6:]),
                 "beginning-of-stream flag after the first page")
+        refusal(self, media.walk_ogg, page(2 | 4, 0, 0, [identification()])
+                + page(4, 2205, 1, [comment(), setup_header()]),
+                "end-of-stream flag before the last page")
+        refusal(self, media.walk_ogg, page(2, -1, 0, [identification()])
+                + page(0, -1, 1, [comment(), setup_header()])
+                + page(4, -1, 2, [b"\x01" * 8]),
+                "no Ogg page holds a non-negative granule position")
         refusal(self, media.walk_ogg, page(2, -2, 0, [identification()]) + page(0, 0, 1, [comment(), setup_header()])
                 + page(4, 0, 2, [b"\x00"]), "negative granule position")
         refusal(self, media.walk_ogg, good[:first] + page(0, 0, 1, [comment(), b"\x05vorbis"], serial=8),

@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import unquote
@@ -202,62 +203,12 @@ def iter_markdown_files(scope: str = "all") -> List[Path]:
     return iter_filesystem_markdown_files()
 
 
-_FENCE_OPEN_RE = re.compile(r"^(?P<bq>(?: {0,3}> ?)*) {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
-
-
-def _strip_bq_prefix(line: str, depth: int) -> str | None:
-    rest = line
-    for _ in range(depth):
-        m = re.match(r"^ {0,3}> ?", rest)
-        if not m:
-            return None
-        rest = rest[m.end():]
-    return rest
-
-
-def strip_fenced_code(text: str) -> str:
-    """Blank out CommonMark fenced code blocks (backtick or tilde, >=3 chars, length-matched)."""
-    out: List[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    bq_depth = 0
-    for raw_line in text.splitlines(keepends=True):
-        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
-        line = raw_line[:-len(nl)] if nl else raw_line
-        if in_fence:
-            rest = _strip_bq_prefix(line, bq_depth) if bq_depth else line
-            if rest is None:
-                in_fence = False
-                bq_depth = 0
-            else:
-                close_m = _FENCE_CLOSE_RE.match(rest)
-                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
-                    in_fence = False
-                    bq_depth = 0
-                out.append(nl)
-                continue
-        open_m = _FENCE_OPEN_RE.match(line)
-        if open_m:
-            fence = open_m.group("fence")
-            info = open_m.group("info")
-            if fence[0] != "`" or "`" not in info:
-                in_fence = True
-                fence_char = fence[0]
-                fence_len = len(fence)
-                bq_depth = open_m.group("bq").count(">")
-                out.append(nl)
-                continue
-        out.append(raw_line)
-    return "".join(out)
-
-
 _ATX_START_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_BULLET_LIST_RE = re.compile(r"^ {0,3}[-+*](?:[ \t]+|$)")
-_ORDERED_LIST_RE = re.compile(r"^ {0,3}(?P<num>\d{1,9})[.)](?:[ \t]+|$)")
+_ORDERED_MARKER_RE = re.compile(r"^(?P<num>\d{1,9})[.)](?:[ \t]|$)")
 _TABLE_DELIM_CELL_RE = re.compile(r"^[ \t]*:?-{1,}:?[ \t]*$")
 _HTML_TYPE1_START_RE = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I)
 _HTML_TYPE1_END_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
@@ -282,25 +233,90 @@ _HTML_TAG_OR_ESCAPE_RE = re.compile(
     r"\\.|<!--.*?-->|<!\[CDATA\[.*?\]\]>|<!.*?>|<\?.*?\?>|</?[A-Za-z][A-Za-z0-9-]*(?:[\s/][^>]*)?>",
     re.S,
 )
+_ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 
-def _strip_bq_all(line: str) -> Tuple[int, str, int]:
-    depth = 0
-    pos = 0
-    rest = line
-    while True:
-        m = re.match(r"^ {0,3}> ?", rest)
-        if not m:
+@dataclass
+class _BlockQuote:
+    pass
+
+
+@dataclass
+class _ListItem:
+    indent: int
+    empty_first_line: bool = False
+
+
+def _peek_indent(raw: str, idx: int, col: int, pad: int) -> Tuple[int, int, int]:
+    """Return ``(indent_cols, next_idx, next_col)`` for leading spaces/tabs from cursor ``(idx, col, pad)``.
+
+    Invariant: ``col + pad`` is always the exact 0-based column of ``raw[idx]`` (4-space tab stops).
+    """
+    c = col + pad
+    j = idx
+    n = len(raw)
+    while j < n:
+        ch = raw[j]
+        if ch == " ":
+            c += 1
+            j += 1
+        elif ch == "\t":
+            c += 4 - (c % 4)
+            j += 1
+        else:
             break
-        depth += 1
-        pos += m.end()
-        rest = rest[m.end():]
-    return depth, rest, pos
+    return c - col, j, c
 
 
-def _is_fence_open(content: str) -> Tuple[str, int] | None:
-    m = _FENCE_OPEN_RE.match(content)
-    if not m or m.group("bq"):
+def _advance_cols(raw: str, idx: int, col: int, pad: int, target_cols: int) -> Tuple[int, int, int] | None:
+    """Consume exactly ``target_cols`` columns of leading spaces/tabs from cursor ``(idx, col, pad)``."""
+    if target_cols <= 0:
+        return idx, col, pad
+    if pad >= target_cols:
+        return idx, col + target_cols, pad - target_cols
+    need = target_cols - pad
+    c = col + pad
+    j = idx
+    n = len(raw)
+    while j < n and need > 0:
+        ch = raw[j]
+        if ch == " ":
+            c += 1
+            j += 1
+            need -= 1
+        elif ch == "\t":
+            step = 4 - (c % 4)
+            c += step
+            j += 1
+            if step >= need:
+                return j, col + target_cols, step - need
+            need -= step
+        else:
+            return None
+    if need > 0:
+        return None
+    return j, col + target_cols, 0
+
+
+def _match_bq_marker(raw: str, idx: int, col: int, pad: int) -> Tuple[int, int, int] | None:
+    """Match a CommonMark blockquote marker (0..3 leading cols + ``>`` + optional 1 column of space/tab)."""
+    indent, j, c = _peek_indent(raw, idx, col, pad)
+    if indent > 3 or j >= len(raw) or raw[j] != ">":
+        return None
+    j += 1
+    c += 1
+    if j < len(raw):
+        if raw[j] == " ":
+            return j + 1, c + 1, 0
+        if raw[j] == "\t":
+            step = 4 - (c % 4)
+            return j + 1, c + 1, step - 1
+    return j, c, 0
+
+
+def _is_fence_open(tail: str) -> Tuple[str, int] | None:
+    m = _FENCE_OPEN_RE.match(tail)
+    if not m:
         return None
     fence = m.group("fence")
     if fence[0] == "`" and "`" in m.group("info"):
@@ -308,20 +324,20 @@ def _is_fence_open(content: str) -> Tuple[str, int] | None:
     return fence[0], len(fence)
 
 
-def _html_block_type(content: str, *, in_paragraph: bool) -> int | None:
-    if _HTML_TYPE1_START_RE.match(content):
+def _html_block_type(tail: str, *, in_paragraph: bool) -> int | None:
+    if _HTML_TYPE1_START_RE.match(tail):
         return 1
-    if _HTML_TYPE2_START_RE.match(content):
+    if _HTML_TYPE2_START_RE.match(tail):
         return 2
-    if _HTML_TYPE3_START_RE.match(content):
+    if _HTML_TYPE3_START_RE.match(tail):
         return 3
-    if _HTML_TYPE4_START_RE.match(content):
+    if _HTML_TYPE4_START_RE.match(tail):
         return 4
-    if _HTML_TYPE5_START_RE.match(content):
+    if _HTML_TYPE5_START_RE.match(tail):
         return 5
-    if _HTML_TYPE6_START_RE.match(content):
+    if _HTML_TYPE6_START_RE.match(tail):
         return 6
-    if not in_paragraph and _HTML_TYPE7_START_RE.match(content):
+    if not in_paragraph and _HTML_TYPE7_START_RE.match(tail):
         return 7
     return None
 
@@ -340,29 +356,77 @@ def _html_block_ends(html_type: int, content: str) -> bool:
     return not content.strip()
 
 
-def _match_list_marker(content: str, *, allow_empty: bool, allow_any_number: bool) -> Tuple[int, int, str] | None:
-    """Return ``(marker_col, content_col, rest)`` for a CommonMark bullet/ordered list marker, or None."""
-    if _THEMATIC_BREAK_RE.match(content):
+def _match_list_marker_cursor(
+    raw: str,
+    idx: int,
+    col: int,
+    pad: int,
+    *,
+    allow_empty: bool,
+    allow_any_number: bool,
+) -> Tuple[int, int, int, int, bool] | None:
+    """Match a CommonMark bullet/ordered list marker at cursor ``(idx, col, pad)``.
+
+    Returns ``(item_indent, next_idx, next_col, next_pad, rest_is_blank)`` or None.
+    Per CommonMark §5.2, if 5+ columns of space/tab follow the marker on a non-blank line,
+    only 1 column belongs to the list marker and the remaining >=4 columns start an indented code block.
+    """
+    indent, j, c = _peek_indent(raw, idx, col, pad)
+    if indent > 3 or j >= len(raw):
         return None
-    m = _BULLET_LIST_RE.match(content)
-    if m:
-        rest = content[m.end():]
-        if not allow_empty and not rest.strip():
+    tail = raw[j:]
+    if _THEMATIC_BREAK_RE.match(tail):
+        return None
+    ch = raw[j]
+    if ch in "-+*":
+        marker_width = 1
+        marker_end = j + 1
+        if marker_end < len(raw) and raw[marker_end] not in " \t":
             return None
-        marker_col = len(content) - len(content.lstrip(" "))
-        content_col = m.end() if rest.strip() else marker_col + 2
-        return marker_col, content_col, rest
-    m = _ORDERED_LIST_RE.match(content)
-    if m:
-        rest = content[m.end():]
-        if not allow_empty and not rest.strip():
+    else:
+        m = _ORDERED_MARKER_RE.match(tail)
+        if not m:
             return None
         if not allow_any_number and m.group("num") != "1":
             return None
-        marker_col = len(content) - len(content.lstrip(" "))
-        content_col = m.end() if rest.strip() else (m.end() if content.endswith((" ", "\t")) else m.end() + 1)
-        return marker_col, content_col, rest
-    return None
+        marker_width = len(m.group("num")) + 1
+        marker_end = j + marker_width
+    c_after = c + marker_width
+    ws_cols, content_idx, content_col = _peek_indent(raw, marker_end, c_after, 0)
+    if content_idx >= len(raw):
+        if not allow_empty:
+            return None
+        return indent + marker_width + 1, len(raw), content_col, 0, True
+    if ws_cols >= 5:
+        item_indent = indent + marker_width + 1
+        advanced = _advance_cols(raw, marker_end, c_after, 0, 1)
+        assert advanced is not None
+        return item_indent, advanced[0], advanced[1], advanced[2], False
+    return indent + marker_width + ws_cols, content_idx, content_col, 0, False
+
+
+def _match_containers_exact(
+    raw: str,
+    containers: List[_BlockQuote | _ListItem],
+) -> Tuple[int, int, int] | None:
+    """Match every container in ``containers`` on a non-blank line, or return None."""
+    idx, col, pad = 0, 0, 0
+    for container in containers:
+        if isinstance(container, _BlockQuote):
+            nxt = _match_bq_marker(raw, idx, col, pad)
+            if nxt is None:
+                return None
+            idx, col, pad = nxt
+        else:
+            if not raw[idx:].strip():
+                return None
+            nxt = _advance_cols(raw, idx, col, pad, container.indent)
+            if nxt is None:
+                return None
+            idx, col, pad = nxt
+    if not raw[idx:].strip():
+        return None
+    return idx, col, pad
 
 
 def _is_escaped_at(text: str, index: int) -> bool:
@@ -410,310 +474,337 @@ def _table_delimiter_columns(content: str) -> int | None:
     return None
 
 
-def _strip_list_indent(line: str, target_cols: int) -> Tuple[int, str] | None:
-    """Consume leading spaces/tabs covering at least ``target_cols`` columns (4-space tab stops)."""
-    if target_cols <= 0:
-        return 0, line
-    cols = 0
-    idx = 0
-    n = len(line)
-    while idx < n and cols < target_cols:
-        ch = line[idx]
-        if ch == " ":
-            cols += 1
-            idx += 1
-        elif ch == "\t":
-            cols += 4 - (cols % 4)
-            idx += 1
-        else:
-            return None
-    if cols < target_cols:
-        return None
-    return idx, (" " * (cols - target_cols)) + line[idx:]
+def _parse_blocks(
+    text: str,
+) -> Tuple[List[Tuple[int, int]], Set[int], Set[int], List[Tuple[int, int, int, str, str]]]:
+    """Parse CommonMark/GFM container and leaf blocks.
 
-
-def _leading_columns(line: str) -> int:
-    cols = 0
-    for ch in line:
-        if ch == " ":
-            cols += 1
-        elif ch == "\t":
-            cols += 4 - (cols % 4)
-        else:
-            break
-    return cols
-
-
-def _iter_inline_spans(text: str) -> List[Tuple[int, int]]:
-    """Split Markdown text into CommonMark/GFM inline-content spans (paragraphs, ATX headings, and table cells)."""
-    lines: List[Tuple[int, int, str]] = []
+    Returns ``(inline_spans, fenced_lines, indented_lines, parsed_lines)`` where each entry of
+    ``parsed_lines`` is ``(line_start, line_end_no_eol, raw_end_with_eol, content_no_eol, eol)``.
+    """
+    parsed_lines: List[Tuple[int, int, int, str, str]] = []
     pos = 0
     n = len(text)
     while pos < n:
         nl = text.find("\n", pos)
-        raw_end = n if nl < 0 else nl
-        end_no_eol = raw_end - 1 if raw_end > pos and text[raw_end - 1] == "\r" else raw_end
-        lines.append((pos, end_no_eol, text[pos:end_no_eol]))
         if nl < 0:
+            parsed_lines.append((pos, n, n, text[pos:n], ""))
             break
-        pos = nl + 1
+        raw_end = nl + 1
+        if nl > pos and text[nl - 1] == "\r":
+            parsed_lines.append((pos, nl - 1, raw_end, text[pos:nl - 1], "\r\n"))
+        else:
+            parsed_lines.append((pos, nl, raw_end, text[pos:nl], "\n"))
+        pos = raw_end
 
     spans: List[Tuple[int, int]] = []
-    para_start: int | None = None
+    fenced_lines: Set[int] = set()
+    indented_lines: Set[int] = set()
+    containers: List[_BlockQuote | _ListItem] = []
+    leaf_kind: str | None = None
+    para_start = 0
     para_end = 0
-    para_bq = 0
-    para_inner_bq = 0
-    list_indents: List[int] = []
-    list_bq = 0
-    in_fence = False
     fence_char = ""
     fence_len = 0
-    fence_bq = 0
-    html_type: int | None = None
-    html_bq = 0
+    html_type = 0
 
     def close_para() -> None:
-        nonlocal para_start, para_inner_bq
-        if para_start is not None:
+        nonlocal leaf_kind
+        if leaf_kind == "para":
             spans.append((para_start, para_end))
-            para_start = None
-        para_inner_bq = 0
+            leaf_kind = None
+
+    def mark_non_empty(count: int) -> None:
+        for k in range(count):
+            c = containers[k]
+            if isinstance(c, _ListItem):
+                c.empty_first_line = False
 
     def try_consume_table(
         header_idx: int,
-        header_content: str,
+        header_tail: str,
         header_offset: int,
-        bq_depth: int,
-        strip_indent: int,
-        in_list: bool,
+        active_containers: List[_BlockQuote | _ListItem],
     ) -> int | None:
-        if header_idx + 1 >= len(lines) or header_content.startswith("    ") or header_content.startswith("\t"):
+        if header_idx + 1 >= len(parsed_lines):
             return None
-        _next_start, _next_end, next_raw = lines[header_idx + 1]
-        next_bq, next_after_bq, _next_bq_len = _strip_bq_all(next_raw)
-        if next_bq != bq_depth:
+        _next_start, _next_end, _next_raw_end, next_raw, _next_eol = parsed_lines[header_idx + 1]
+        next_cur = _match_containers_exact(next_raw, active_containers)
+        if next_cur is None:
             return None
-        stripped_next = _strip_list_indent(next_after_bq, strip_indent)
-        if stripped_next is None:
+        next_indent, next_content_idx, _next_col = _peek_indent(next_raw, *next_cur)
+        if next_indent >= 4:
             return None
-        _next_chars, next_content = stripped_next
-        delim_cols = _table_delimiter_columns(next_content)
+        delim_cols = _table_delimiter_columns(next_raw[next_content_idx:])
         if delim_cols is None:
             return None
-        header_cells = _table_cell_ranges(header_content, header_offset)
+        header_cells = _table_cell_ranges(header_tail, header_offset)
         if len(header_cells) != delim_cols:
             return None
         close_para()
         spans.extend(header_cells)
+        in_list = any(isinstance(c, _ListItem) for c in active_containers)
         j = header_idx + 2
-        while j < len(lines):
-            row_start, _row_end, row_raw = lines[j]
-            row_bq, row_after_bq, row_bq_len = _strip_bq_all(row_raw)
-            if row_bq != bq_depth or not row_after_bq.strip():
+        while j < len(parsed_lines):
+            row_start, _row_end, _row_raw_end, row_raw, _row_eol = parsed_lines[j]
+            row_cur = _match_containers_exact(row_raw, active_containers)
+            if row_cur is None:
                 break
-            stripped_row = _strip_list_indent(row_after_bq, strip_indent)
-            if stripped_row is None:
-                break
-            row_chars, row_content = stripped_row
-            row_offset = row_start + row_bq_len + row_chars
-            if (
-                _ATX_START_RE.match(row_content)
-                or _THEMATIC_BREAK_RE.match(row_content)
-                or _is_fence_open(row_content) is not None
-                or _html_block_type(row_content, in_paragraph=True) is not None
-                or _match_list_marker(row_content, allow_empty=False, allow_any_number=in_list) is not None
-                or re.match(r"^ {0,3}>", row_content)
+            row_indent, row_content_idx, _row_col = _peek_indent(row_raw, *row_cur)
+            row_tail = row_raw[row_content_idx:]
+            if row_indent <= 3 and (
+                _match_bq_marker(row_raw, *row_cur) is not None
+                or _ATX_START_RE.match(row_tail)
+                or _THEMATIC_BREAK_RE.match(row_tail)
+                or _is_fence_open(row_tail) is not None
+                or _html_block_type(row_tail, in_paragraph=True) is not None
+                or _match_list_marker_cursor(row_raw, *row_cur, allow_empty=False, allow_any_number=in_list) is not None
             ):
                 break
-            extra_pad = len(row_content) - len(row_after_bq[row_chars:])
-            row_cells = _table_cell_ranges(row_content, row_offset - extra_pad)
-            spans.extend((max(row_offset, s), max(row_offset, e)) for s, e in row_cells)
+            spans.extend(_table_cell_ranges(row_tail, row_start + row_content_idx))
             j += 1
         return j
 
     i = 0
-    total = len(lines)
+    total = len(parsed_lines)
     while i < total:
-        line_start, line_end, raw = lines[i]
-        if in_fence:
-            rest = _strip_bq_prefix(raw, fence_bq) if fence_bq else raw
-            if rest is None:
-                in_fence = False
+        line_start, line_end, _raw_end, raw, _eol = parsed_lines[i]
+        idx, col, pad = 0, 0, 0
+
+        # Phase 1: match existing open containers from outermost to innermost.
+        matched = 0
+        for container in containers:
+            if isinstance(container, _BlockQuote):
+                nxt = _match_bq_marker(raw, idx, col, pad)
+                if nxt is None:
+                    break
+                idx, col, pad = nxt
+                matched += 1
             else:
-                close_m = _FENCE_CLOSE_RE.match(rest)
-                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
-                    in_fence = False
+                if not raw[idx:].strip():
+                    if container.empty_first_line:
+                        break
+                    matched += 1
+                else:
+                    nxt = _advance_cols(raw, idx, col, pad, container.indent)
+                    if nxt is None:
+                        break
+                    idx, col, pad = nxt
+                    matched += 1
+
+        all_matched = matched == len(containers)
+
+        # Phase 2: continue or close an open non-paragraph leaf block.
+        if leaf_kind == "fence":
+            if all_matched:
+                fenced_lines.add(i)
+                indent, content_idx, _c = _peek_indent(raw, idx, col, pad)
+                if indent <= 3:
+                    close_m = _FENCE_CLOSE_RE.match(raw[content_idx:])
+                    if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
+                        leaf_kind = None
                 i += 1
                 continue
-
-        if html_type is not None:
-            rest = _strip_bq_prefix(raw, html_bq) if html_bq else raw
-            if rest is None:
-                html_type = None
-            elif html_type in (6, 7):
-                if not rest.strip():
-                    html_type = None
+            leaf_kind = None
+            del containers[matched:]
+            all_matched = True
+        elif leaf_kind == "html":
+            if all_matched:
+                rest = (" " * pad) + raw[idx:]
+                if html_type in (6, 7):
+                    if not rest.strip():
+                        leaf_kind = None
+                elif _html_block_ends(html_type, rest):
+                    leaf_kind = None
                 i += 1
                 continue
-            else:
-                if _html_block_ends(html_type, rest):
-                    html_type = None
-                i += 1
-                continue
-
-        bq_depth, after_bq, bq_len = _strip_bq_all(raw)
-        if not after_bq.strip():
-            close_para()
-            if bq_depth != list_bq:
-                list_indents = []
-            i += 1
-            continue
-
-        if para_start is not None and bq_depth > para_bq:
-            close_para()
-            list_indents = []
-
-        if bq_depth != list_bq:
-            list_indents = []
-            list_bq = bq_depth
-
-        lead_cols = _leading_columns(after_bq)
-        if para_start is None:
-            while list_indents and list_indents[-1] > lead_cols:
-                list_indents.pop()
-
-        strip_indent = 0
-        for ind in list_indents:
-            if ind <= lead_cols:
-                strip_indent = ind
-        stripped = _strip_list_indent(after_bq, strip_indent)
-        assert stripped is not None
-        strip_chars, content = stripped
-        content_extra_pad = len(content) - len(after_bq[strip_chars:])
-        content_offset = line_start + bq_len + strip_chars
-
-        inner_bq = 0
-        if strip_indent > 0:
-            inner_bq, inner_rest, inner_bq_len = _strip_bq_all(content)
-            if inner_bq > 0:
-                if para_start is not None and inner_bq > para_inner_bq:
-                    close_para()
-                content_offset += max(0, inner_bq_len - content_extra_pad)
-                content_extra_pad = max(0, content_extra_pad - inner_bq_len)
-                content = inner_rest
-                if not content.strip():
-                    close_para()
+            leaf_kind = None
+            del containers[matched:]
+            all_matched = True
+        elif leaf_kind == "indented":
+            if all_matched:
+                if not raw[idx:].strip():
+                    leaf_kind = None
                     i += 1
                     continue
-
-        fence = _is_fence_open(content)
-        if fence is not None:
-            close_para()
-            fence_char, fence_len = fence
-            fence_bq = bq_depth
-            in_fence = True
-            i += 1
-            continue
-
-        if _THEMATIC_BREAK_RE.match(content):
-            close_para()
-            i += 1
-            continue
-
-        if para_start is not None and bq_depth == para_bq and _SETEXT_UNDERLINE_RE.match(content):
-            close_para()
-            i += 1
-            continue
-
-        if _ATX_START_RE.match(content):
-            close_para()
-            spans.append((content_offset, line_end))
-            i += 1
-            continue
-
-        ht = _html_block_type(content, in_paragraph=(para_start is not None))
-        if ht is not None:
-            close_para()
-            if ht in (1, 2, 3, 4, 5) and _html_block_ends(ht, content):
-                html_type = None
-            else:
-                html_type = ht
-                html_bq = bq_depth
-            i += 1
-            continue
-
-        in_list_context = bool(list_indents)
-        lm = _match_list_marker(
-            content,
-            allow_empty=(para_start is None or in_list_context),
-            allow_any_number=(para_start is None or in_list_context),
-        )
-        if lm is not None:
-            close_para()
-            marker_col, content_col, rest = lm
-            abs_marker_col = strip_indent + marker_col
-            while list_indents and list_indents[-1] > abs_marker_col:
-                list_indents.pop()
-            new_indent = strip_indent + content_col
-            list_indents.append(new_indent)
-            list_bq = bq_depth
-            rest_offset = content_offset + max(0, content_col - content_extra_pad)
-            rest_bq, rest_after_bq, rest_bq_len = _strip_bq_all(rest)
-            if rest_bq > 0:
-                rest = rest_after_bq
-                rest_offset += rest_bq_len
-            if not rest.strip():
-                i += 1
-                continue
-            rest_fence = _is_fence_open(rest)
-            if rest_fence is not None:
-                fence_char, fence_len = rest_fence
-                fence_bq = bq_depth
-                in_fence = True
-                i += 1
-                continue
-            if _THEMATIC_BREAK_RE.match(rest):
-                i += 1
-                continue
-            if _ATX_START_RE.match(rest):
-                spans.append((rest_offset, line_end))
-                i += 1
-                continue
-            rest_ht = _html_block_type(rest, in_paragraph=False)
-            if rest_ht is not None:
-                if not (rest_ht in (1, 2, 3, 4, 5) and _html_block_ends(rest_ht, rest)):
-                    html_type = rest_ht
-                    html_bq = bq_depth
-                i += 1
-                continue
-            if rest_bq == 0:
-                table_next = try_consume_table(i, rest, rest_offset, bq_depth, new_indent, True)
-                if table_next is not None:
-                    i = table_next
+                indent, _content_idx, _c = _peek_indent(raw, idx, col, pad)
+                if indent >= 4:
+                    indented_lines.add(i)
+                    i += 1
                     continue
-            para_start = rest_offset
-            para_end = line_end
-            para_bq = bq_depth
-            para_inner_bq = rest_bq
+                leaf_kind = None
+            else:
+                leaf_kind = None
+                del containers[matched:]
+                all_matched = True
+
+        # Blank line closes any open paragraph and any unmatched containers.
+        if not raw[idx:].strip():
+            close_para()
+            del containers[matched:]
             i += 1
             continue
 
-        table_next = try_consume_table(i, content, content_offset - content_extra_pad, bq_depth, strip_indent, in_list_context)
-        if table_next is not None:
-            i = table_next
+        # Phase 3: open any new nested containers on this line.
+        opened_containers: List[_BlockQuote | _ListItem] = []
+        cur_in_para = leaf_kind == "para"
+        cur_sibling_list = cur_in_para and not all_matched and isinstance(containers[matched], _ListItem)
+        while True:
+            indent, _content_idx, _c = _peek_indent(raw, idx, col, pad)
+            if indent >= 4:
+                break
+            bq_next = _match_bq_marker(raw, idx, col, pad)
+            if bq_next is not None:
+                idx, col, pad = bq_next
+                opened_containers.append(_BlockQuote())
+                cur_in_para = False
+                cur_sibling_list = False
+                continue
+            lm = _match_list_marker_cursor(
+                raw,
+                idx,
+                col,
+                pad,
+                allow_empty=(not cur_in_para or cur_sibling_list),
+                allow_any_number=(not cur_in_para or cur_sibling_list),
+            )
+            if lm is not None:
+                item_indent, next_idx, next_col, next_pad, rest_blank = lm
+                idx, col, pad = next_idx, next_col, next_pad
+                opened_containers.append(_ListItem(item_indent, empty_first_line=rest_blank))
+                cur_in_para = False
+                cur_sibling_list = False
+                if rest_blank:
+                    break
+                continue
+            break
+
+        if opened_containers:
+            close_para()
+            mark_non_empty(matched)
+            del containers[matched:]
+            containers.extend(opened_containers)
+            matched = len(containers)
+            all_matched = True
+            if not raw[idx:].strip():
+                i += 1
+                continue
+
+        # Phase 4: identify or continue a leaf block on the remainder of the line.
+        indent, content_idx, _c = _peek_indent(raw, idx, col, pad)
+        tail = raw[content_idx:]
+        tail_offset = line_start + content_idx
+
+        if leaf_kind is None and indent >= 4:
+            mark_non_empty(matched)
+            del containers[matched:]
+            leaf_kind = "indented"
+            indented_lines.add(i)
+            i += 1
             continue
 
-        if para_start is None:
-            para_start = content_offset
+        if indent <= 3:
+            fence = _is_fence_open(tail)
+            if fence is not None:
+                close_para()
+                mark_non_empty(matched)
+                del containers[matched:]
+                fence_char, fence_len = fence
+                leaf_kind = "fence"
+                fenced_lines.add(i)
+                i += 1
+                continue
+
+            if leaf_kind == "para" and all_matched and not opened_containers and _SETEXT_UNDERLINE_RE.match(tail):
+                close_para()
+                i += 1
+                continue
+
+            if _THEMATIC_BREAK_RE.match(tail):
+                close_para()
+                mark_non_empty(matched)
+                del containers[matched:]
+                i += 1
+                continue
+
+            if _ATX_START_RE.match(tail):
+                close_para()
+                mark_non_empty(matched)
+                del containers[matched:]
+                spans.append((tail_offset, line_end))
+                i += 1
+                continue
+
+            ht = _html_block_type(tail, in_paragraph=(leaf_kind == "para"))
+            if ht is not None:
+                close_para()
+                mark_non_empty(matched)
+                del containers[matched:]
+                if ht in (1, 2, 3, 4, 5) and _html_block_ends(ht, tail):
+                    leaf_kind = None
+                else:
+                    leaf_kind = "html"
+                    html_type = ht
+                i += 1
+                continue
+
+            table_next = try_consume_table(i, tail, tail_offset, containers[:matched])
+            if table_next is not None:
+                mark_non_empty(matched)
+                del containers[matched:]
+                i = table_next
+                continue
+
+        if leaf_kind == "para":
+            if all_matched:
+                mark_non_empty(matched)
             para_end = line_end
-            para_bq = bq_depth
-            para_inner_bq = inner_bq
         else:
+            mark_non_empty(matched)
+            del containers[matched:]
+            leaf_kind = "para"
+            para_start = tail_offset
             para_end = line_end
         i += 1
 
     close_para()
-    return spans
+    return spans, fenced_lines, indented_lines, parsed_lines
+
+
+def strip_fenced_code(text: str) -> str:
+    """Blank out CommonMark fenced code blocks (backtick or tilde, >=3 chars, length-matched), including inside lists/blockquotes."""
+    _spans, fenced_lines, _indented_lines, parsed_lines = _parse_blocks(text)
+    return "".join(
+        eol if idx in fenced_lines else content + eol
+        for idx, (_start, _end, _raw_end, content, eol) in enumerate(parsed_lines)
+    )
+
+
+def _iter_non_code_segments(
+    text_len: int,
+    parsed_lines: List[Tuple[int, int, int, str, str]],
+    excluded_lines: Set[int],
+) -> List[Tuple[int, int]]:
+    """Return disjoint ``[start, end)`` ranges of ``text`` outside ``excluded_lines``."""
+    if not excluded_lines:
+        return [(0, text_len)] if text_len else []
+    segments: List[Tuple[int, int]] = []
+    seg_start: int | None = None
+    for idx, (line_start, _line_end, raw_end, _content, _eol) in enumerate(parsed_lines):
+        if idx in excluded_lines:
+            if seg_start is not None:
+                segments.append((seg_start, line_start))
+                seg_start = None
+        elif seg_start is None:
+            seg_start = line_start
+    if seg_start is not None:
+        segments.append((seg_start, text_len))
+    return segments
+
+
+def _iter_inline_spans(text: str) -> List[Tuple[int, int]]:
+    """Split Markdown text into CommonMark/GFM inline-content spans (paragraphs, ATX headings, and table cells)."""
+    return _parse_blocks(text)[0]
 
 
 def _scan_inline_code_in_span(text: str, span_start: int, span_end: int) -> List[Tuple[int, int]]:
@@ -749,12 +840,16 @@ def _scan_inline_code_in_span(text: str, span_start: int, span_end: int) -> List
     return ranges
 
 
-def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
-    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
+def _inline_code_ranges_from_spans(text: str, spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
     ranges: List[Tuple[int, int]] = []
-    for span_start, span_end in _iter_inline_spans(text):
+    for span_start, span_end in spans:
         ranges.extend(_scan_inline_code_in_span(text, span_start, span_end))
     return ranges
+
+
+def inline_code_ranges(text: str) -> List[Tuple[int, int]]:
+    """Ranges whose apparent ``[label](target)`` syntax is literal code (including CommonMark multi-line spans)."""
+    return _inline_code_ranges_from_spans(text, _iter_inline_spans(text))
 
 
 def inside_any_range(position: int, ranges: List[Tuple[int, int]]) -> bool:
@@ -1069,6 +1164,63 @@ def _unwrap_code_span(raw_span: str) -> str:
     return inner
 
 
+def _strip_underscore_emphasis(text: str) -> str:
+    """Strip CommonMark §6.2 underscore emphasis/strong delimiters while preserving intraword/literal underscores."""
+    n = len(text)
+    runs: List[List[Any]] = []  # [lo, hi, orig_count, can_open, can_close]
+    i = 0
+    while i < n:
+        if text[i] != "_":
+            i += 1
+            continue
+        start = i
+        while i < n and text[i] == "_":
+            i += 1
+        count = i - start
+        before = text[start - 1] if start > 0 else ""
+        after = text[i] if i < n else ""
+        before_ws = before == "" or before.isspace()
+        after_ws = after == "" or after.isspace()
+        before_punct = before != "" and (before == "\x00" or unicodedata.category(before)[0] in ("P", "S"))
+        after_punct = after != "" and (after == "\x00" or unicodedata.category(after)[0] in ("P", "S"))
+        left = not after_ws and (not after_punct or before_ws or before_punct)
+        right = not before_ws and (not before_punct or after_ws or after_punct)
+        can_open = left and (not right or before_punct)
+        can_close = right and (not left or after_punct)
+        runs.append([start, i, count, can_open, can_close])
+
+    drop: Set[int] = set()
+    for c_idx, closer in enumerate(runs):
+        if not closer[4]:
+            continue
+        while closer[1] > closer[0]:
+            matched_o = -1
+            for o_idx in range(c_idx - 1, -1, -1):
+                opener = runs[o_idx]
+                if not opener[3] or opener[1] <= opener[0]:
+                    continue
+                if (opener[4] or closer[3]) and (opener[2] + closer[2]) % 3 == 0:
+                    if not (opener[2] % 3 == 0 and closer[2] % 3 == 0):
+                        continue
+                matched_o = o_idx
+                break
+            if matched_o < 0:
+                break
+            opener = runs[matched_o]
+            use = 2 if (opener[1] - opener[0] >= 2 and closer[1] - closer[0] >= 2) else 1
+            for pos in range(opener[1] - use, opener[1]):
+                drop.add(pos)
+            opener[1] -= use
+            for pos in range(closer[0], closer[0] + use):
+                drop.add(pos)
+            closer[0] += use
+            for k in range(matched_o + 1, c_idx):
+                runs[k][0] = runs[k][1]
+    if not drop:
+        return text
+    return "".join(ch for idx, ch in enumerate(text) if idx not in drop)
+
+
 def heading_text(markdown: str) -> str:
     """The text of a heading as it renders: images and links to their text, HTML tags, code ticks and emphasis marks dropped."""
     text = _unwrap_inline_links(markdown)
@@ -1077,20 +1229,33 @@ def heading_text(markdown: str) -> str:
     sentinel = "\x00"
     while sentinel in text:
         sentinel += "\x00"
+
+    def stash(literal: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(literal)
+        return f"{sentinel}{idx}{sentinel}"
+
     if code_ranges:
         parts: List[str] = []
         pos = 0
         for start, end in code_ranges:
             parts.append(text[pos:start])
-            idx = len(placeholders)
-            placeholders.append(_unwrap_code_span(text[start:end]))
-            parts.append(f"{sentinel}{idx}{sentinel}")
+            parts.append(stash(_unwrap_code_span(text[start:end])))
             pos = end
         parts.append(text[pos:])
         text = "".join(parts)
-    text = _HTML_TAG_OR_ESCAPE_RE.sub(lambda m: m.group(0) if m.group(0).startswith("\\") else "", text)
+
+    def _replace_html_or_escape(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("\\"):
+            if len(token) == 2 and token[1] in _ASCII_PUNCTUATION:
+                return stash(token[1])
+            return token
+        return ""
+
+    text = _HTML_TAG_OR_ESCAPE_RE.sub(_replace_html_or_escape, text)
     text = text.replace("`", "").replace("*", "").replace("~~", "")
-    text = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", text)
+    text = _strip_underscore_emphasis(text)
     for idx, content in enumerate(placeholders):
         text = text.replace(f"{sentinel}{idx}{sentinel}", content)
     return text
@@ -1105,7 +1270,12 @@ def slugify(markdown: str) -> str:
 
 def anchors_in(text: str) -> Set[str]:
     """Every anchor a Markdown document offers: its ATX headings' slugs (a repeated one numbered -1, -2, ...) and raw-HTML ids."""
-    scan = strip_fenced_code(text)
+    _spans, fenced_lines, indented_lines, parsed_lines = _parse_blocks(text)
+    excluded = fenced_lines | indented_lines
+    scan = "".join(
+        eol if idx in excluded else content + eol
+        for idx, (_start, _end, _raw_end, content, eol) in enumerate(parsed_lines)
+    )
     anchors: Set[str] = set(HTML_ANCHOR_RE.findall(scan))
     seen: Dict[str, int] = {}
     for line in scan.splitlines():
@@ -1160,9 +1330,14 @@ def check_links(md_files: List[Path], root: Path) -> Tuple[List[Dict[str, Any]],
 
     for p in md_files:
         rel = p.relative_to(root).as_posix()
-        scan = strip_fenced_code(read_text(p))
-        code_ranges = inline_code_ranges(scan)
-        for _start, raw in iter_inline_links(scan, code_ranges):
+        raw_text = read_text(p)
+        spans, fenced_lines, indented_lines, parsed_lines = _parse_blocks(raw_text)
+        code_ranges = _inline_code_ranges_from_spans(raw_text, spans)
+        code_starts = [start for start, _end in code_ranges]
+        links: List[Tuple[int, str]] = []
+        for seg_start, seg_end in _iter_non_code_segments(len(raw_text), parsed_lines, fenced_lines | indented_lines):
+            links.extend(_iter_inline_links_range(raw_text, seg_start, seg_end, code_ranges, code_starts))
+        for _start, raw in links:
             raw_target = raw.strip()
             dest = _link_destination(raw_target)
             fragment = fragment_of(raw_target)
@@ -1218,10 +1393,20 @@ def self_test() -> int:
         ("`_private_` and _emph_", "_private_-and-emph"),
         ("See [`foo <bar>`](b.md)", "see-foo-bar"),
         (r"Command tool --out \<dir\> usage", "command-tool---out-dir-usage"),
+        ("__bold__", "bold"),
+        ("___bold italic___", "bold-italic"),
+        ("`__keep__` and __drop__", "__keep__-and-drop"),
+        ("__foo_bar__", "foo_bar"),
+        ("a__b__c", "a__b__c"),
+        ("(__bold__)", "bold"),
+        (r"foo \_bar\_ baz", "foo-_bar_-baz"),
+        (r"foo \\_bar_ baz", "foo-bar-baz"),
     ]
     failures += [f"slug of {text!r}: {slugify(text)!r}, expected {want!r}" for text, want in slugs if slugify(text) != want]
     if heading_text("See [X](foo_(1).md)") != "See X":
         failures.append(f"heading_text('See [X](foo_(1).md)')={heading_text('See [X](foo_(1).md)')!r}, expected 'See X'")
+    if heading_text(r"foo \_bar\_ baz") != "foo _bar_ baz":
+        failures.append(f"heading_text(r'foo \\_bar\\_ baz')={heading_text(r'foo \_bar\_ baz')!r}, expected 'foo _bar_ baz'")
     if heading_text("See [A][not-a-ref [B](b.md)]") != "See [A][not-a-ref B]":
         failures.append(
             f"heading_text('See [A][not-a-ref [B](b.md)]')={heading_text('See [A][not-a-ref [B](b.md)]')!r}, "
@@ -1232,6 +1417,14 @@ def self_test() -> int:
     expected = {"title", "same", "same-1", "same-2", "closed", "raw-id", "old-name", "Upper-Name"}
     if anchors_in(doc) != expected:
         failures.append(f"anchors_in: {sorted(anchors_in(doc))}, expected {sorted(expected)}")
+    for non_heading_doc in (
+        "- ```\n  # Not a heading\n  ```\n",
+        "- > ```\n  > # Not a heading\n  > ```\n",
+        "10. ```\n    # Not a heading\n    ```\n",
+        "    <a id=\"indented-id\"></a>\n",
+    ):
+        if anchors_in(non_heading_doc) != set():
+            failures.append(f"anchors_in({non_heading_doc!r})={sorted(anchors_in(non_heading_doc))}, expected []")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "a.md").write_text(
@@ -1354,6 +1547,26 @@ def self_test() -> int:
                 "odd ` tick\n<!-- comment ` -->\nreal [broken](missing-html-comment.md) and another ` tick\n",
                 "missing-html-comment.md",
             ),
+            (
+                "indented code 4 spaces",
+                "    odd ` tick\nreal [broken](missing-ind4.md) and another ` tick\n",
+                "missing-ind4.md",
+            ),
+            (
+                "indented code leading tab",
+                "\todd ` tick\nreal [broken](missing-indtab.md) and another ` tick\n",
+                "missing-indtab.md",
+            ),
+            (
+                "indented code 5 spaces after list marker",
+                "-     odd ` tick\n  real [broken](missing-list-ind5.md) and another ` tick\n",
+                "missing-list-ind5.md",
+            ),
+            (
+                "indented code in blockquote",
+                ">     odd ` tick\n> real [broken](missing-bq-ind4.md) and another ` tick\n",
+                "missing-bq-ind4.md",
+            ),
         ]
         for label, content, want_target in block_cases:
             case_file = root / f"block_{label.replace(' ', '_').replace('/', '_')}.md"
@@ -1374,6 +1587,37 @@ def self_test() -> int:
         v_broken, v_total, _v_skipped = check_links([valid_code], root)
         if v_broken or v_total != 1:
             failures.append(f"valid_code_blocks: broken={v_broken}, total={v_total}, expected [] and 1")
+        # Fenced code, indented code, and HTML blocks nested in lists/blockquotes must close cleanly and ignore code links.
+        nested_block_cases = [
+            ("ordered list fence", "10. ```\n    code\n    ```\n\n`foo\n[not-a-link](missing.md)\nbar`\n"),
+            ("ordered list fence same item", "10. ```\n    code\n    ```\n    `foo\n    [not-a-link](missing.md)\n    bar`\n"),
+            ("nested list fence", "- outer\n  - ```\n    code\n    ```\n\n`inline [not-a-link](missing.md)`\n"),
+            ("indented fence in ordered item", "10. item\n\n    ```\n    code\n    ```\n\n`inline [not-a-link](missing.md)`\n"),
+            ("unclosed list fence dedent", "- ```\n  code\n\nreal `inline [not-a-link](missing.md)`\n"),
+            ("list blockquote fence", "- > ```\n  > code\n  > ```\n\n`inline [not-a-link](missing.md)`\n"),
+            ("list blockquote unclosed fence dedent", "- > ```\n  > code\n  `inline [not-a-link](missing.md)`\n"),
+            ("link inside list fence", "- ```\n  [not-a-link](missing.md)\n  ```\n"),
+            ("link inside indented code", "    [not-a-link](missing.md)\n"),
+            ("list blockquote html block", "- > <div>\n  > foo\n- `inline [not-a-link](missing.md)`\n"),
+            ("list html comment dedent", "- <!--\n  comment\n\nreal `inline [not-a-link](missing.md)`\n"),
+            ("list blockquote html dedent to list", "- > <div>\n  > foo\n  `inline [not-a-link](missing.md)`\n"),
+        ]
+        for label, content in nested_block_cases:
+            case_file = root / f"nested_{label.replace(' ', '_')}.md"
+            case_file.write_text(content, encoding="utf-8")
+            nb_broken, nb_total, _nb_skipped = check_links([case_file], root)
+            if nb_broken or nb_total != 0:
+                failures.append(f"nested block {label}: broken={nb_broken}, total={nb_total}, expected [] and 0")
+        # Emphasized and backslash-escaped-underscore headings must resolve their anchors.
+        emph_heading = root / "emph_headings.md"
+        emph_heading.write_text(
+            "## __bold__\n\n## ___bold italic___\n\n## foo \\_bar\\_ baz\n\n## `__keep__` and __drop__\n\n"
+            "[a](#bold) [b](#bold-italic) [c](#foo-_bar_-baz) [d](#__keep__-and-drop)\n",
+            encoding="utf-8",
+        )
+        eh_broken, eh_total, _eh_skipped = check_links([emph_heading], root)
+        if eh_broken or eh_total != 4:
+            failures.append(f"emph_headings: broken={eh_broken}, total={eh_total}, expected [] and 4")
     for excluded in (
         REPO_ROOT / ".worktrees" / "a.md",
         REPO_ROOT / "local-data" / "a.md",

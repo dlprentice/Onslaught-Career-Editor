@@ -1110,8 +1110,11 @@ def ogg_fields(asset: dict, data: bytes) -> dict:
             if not (flags & 2):
                 raise Unreadable("first Ogg page lacks the beginning-of-stream flag")
             serial = page_serial
-        elif flags & 2:
-            raise Unreadable("beginning-of-stream flag after the first Ogg page")
+        else:
+            if last_flags & 4:
+                raise Unreadable("end-of-stream flag before the last Ogg page")
+            if flags & 2:
+                raise Unreadable("beginning-of-stream flag after the first Ogg page")
         if page_serial != serial:
             raise Unreadable("Ogg page belongs to another logical stream")
         if sequence != expected_sequence:

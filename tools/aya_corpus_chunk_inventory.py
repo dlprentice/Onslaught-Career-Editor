@@ -236,7 +236,13 @@ def _read_bounded_aya(path: Path) -> bytes:
     else:
         if _has_traversal_or_reparse(abs_path):
             raise ValueError(f"symlink or reparse component is not allowed: {path}")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         fd = os.open(abs_path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -271,11 +277,92 @@ def _iter_regular_ayas(resources: Path) -> list[Path]:
     return found
 
 
-def main() -> int:
+def run_self_test() -> int:
+    import tempfile
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        res = root / "resources"
+        res.mkdir()
+        payload = b"TEST" + struct.pack("<I", 4) + b"\x1a\r\n\x00"
+        compressed = zlib.compress(payload)
+        aya_bytes = struct.pack("<I", len(compressed)) + compressed
+        aya_path = res / "sample.aya"
+        aya_path.write_bytes(aya_bytes)
+
+        # Normal POSIX read + inflate round-trip.
+        assert _read_bounded_aya(aya_path) == aya_bytes
+        assert inflate_aya(aya_bytes) == payload
+
+        # Non-POSIX/Windows fallback must include O_BINARY and still reject ancestor symlinks/traversal.
+        recorded_flags: list[int] = []
+        real_os = os
+        real_open = real_os.open
+        fake_o_binary = 0x8000
+
+        class _FakeOs:
+            O_RDONLY = real_os.O_RDONLY
+            O_NOFOLLOW = getattr(real_os, "O_NOFOLLOW", 0)
+            O_NONBLOCK = getattr(real_os, "O_NONBLOCK", 0)
+            O_CLOEXEC = getattr(real_os, "O_CLOEXEC", 0)
+            O_BINARY = fake_o_binary
+
+            def __getattr__(self, name: str):
+                if name == "O_DIRECTORY":
+                    raise AttributeError(name)
+                return getattr(real_os, name)
+
+            def open(self, path, flags, *args, **kwargs):
+                recorded_flags.append(flags)
+                return real_open(path, flags & ~fake_o_binary, *args, **kwargs)
+
+        with mock.patch.object(sys.modules[__name__], "os", _FakeOs()):
+            assert _read_bounded_aya(aya_path) == aya_bytes
+        assert recorded_flags and (recorded_flags[0] & fake_o_binary) == fake_o_binary
+
+        # Symlinked ancestor and '..' traversal must fail closed on both paths.
+        sym_res = root / "sym_resources"
+        sym_res.symlink_to(res, target_is_directory=True)
+        for bad_path in (sym_res / "sample.aya", res / ".." / "resources" / "sample.aya"):
+            for fake in (False, True):
+                ctx = mock.patch.object(sys.modules[__name__], "os", _FakeOs()) if fake else None
+                try:
+                    if ctx is not None:
+                        ctx.__enter__()
+                    try:
+                        _read_bounded_aya(bad_path)
+                    except (ValueError, OSError):
+                        pass
+                    else:
+                        raise AssertionError(f"expected refusal for {bad_path} (fallback={fake})")
+                finally:
+                    if ctx is not None:
+                        ctx.__exit__(None, None, None)
+
+        # File exceeding MAX_SOURCE must be refused.
+        with mock.patch.object(sys.modules[__name__], "MAX_SOURCE", 4):
+            try:
+                _read_bounded_aya(aya_path)
+            except ValueError as err:
+                assert "source limit" in str(err)
+            else:
+                raise AssertionError("expected MAX_SOURCE refusal")
+
+    print("aya_corpus_chunk_inventory self-test: PASS")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--resources", required=True, type=_nonempty_path)
+    ap.add_argument("--resources", type=_nonempty_path)
     ap.add_argument("--json", type=_nonempty_path)
-    args = ap.parse_args()
+    ap.add_argument("--self-test", action="store_true", help="Run built-in reader and framing checks without game assets")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if args.resources is None:
+        ap.error("--resources is required")
 
     if _has_traversal_or_reparse(args.resources):
         raise SystemExit(f"resources directory does not exist or is not a regular directory: {args.resources}")

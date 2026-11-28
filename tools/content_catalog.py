@@ -1141,8 +1141,11 @@ def ogg_metadata(data: bytes) -> dict:
             if not (flags & 2):
                 raise ValueError("first Ogg page lacks beginning-of-stream flag")
             serial = page_serial
-        elif flags & 2:
-            raise ValueError("beginning-of-stream flag after first Ogg page")
+        else:
+            if last_flags & 4:
+                raise ValueError("end-of-stream flag before the last Ogg page")
+            if flags & 2:
+                raise ValueError("beginning-of-stream flag after first Ogg page")
         if page_serial != serial:
             raise ValueError("Ogg page belongs to another logical stream")
         if sequence != expected_sequence:
@@ -1205,10 +1208,11 @@ def catalog_audio(game: Path, files: list[dict]) -> list[dict]:
             meta["languageLane"] = lang.group("lang").casefold() if lang and family == "ogg-voice" else None
             rec["audio"] = meta
             rec["provenance"]["loader"] = L_MUSIC if family == "ogg-music" else L_VOICE + "; " + L_OGG_READ
-            rec["upscale"] = {"sourceSampleRate": meta.get("sampleRate"), "channels": meta.get("channels"),
-                              "compressed": True, "suggestedTreatment": [
-                                  "lossy Vorbis source: restore from the decoded PCM; keep length and timing exact"],
-                              "treatmentBasis": "rule-derived from codec; no listening review"}
+            if meta["status"] == "parsed":
+                rec["upscale"] = {"sourceSampleRate": meta.get("sampleRate"), "channels": meta.get("channels"),
+                                  "compressed": True, "suggestedTreatment": [
+                                      "lossy Vorbis source: restore from the decoded PCM; keep length and timing exact"],
+                                  "treatmentBasis": "rule-derived from codec; no listening review"}
             records.append(rec)
         elif family == "xap-sample-bank":
             data = read_install_file(game / rel)
@@ -1277,10 +1281,11 @@ def catalog_video(game: Path, files: list[dict]) -> list[dict]:
                 [evidence("loader-code", L_BRIEFING, "opens data\\video\\Briefings\\PC_%03d_exact.vid, else "
                           "PC_%03d.vid, else PC_%03d_25.vid for the briefing level (some campaign levels map to "
                           "a shared briefing level in that function's switch)")], targetKind="logical-level"))
-        rec["upscale"] = {"sourceResolution": [meta.get("width"), meta.get("height")], "fps": meta.get("fps"),
-                          "compressed": True, "suggestedTreatment": [
-                              "Bink 1 source: decode frames, upscale temporally-consistently, keep frame count"],
-                          "treatmentBasis": "rule-derived from codec; no viewing review"}
+        if meta["status"] == "parsed":
+            rec["upscale"] = {"sourceResolution": [meta.get("width"), meta.get("height")], "fps": meta.get("fps"),
+                              "compressed": True, "suggestedTreatment": [
+                                  "Bink 1 source: decode frames, upscale temporally-consistently, keep frame count"],
+                              "treatmentBasis": "rule-derived from codec; no viewing review"}
         records.append(rec)
     return records
 

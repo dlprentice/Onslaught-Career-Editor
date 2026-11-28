@@ -1978,6 +1978,11 @@ class BoundaryTests(unittest.TestCase):
             ("corrupt setup header", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), b"\x05vorbis\x00\x00\x00"])),
             ("trailing byte after setup framing bit", media_fixtures.page(6, 100, 0, [ident, media_fixtures.comment(), media_fixtures.setup_header() + b"\x00"])),
             ("invalid block sizes", media_fixtures.page(6, 100, 0, [media_fixtures.identification(blocks=0x67), media_fixtures.comment(), media_fixtures.setup_header()])),
+            ("all pages granule -1", media_fixtures.page(2, -1, 0, [ident])
+             + media_fixtures.page(0, -1, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+             + media_fixtures.page(4, -1, 2, [b"\x01" * 8])),
+            ("non-final EOS flag", media_fixtures.page(2 | 4, 0, 0, [ident])
+             + media_fixtures.page(4, 2205, 1, [media_fixtures.comment(), media_fixtures.setup_header()])),
         ]
         for label, bad_ogg in bad_oggs:
             with self.subTest(ogg=label):
@@ -2011,9 +2016,23 @@ class BoundaryTests(unittest.TestCase):
             )
             (game / "data/sounds/english/MessageBox/eos_neg1.ogg").write_bytes(eos_neg_one)
             (game / "data/sounds/english/MessageBox/embedded_oggs.ogg").write_bytes(embedded_oggs)
+            # (c) Invalid Ogg streams (all granule=-1, non-final EOS) must agree as unparsed across files.jsonl,
+            # asset-metadata.jsonl, and gate.
+            all_neg_one = (
+                media_fixtures.page(2, -1, 0, [ident])
+                + media_fixtures.page(0, -1, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+                + media_fixtures.page(4, -1, 2, [b"\x01" * 8])
+            )
+            non_final_eos = (
+                media_fixtures.page(2 | 4, 0, 0, [ident])
+                + media_fixtures.page(4, 2205, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+            )
+            (game / "data/sounds/english/MessageBox/all_neg1.ogg").write_bytes(all_neg_one)
+            (game / "data/sounds/english/MessageBox/non_final_eos.ogg").write_bytes(non_final_eos)
 
             inventory = inv.build_inventory(game)
             by_id = {row["id"]: row for row in inventory["assets"]}
+            files_by_path = {row["path"].casefold(): row for row in inventory["files"]}
 
             # Rejected/unparsed Ogg and Bink rows must clear upscale notes alongside fields and details.
             hello = by_id["audio:data/sounds/english/messagebox/hello.ogg"]
@@ -2021,6 +2040,18 @@ class BoundaryTests(unittest.TestCase):
             self.assertIsNone(hello["channels"])
             self.assertIsNone(hello["sampleRate"])
             self.assertIsNone(hello["upscale"])
+
+            for bad_name in ("all_neg1", "non_final_eos"):
+                rel_path = f"data/sounds/english/messagebox/{bad_name}.ogg"
+                asset_id = f"audio:{rel_path}"
+                file_row = files_by_path[rel_path]
+                self.assertNotIn("decoder", file_row["facts"], bad_name)
+                self.assertTrue(file_row["problems"], bad_name)
+                bad_row = by_id[asset_id]
+                self.assertEqual(bad_row["details"]["audioStatus"], "unparsed", bad_name)
+                self.assertIsNone(bad_row["channels"], bad_name)
+                self.assertIsNone(bad_row["sampleRate"], bad_name)
+                self.assertIsNone(bad_row["upscale"], bad_name)
 
             briefing = by_id["video:data/video/briefings/pc_100_exact.vid"]
             self.assertEqual(briefing["details"]["videoStatus"], "unparsed")

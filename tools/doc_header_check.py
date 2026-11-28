@@ -234,51 +234,16 @@ def parse(rel: str, text: str) -> Doc:
     return doc
 
 
-_FENCE_OPEN_RE = re.compile(r"^(?P<bq>(?: {0,3}> ?)*) {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+try:
+    from tools import md_link_check as _md_parser
+except ImportError:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    import md_link_check as _md_parser
 
 
-def strip_fences(text: str) -> str:
-    out: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    bq_depth = 0
-    for raw_line in text.splitlines(keepends=True):
-        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
-        line = raw_line[:-len(nl)] if nl else raw_line
-        if in_fence:
-            rest = line
-            matched_bq = True
-            for _ in range(bq_depth):
-                m = re.match(r"^ {0,3}> ?", rest)
-                if not m:
-                    matched_bq = False
-                    break
-                rest = rest[m.end():]
-            if not matched_bq:
-                in_fence = False
-                bq_depth = 0
-            else:
-                close_m = _FENCE_CLOSE_RE.match(rest)
-                if close_m and close_m.group("fence")[0] == fence_char and len(close_m.group("fence")) >= fence_len:
-                    in_fence = False
-                    bq_depth = 0
-                out.append(nl)
-                continue
-        open_m = _FENCE_OPEN_RE.match(line)
-        if open_m:
-            fence = open_m.group("fence")
-            info = open_m.group("info")
-            if fence[0] != "`" or "`" not in info:
-                in_fence = True
-                fence_char = fence[0]
-                fence_len = len(fence)
-                bq_depth = open_m.group("bq").count(">")
-                out.append(nl)
-                continue
-        out.append(raw_line)
-    return "".join(out)
+strip_fences = _md_parser.strip_fenced_code
 
 
 def makes_byte_claim(text: str) -> bool:
@@ -1203,6 +1168,16 @@ def _self_test() -> int:
                 finding_no_specimen,
                 "The dispatch at `0x004DD6B0` has one caller.",
                 "````md\n```\n0x004DD6B0\n```\n````\n\n~~~\n0x004DD6B0\n~~~",
+            ).replace("`0x004DD6B0`", "the dispatch"),
+            [],
+        ),
+        (
+            "addresses inside list-nested fences do not trigger Specimen requirement",
+            "reverse-engineering/x-2026-07-28.md",
+            _mutate(
+                finding_no_specimen,
+                "The dispatch at `0x004DD6B0` has one caller.",
+                "- ```\n  0x004DD6B0\n  ```\n\n10. > ```\n    > 0x004DD6B0\n    > ```",
             ).replace("`0x004DD6B0`", "the dispatch"),
             [],
         ),

@@ -338,8 +338,11 @@ def walk_ogg(data: bytes) -> Walk:
             if not flags & 2:
                 raise FormatError("first page lacks the beginning-of-stream flag")
             serial = page_serial
-        elif flags & 2:
-            raise FormatError("beginning-of-stream flag after the first page")
+        else:
+            if last_flags & 4:
+                raise FormatError("end-of-stream flag before the last page")
+            if flags & 2:
+                raise FormatError("beginning-of-stream flag after the first page")
         if page_serial != serial:
             raise FormatError("page belongs to another logical stream")
         if sequence != expected_sequence:
@@ -394,9 +397,13 @@ def walk_ogg(data: bytes) -> Walk:
     small, large = identification[28] & 15, identification[28] >> 4  # the block sizes' powers of two
     if not 6 <= small <= large <= 13:  # 64 to 8192, the first not above the second
         raise FormatError("Vorbis block sizes out of range")
+    comment_facts = read_vorbis_comment(comment)
+    setup_facts = read_vorbis_setup(setup, channels)
+    if granule is None:
+        raise FormatError("no Ogg page holds a non-negative granule position")
     walk.facts = {"pages": pages, "packets": packets, "audioPackets": packets - 3, "channels": channels,
                   "sampleRate": rate, "samples": granule, "blockSizes": [1 << small, 1 << large],
-                  **read_vorbis_comment(comment), **read_vorbis_setup(setup, channels)}
+                  **comment_facts, **setup_facts}
     return walk
 
 

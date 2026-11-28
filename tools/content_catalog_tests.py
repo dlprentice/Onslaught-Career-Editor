@@ -2704,6 +2704,59 @@ class FullAuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(catalog.ogg_metadata(embedded_oggs)["samples"], 2205)
         self.assertEqual(catalog.ogg_metadata(embedded_oggs)["seconds"], 0.1)
+        # Non-final EOS flag and all-(-1) granule streams must be refused.
+        non_final_eos = (
+            media_fixtures.page(2 | 4, 0, 0, [ident])
+            + media_fixtures.page(4, 2205, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+        )
+        with self.assertRaises(ValueError):
+            catalog.ogg_metadata(non_final_eos)
+        all_neg_one = (
+            media_fixtures.page(2, -1, 0, [ident])
+            + media_fixtures.page(0, -1, 1, [media_fixtures.comment(), media_fixtures.setup_header()])
+            + media_fixtures.page(4, -1, 2, [b"\x01" * 8])
+        )
+        with self.assertRaises(ValueError):
+            catalog.ogg_metadata(all_neg_one)
+        # Unparsed audio and video files must leave rec['upscale'] as None (no fabricated codec advice).
+        with tempfile.TemporaryDirectory() as media_tmp:
+            mgame = Path(media_tmp)
+            (mgame / "data/sounds/english").mkdir(parents=True)
+            (mgame / "data/video").mkdir(parents=True)
+            (mgame / "data/sounds/english/bad.ogg").write_bytes(b"not ogg")
+            (mgame / "data/sounds/english/good.ogg").write_bytes(eos_neg_one)
+            (mgame / "data/video/bad.vid").write_bytes(b"not bink")
+            (mgame / "data/video/good.vid").write_bytes(
+                b"BIKi" + struct.pack("<10I", 44, 25, 4, 0, 320, 240, 25, 1, 0, 0)
+            )
+            audio_recs = {
+                r["id"]: r
+                for r in catalog.catalog_audio(
+                    mgame,
+                    [
+                        {"path": "data/sounds/english/bad.ogg", "family": "ogg-voice"},
+                        {"path": "data/sounds/english/good.ogg", "family": "ogg-voice"},
+                    ],
+                )
+            }
+            self.assertEqual(audio_recs["audio:data/sounds/english/bad.ogg"]["audio"]["status"], "unparsed")
+            self.assertIsNone(audio_recs["audio:data/sounds/english/bad.ogg"]["upscale"])
+            self.assertEqual(audio_recs["audio:data/sounds/english/good.ogg"]["audio"]["status"], "parsed")
+            self.assertIsNotNone(audio_recs["audio:data/sounds/english/good.ogg"]["upscale"])
+            video_recs = {
+                r["id"]: r
+                for r in catalog.catalog_video(
+                    mgame,
+                    [
+                        {"path": "data/video/bad.vid", "family": "bink-video"},
+                        {"path": "data/video/good.vid", "family": "bink-video"},
+                    ],
+                )
+            }
+            self.assertEqual(video_recs["video:data/video/bad.vid"]["video"]["status"], "unparsed")
+            self.assertIsNone(video_recs["video:data/video/bad.vid"]["upscale"])
+            self.assertEqual(video_recs["video:data/video/good.vid"]["video"]["status"], "parsed")
+            self.assertIsNotNone(video_recs["video:data/video/good.vid"]["upscale"])
         nan_tex = bytearray(text_record("meshtex\\nan.tga")[8:])
         struct.pack_into("<f", nan_tex, catalog.TEXT_CORE + 0x84, float("nan"))
         parsed = catalog.parse_text_record(bytes(nan_tex))
