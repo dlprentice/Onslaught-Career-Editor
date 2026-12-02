@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -177,6 +178,20 @@ class ScriptInspectionTests(unittest.TestCase):
                 ms.Limits(**kwargs)
 
 
+def _wait_for_ctime_tick(anchor_dir: Path, before_ctime_ns: int) -> None:
+    """Wait until the filesystem coarse clock advances past before_ctime_ns (e.g. Linux 6.12 tmpfs)."""
+    probe = anchor_dir / f".ctime-tick-probe-{os.getpid()}"
+    deadline = time.monotonic() + 2.0
+    try:
+        while time.monotonic() < deadline:
+            probe.write_bytes(b"1")
+            if probe.stat().st_ctime_ns != before_ctime_ns:
+                break
+            time.sleep(0.005)
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 class HeldSourceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -211,6 +226,7 @@ class HeldSourceTests(unittest.TestCase):
         before = self.path.stat()
         def change(*args, **kwargs):
             result = original(*args, **kwargs)
+            _wait_for_ctime_tick(self.path.parent, before.st_ctime_ns)
             self.path.write_bytes(self.raw[:-1] + b"X")
             os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
             return result

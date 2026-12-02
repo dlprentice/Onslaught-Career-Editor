@@ -14,6 +14,7 @@ import os
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -1546,6 +1547,20 @@ class TablesCatalogueTests(unittest.TestCase):
         self.assertIn("CBattleEngineData::Load", survey["battle-engine-config-dat"]["loader"])
 
 
+def _wait_for_ctime_tick(anchor_dir: Path, before_ctime_ns: int) -> None:
+    """Wait until the filesystem coarse clock advances past before_ctime_ns (e.g. Linux 6.12 tmpfs)."""
+    probe = anchor_dir / f".ctime-tick-probe-{os.getpid()}"
+    deadline = time.monotonic() + 2.0
+    try:
+        while time.monotonic() < deadline:
+            probe.write_bytes(b"1")
+            if probe.stat().st_ctime_ns != before_ctime_ns:
+                break
+            time.sleep(0.005)
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 class BoundaryTests(unittest.TestCase):
     def test_self_test_passes(self) -> None:
         self.assertEqual(catalog.run_self_test(), 0)
@@ -2005,6 +2020,7 @@ class BoundaryTests(unittest.TestCase):
             actual_read = os.read
             def change(fd: int, n: int) -> bytes:
                 data = actual_read(fd, n)
+                _wait_for_ctime_tick(path.parent, original.st_ctime_ns)
                 path.write_bytes(b"after!")
                 os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
                 return data

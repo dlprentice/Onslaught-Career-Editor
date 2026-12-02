@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from unittest import mock
@@ -232,6 +233,20 @@ class MeshProjectionTests(unittest.TestCase):
         self.assertEqual(1, len(model["parts"]))
 
 
+def _wait_for_ctime_tick(anchor_dir: Path, before_ctime_ns: int) -> None:
+    """Wait until the filesystem coarse clock advances past before_ctime_ns (e.g. Linux 6.12 tmpfs)."""
+    probe = anchor_dir / f".ctime-tick-probe-{os.getpid()}"
+    deadline = time.monotonic() + 2.0
+    try:
+        while time.monotonic() < deadline:
+            probe.write_bytes(b"1")
+            if probe.stat().st_ctime_ns != before_ctime_ns:
+                break
+            time.sleep(0.005)
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 class BoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
         local = catalog.ROOT / "local-data"
@@ -424,6 +439,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             data = real_read(fd, count)
             if data and not changed:
                 changed = True
+                _wait_for_ctime_tick(self.source.parent, before.st_ctime_ns)
                 with self.source.open("r+b") as handle:
                     handle.seek(-1, os.SEEK_END)
                     byte = handle.read(1)

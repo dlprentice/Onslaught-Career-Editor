@@ -6,6 +6,7 @@ import hashlib
 import os
 import struct
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -202,6 +203,20 @@ class TextureMetadataTests(unittest.TestCase):
             census.texture_metadata(dds(4, 4), envelope="auto")
 
 
+def _wait_for_ctime_tick(anchor_dir: Path, before_ctime_ns: int) -> None:
+    """Wait until the filesystem coarse clock advances past before_ctime_ns (e.g. Linux 6.12 tmpfs)."""
+    probe = anchor_dir / f".ctime-tick-probe-{os.getpid()}"
+    deadline = time.monotonic() + 2.0
+    try:
+        while time.monotonic() < deadline:
+            probe.write_bytes(b"1")
+            if probe.stat().st_ctime_ns != before_ctime_ns:
+                break
+            time.sleep(0.005)
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 class TextureMetadataFileTests(unittest.TestCase):
     def test_same_named_sources_keep_distinct_variants_and_unicode_paths(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -252,6 +267,7 @@ class TextureMetadataFileTests(unittest.TestCase):
                 value = real_read(fd, size)
                 if not changed:
                     changed = True
+                    _wait_for_ctime_tick(path.parent, before.st_ctime_ns)
                     path.write_bytes(original[:-1] + b"\x01")
                     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
                 return value
