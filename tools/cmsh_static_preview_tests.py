@@ -1526,6 +1526,36 @@ class CmshStaticPreviewTests(unittest.TestCase):
             with self.assertRaisesRegex(preview.CmshProfileError, "output session must be empty"):
                 preview.publish_anonymous_previews(checkout, input_root, output_root)
 
+    def test_nested_symlinks_inside_local_lab_remain_strictly_rejected(self) -> None:
+        checkout = Path(__file__).resolve().parents[1]
+        input_parent = checkout / "local-lab" / "rebuild-godot" / "input"
+        output_parent = checkout / "local-lab" / "rebuild-godot" / "generated"
+        input_parent.mkdir(parents=True, exist_ok=True)
+        output_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=input_parent) as input_temp, tempfile.TemporaryDirectory(dir=output_parent) as output_temp:
+            input_root = Path(input_temp)
+            output_root = Path(output_temp)
+            real_sub = input_root / "real-sub"
+            real_sub.mkdir()
+            (real_sub / "a.aya").write_bytes(build_fixture_aya())
+            linked_input = input_root / "linked-sub"
+            linked_input.symlink_to(real_sub, target_is_directory=True)
+            with self.assertRaisesRegex(preview.CmshProfileError, "reparse component"):
+                preview.publish_anonymous_previews(checkout, linked_input, output_root / "out1")
+
+            real_out = output_root / "real-out"
+            real_out.mkdir()
+            linked_out = output_root / "linked-out"
+            linked_out.symlink_to(real_out, target_is_directory=True)
+            with self.assertRaisesRegex(preview.CmshProfileError, "reparse component"):
+                preview.publish_anonymous_previews(checkout, real_sub, linked_out / "session")
+
+            file_dir = input_root / "file-link-case"
+            file_dir.mkdir()
+            (file_dir / "linked.aya").symlink_to(real_sub / "a.aya")
+            with self.assertRaisesRegex(preview.CmshProfileError, "candidate file"):
+                preview.publish_anonymous_previews(checkout, file_dir, output_root / "out2")
+
     def test_local_publication_records_only_aggregate_path_free_rejections(self) -> None:
         checkout = Path(__file__).resolve().parents[1]
         input_parent = checkout / "local-lab" / "rebuild-godot" / "input"
@@ -1734,12 +1764,13 @@ class CmshStaticPreviewTests(unittest.TestCase):
             target = input_root / "b.aya"
             target.write_bytes(fixture)
             original_lstat = preview.os.lstat
+            target_real = target.resolve()
             target_calls = 0
 
             def changed_link_count(path: object, *args: object, **kwargs: object) -> object:
                 nonlocal target_calls
                 result = original_lstat(path, *args, **kwargs)
-                if Path(path) == target:
+                if Path(path) in (target, target_real):
                     target_calls += 1
                     if target_calls >= 4:
                         return SimpleNamespace(

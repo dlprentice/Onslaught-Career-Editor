@@ -168,11 +168,10 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _is_regular_directory_chain(path: Path) -> bool:
-    raw = Path(path)
-    if ".." in raw.parts:
-        return False
-    abs_path = Path(os.path.abspath(raw))
+_REPO_LOCAL_LAB = Path(__file__).resolve().parents[1] / "local-lab"
+
+
+def _is_strict_regular_directory_chain(abs_path: Path) -> bool:
     current = Path(abs_path.anchor)
     try:
         root_info = os.lstat(current)
@@ -193,11 +192,46 @@ def _is_regular_directory_chain(path: Path) -> bool:
     return True
 
 
+def _resolve_top_level_local_lab(path: Path) -> Path | None:
+    """Allowlist only the top-level repository local-lab symlink; nested symlinks remain rejected."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        return None
+    abs_path = Path(os.path.abspath(raw))
+    lab = Path(os.path.abspath(_REPO_LOCAL_LAB))
+    try:
+        rel = abs_path.relative_to(lab)
+    except ValueError:
+        return abs_path
+    try:
+        lab_info = os.lstat(lab)
+    except OSError:
+        return abs_path
+    if stat.S_ISLNK(lab_info.st_mode) or bool(getattr(lab_info, "st_file_attributes", 0) & 0x400):
+        if not _is_strict_regular_directory_chain(lab.parent):
+            return None
+        real_lab = Path(os.path.realpath(lab))
+        if not _is_strict_regular_directory_chain(real_lab):
+            return None
+        return real_lab / rel
+    return abs_path
+
+
+def _is_regular_directory_chain(path: Path) -> bool:
+    resolved = _resolve_top_level_local_lab(path)
+    if resolved is None:
+        return False
+    return _is_strict_regular_directory_chain(resolved)
+
+
 def _open_regular_nofollow(path: Path, rel: str) -> int:
     raw = Path(path)
     if ".." in raw.parts:
         raise BuildError(f"{rel}: parent directory traversal is not allowed")
-    abs_path = Path(os.path.abspath(raw))
+    resolved = _resolve_top_level_local_lab(raw)
+    if resolved is None:
+        raise BuildError(f"{rel}: symlink or reparse component is not allowed")
+    abs_path = resolved
     parts = abs_path.parts
     if len(parts) < 2:
         raise BuildError(f"{rel}: not a regular file")
@@ -256,7 +290,8 @@ class Install:
         self._cache: dict[str, bytes] = {}
 
     def find(self, rel: str) -> Path | None:
-        if not _is_regular_directory_chain(self.root):
+        resolved_root = _resolve_top_level_local_lab(self.root)
+        if resolved_root is None or not _is_strict_regular_directory_chain(resolved_root):
             return None
         if "\\" in rel:
             return None
@@ -264,7 +299,7 @@ class Install:
         if not parts or any(part in ("", ".", "..") for part in parts):
             return None
         try:
-            return discovery.resolve_path(self.root, rel)
+            return discovery.resolve_path(resolved_root, rel)
         except discovery.DiscoveryError as error:
             raise BuildError(str(error)) from error
 

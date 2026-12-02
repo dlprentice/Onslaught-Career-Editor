@@ -2155,11 +2155,48 @@ def _absolute_lexical(path: Path) -> Path:
     return Path(os.path.abspath(raw))
 
 
-def _validate_no_reparse_descendant(path: Path, root: Path, trusted_checkout: Path, *, must_exist: bool) -> None:
+def _resolve_trusted_local_lab(trusted_checkout: Path) -> Path | None:
+    """Allowlist only the top-level repository local-lab symlink when it targets a real directory chain."""
+    local_lab = trusted_checkout / "local-lab"
+    if not os.path.lexists(local_lab) or not _has_reparse_point(local_lab):
+        return None
+    target = Path(os.path.realpath(local_lab))
+    current = Path(target.anchor)
+    try:
+        if not stat.S_ISDIR(os.lstat(current).st_mode):
+            raise CmshProfileError("invalid framing", 0, "reparse component")
+        for component in target.parts[1:]:
+            current /= component
+            info = os.lstat(current)
+            if _has_reparse_point(current) or not stat.S_ISDIR(info.st_mode):
+                raise CmshProfileError("invalid framing", 0, "reparse component")
+    except OSError as error:
+        raise CmshProfileError("invalid framing", 0, "reparse component") from error
+    return target
+
+
+def _rebase_top_level_local_lab(path: Path, trusted_checkout: Path, real_local_lab: Path | None) -> Path:
+    local_lab = trusted_checkout / "local-lab"
+    if real_local_lab is not None and _within(path, local_lab):
+        return real_local_lab / path.relative_to(local_lab)
+    return path
+
+
+def _validate_no_reparse_descendant(
+    path: Path,
+    root: Path,
+    trusted_checkout: Path,
+    *,
+    must_exist: bool,
+    real_local_lab: Path | None = None,
+) -> None:
     if not _within(path, root):
         raise CmshProfileError("invalid framing", 0, "local path confinement")
     current = trusted_checkout
-    for component in path.relative_to(trusted_checkout).parts:
+    for index, component in enumerate(path.relative_to(trusted_checkout).parts):
+        if index == 0 and component == "local-lab" and real_local_lab is not None:
+            current = real_local_lab
+            continue
         current /= component
         if os.path.lexists(current) and _has_reparse_point(current):
             raise CmshProfileError("invalid framing", 0, "reparse component")
@@ -2249,8 +2286,15 @@ def publish_anonymous_previews(
         input_root = next((root for root in allowed_inputs if _within(input_directory, root)), None)
         if input_root is None:
             raise CmshProfileError("invalid framing", 0, "input root")
-        _validate_no_reparse_descendant(input_directory, input_root, checkout, must_exist=True)
-        _validate_no_reparse_descendant(output_directory, allowed_output, checkout, must_exist=False)
+        real_local_lab = _resolve_trusted_local_lab(checkout)
+        _validate_no_reparse_descendant(
+            input_directory, input_root, checkout, must_exist=True, real_local_lab=real_local_lab
+        )
+        _validate_no_reparse_descendant(
+            output_directory, allowed_output, checkout, must_exist=False, real_local_lab=real_local_lab
+        )
+        real_input_directory = _rebase_top_level_local_lab(input_directory, checkout, real_local_lab)
+        real_output_directory = _rebase_top_level_local_lab(output_directory, checkout, real_local_lab)
         if not input_directory.is_dir():
             raise CmshProfileError("invalid framing", 0, "input directory")
         if output_directory.exists() and any(output_directory.iterdir()):
@@ -2284,10 +2328,11 @@ def publish_anonymous_previews(
     matches = failures = 0
     categories: Counter[str] = Counter()
     published: list[Path] = []
+    real_candidates = [_rebase_top_level_local_lab(source, checkout, real_local_lab) for source in candidates]
     try:
-        with SecuredOutputRoot(output_directory, protected_sources=[input_directory, *candidates]) as secured:
+        with SecuredOutputRoot(real_output_directory, protected_sources=[real_input_directory, *real_candidates]) as secured:
             try:
-                for ordinal, source in enumerate(candidates, 1):
+                for ordinal, (source, real_source) in enumerate(zip(candidates, real_candidates), 1):
                     metadata = os.lstat(source)
                     if _has_reparse_point(source) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                         raise CmshProfileError("invalid framing", 0, "held candidate file")
@@ -2299,7 +2344,7 @@ def publish_anonymous_previews(
                         or metadata.st_mtime_ns != pre.st_mtime_ns
                     ):
                         raise CmshProfileError("invalid framing", 0, "candidate changed during bounded read")
-                    data = _read_candidate_bounded_nofollow(source, metadata)
+                    data = _read_candidate_bounded_nofollow(real_source, metadata)
                     anonymous = f"candidate-{ordinal:04d}"
                     try:
                         obj = convert_aya_bytes(
@@ -2312,9 +2357,9 @@ def publish_anonymous_previews(
                         failures += 1
                         categories[error.category] += 1
                         continue
-                    with secured.atomic_binary_writer(output_directory / f"{anonymous}.obj") as writer:
+                    with secured.atomic_binary_writer(real_output_directory / f"{anonymous}.obj") as writer:
                         writer.write(obj)
-                    published.append(output_directory / f"{anonymous}.obj")
+                    published.append(real_output_directory / f"{anonymous}.obj")
                     matches += 1
                 summary = {
                     "schemaVersion": "onslaught-cmsh-static-preview-summary.v0",
@@ -2322,7 +2367,7 @@ def publish_anonymous_previews(
                     "rejected": failures,
                     "categories": dict(sorted(categories.items())),
                 }
-                with secured.atomic_text_writer(output_directory / "summary.json") as writer:
+                with secured.atomic_text_writer(real_output_directory / "summary.json") as writer:
                     json.dump(summary, writer, sort_keys=True, separators=(",", ":"))
                     writer.write("\n")
             except (CmshProfileError, OSError, UnsafeGeneratedOutputError):

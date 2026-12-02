@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 from pathlib import Path
 from unittest.mock import patch
@@ -759,6 +760,33 @@ class BuildTests(FolderTest):
         (self.game / "data/folder.dat").mkdir()
         with self.assertRaises(lvl.BuildError):
             install.read("data/folder.dat", 1 << 20)
+
+    def test_top_level_local_lab_symlink_allowed_while_nested_symlinks_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as external:
+            ext = Path(external)
+            real_lab = ext / "real-lab"
+            real_game = real_lab / "safe-game"
+            (real_game / "data").mkdir(parents=True)
+            payload = (self.game / "data/worldheaders.dat").read_bytes()
+            (real_game / "data/worldheaders.dat").write_bytes(payload)
+            (real_game / "data/nested-link.dat").symlink_to(real_game / "data/worldheaders.dat")
+            nested_dir = real_lab / "nested-game-link"
+            nested_dir.symlink_to(real_game, target_is_directory=True)
+
+            fake_repo = ext / "repo"
+            fake_repo.mkdir()
+            fake_lab = fake_repo / "local-lab"
+            fake_lab.symlink_to(real_lab, target_is_directory=True)
+
+            with unittest.mock.patch.object(lvl, "_REPO_LOCAL_LAB", fake_lab):
+                via_lab = lvl.Install(fake_lab / "safe-game")
+                self.assertEqual(payload, via_lab.read("data/worldheaders.dat", 1 << 20))
+                with self.assertRaisesRegex(lvl.BuildError, "symlink"):
+                    via_lab.read("data/nested-link.dat", 1 << 20)
+                via_nested = lvl.Install(fake_lab / "nested-game-link")
+                self.assertIsNone(via_nested.find("data/worldheaders.dat"))
+                with self.assertRaises(lvl.BuildError):
+                    via_nested.read("data/worldheaders.dat", 1 << 20)
 
 
 class RecipeConstantsTests(unittest.TestCase):
