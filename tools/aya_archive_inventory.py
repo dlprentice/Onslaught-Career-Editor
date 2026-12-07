@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Iterable
 
 import fnmatch
+import aya_inflate
 import install_discovery as discovery
 from safe_generated_output import SecuredOutputRoot, UnsafeGeneratedOutputError
 
@@ -1037,50 +1038,16 @@ def read_held_archive(path: Path) -> bytes:
 
 
 def _inflate_aya_bytes_with_count(source: bytes) -> tuple[bytes, int]:
-    if len(source) > MAX_COMPRESSED_BYTES:
-        raise ArchiveObservationError("compressed_limit")
-    if not source:
-        raise ArchiveObservationError("empty_archive")
-
-    out = bytearray()
-    index = 0
-    member_count = 0
-
-    while index < len(source):
-        if member_count >= MAX_MEMBERS:
-            raise ArchiveObservationError("member_count_limit")
-        if index + 4 > len(source):
-            raise ArchiveObservationError("truncated_member_header")
-
-        size = _u32(source, index)
-        index += 4
-        if size == 0:
-            raise ArchiveObservationError("invalid_member_length")
-        if size > MAX_MEMBER_COMPRESSED_BYTES:
-            raise ArchiveObservationError("member_length_limit")
-        end = index + size
-
-        if end > len(source):
-            raise ArchiveObservationError("member_overrun")
-
-        decoder = zlib.decompressobj()
-        remaining = MAX_INFLATED_BYTES - len(out)
-        try:
-            inflated = decoder.decompress(source[index:end], remaining + 1)
-        except zlib.error as error:
-            raise ArchiveObservationError("zlib_member") from error
-        if len(inflated) > remaining or decoder.unconsumed_tail:
-            raise ArchiveObservationError("inflate_limit")
-        if not decoder.eof:
-            raise ArchiveObservationError("incomplete_zlib_member")
-        if decoder.unused_data:
-            raise ArchiveObservationError("trailing_zlib_data")
-
-        out.extend(inflated)
-        index = end
-        member_count += 1
-
-    return bytes(out), member_count
+    try:
+        return aya_inflate.inflate_aya_with_count(
+            source,
+            max_compressed_bytes=MAX_COMPRESSED_BYTES,
+            max_inflated_bytes=MAX_INFLATED_BYTES,
+            max_members=MAX_MEMBERS,
+            max_member_compressed_bytes=MAX_MEMBER_COMPRESSED_BYTES,
+        )
+    except aya_inflate.AyaInflateError as error:
+        raise ArchiveObservationError(error.code) from error
 
 
 def inflate_aya_bytes(source: bytes) -> bytes:

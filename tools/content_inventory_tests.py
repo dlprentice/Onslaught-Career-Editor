@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import cmsh_animation_usage_census_tests as mesh_fixtures
-import content_catalog_tests as catalog_fixtures
+import catalog_test_fixtures as catalog_fixtures
 import content_inventory as inv
 import content_inventory_gate as gate
 import game_tables_decode_tests as tables

@@ -44,7 +44,7 @@ import os
 import re
 import struct
 import sys
-import zlib
+import aya_inflate
 from pathlib import Path
 from typing import Callable
 
@@ -208,46 +208,45 @@ def path_problem(path: str) -> str | None:
 def check_packed(data: bytes, *, texture: bool = False, unpack: bool = False) -> tuple[str | None, bytes | None]:
     """The loader's CheckPacked on a packed .aya file: (None, the unpacked bytes if unpack is set) when the game's block reader
     (CDXMemBuffer::ReadBlock) can read it, else (why not, None). A texture must also unpack to a DDS image the game can load."""
-    size = len(data)
-    pos = total = blocks = 0
+    total = 0
     short_seen = False
     head = bytearray()
     kept = bytearray() if unpack else None
-    while pos < size:
-        if size - pos < 4:
+    try:
+        for block in aya_inflate.iter_aya_members(
+            data,
+            max_compressed_bytes=MAX_FILE_BYTES,
+            max_inflated_bytes=MAX_FILE_BYTES,
+            max_member_compressed_bytes=PACK_BUFFER,
+            max_member_inflated_bytes=PACK_BUFFER,
+        ):
+            if short_seen:
+                return "a packed block under 1 MiB before the last block", None
+            if len(block) > PACK_BLOCK:
+                return "a packed block that unpacks to more than 1 MiB", None
+            if len(block) < PACK_BLOCK:
+                short_seen = True
+            if len(head) < 128:
+                head += block[:128 - len(head)]
+            total += len(block)
+            if kept is not None:
+                if total > MAX_ARCHIVE_UNPACKED_BYTES:
+                    return "an added level archive that unpacks to more than 32 MiB", None
+                kept += block
+    except aya_inflate.AyaInflateError as error:
+        if error.code == "empty_archive":
+            return "an empty packed file", None
+        if error.code == "truncated_member_header":
             return "a packed file with a cut block header", None
-        packed = struct.unpack_from("<I", data, pos)[0]
-        pos += 4
-        if packed == 0 or packed > PACK_BUFFER:
+        if error.code in ("invalid_member_length", "member_length_limit"):
             return "a packed block larger than the game's block buffer", None
-        if size - pos < packed:
+        if error.code == "member_overrun":
             return "a packed file with a cut block", None
-        if short_seen:
-            return "a packed block under 1 MiB before the last block", None
-        decoder = zlib.decompressobj()
-        try:
-            block = decoder.decompress(data[pos:pos + packed], PACK_BUFFER + 1)
-        except zlib.error:
+        if error.code == "inflate_limit":
+            if total + PACK_BUFFER > MAX_FILE_BYTES:
+                return "a packed file that unpacks to more than 64 MiB", None
             return "a packed block that does not unpack", None
-        if len(block) > PACK_BUFFER or not decoder.eof or decoder.unused_data:
-            return "a packed block that does not unpack", None
-        if len(block) > PACK_BLOCK:
-            return "a packed block that unpacks to more than 1 MiB", None
-        if len(block) < PACK_BLOCK:
-            short_seen = True
-        if len(head) < 128:
-            head += block[:128 - len(head)]
-        total += len(block)
-        if kept is not None:
-            if total > MAX_ARCHIVE_UNPACKED_BYTES:
-                return "an added level archive that unpacks to more than 32 MiB", None
-            kept += block
-        pos += packed
-        blocks += 1
-        if total > MAX_FILE_BYTES:
-            return "a packed file that unpacks to more than 64 MiB", None
-    if not blocks:
-        return "an empty packed file", None
+        return "a packed block that does not unpack", None
     if texture:
         if total >= TEXTURE_SCRATCH:
             return "a texture that unpacks to 5 MiB or more (the game's texture buffer)", None

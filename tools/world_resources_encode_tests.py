@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import content_catalog_tests as fixtures
+import catalog_test_fixtures as fixtures
 import msl_gate
 import world_resources_decode as worlddec
 import world_resources_encode as enc
@@ -590,7 +590,7 @@ class StreamOutputTests(unittest.TestCase):
         tools_copy = self.root / "fresh-tools"
         tools_copy.mkdir()
         names = ("world_resources_encode.py", "world_resources_decode.py", "aya_archive_inventory.py",
-                 "install_discovery.py", "safe_generated_output.py")
+                 "install_discovery.py", "safe_generated_output.py", "aya_inflate.py")
         for name in names:
             shutil.copyfile(Path(enc.__file__).parent / name, tools_copy / name)
         env = os.environ.copy()

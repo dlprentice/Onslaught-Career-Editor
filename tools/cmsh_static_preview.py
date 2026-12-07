@@ -14,7 +14,7 @@ import stat
 import struct
 import sys
 from typing import Iterable
-import zlib
+import aya_inflate
 
 
 MAX_SOURCE = 64 * 1024 * 1024
@@ -521,39 +521,24 @@ class _Budget:
 
 
 def inflate_aya(source: bytes) -> bytes:
-    if len(source) > MAX_SOURCE:
-        raise CmshProfileError("limit exceeded", 0, "AYA source", space="archive")
-    position = 0
-    output = bytearray()
-    record = 0
-    while position < len(source):
-        header = position
-        if len(source) - position < 4:
-            raise CmshProfileError("truncation", header, "AYA record header", space="archive")
-        compressed_length = struct.unpack_from("<I", source, position)[0]
-        position += 4
-        if compressed_length == 0 or compressed_length > len(source) - position:
-            raise CmshProfileError("invalid framing", header, "AYA compressed length", space="archive")
-        compressed = source[position : position + compressed_length]
-        position += compressed_length
-        decoder = zlib.decompressobj()
-        try:
-            remaining = MAX_INFLATE - len(output)
-            inflated = decoder.decompress(compressed, remaining + 1)
-        except zlib.error as error:
-            raise CmshProfileError("invalid framing", header, f"AYA zlib member {record}", space="archive") from error
-        if len(inflated) > remaining or decoder.unconsumed_tail:
-            raise CmshProfileError("limit exceeded", header, "AYA inflate", space="archive")
-        if not decoder.eof or decoder.unused_data:
-            raise CmshProfileError("invalid framing", header, f"AYA zlib member {record}", space="archive")
-        inflated += decoder.flush()
-        if len(inflated) > remaining:
-            raise CmshProfileError("limit exceeded", header, "AYA inflate", space="archive")
-        output.extend(inflated)
-        record += 1
-    if record == 0:
-        raise CmshProfileError("invalid framing", 0, "empty AYA archive", space="archive")
-    return bytes(output)
+    try:
+        return aya_inflate.inflate_aya_bytes(
+            source,
+            max_compressed_bytes=MAX_SOURCE,
+            max_inflated_bytes=MAX_INFLATE,
+        )
+    except aya_inflate.AyaInflateError as error:
+        if error.code == "compressed_limit":
+            raise CmshProfileError("limit exceeded", 0, "AYA source", space="archive") from error
+        if error.code == "truncated_member_header":
+            raise CmshProfileError("truncation", error.offset, "AYA record header", space="archive") from error
+        if error.code in ("invalid_member_length", "member_length_limit", "member_overrun"):
+            raise CmshProfileError("invalid framing", error.offset, "AYA compressed length", space="archive") from error
+        if error.code == "inflate_limit":
+            raise CmshProfileError("limit exceeded", error.offset, "AYA inflate", space="archive") from error
+        if error.code == "empty_archive":
+            raise CmshProfileError("invalid framing", 0, "empty AYA archive", space="archive") from error
+        raise CmshProfileError("invalid framing", error.offset, f"AYA zlib member {error.member_index}", space="archive") from error
 
 
 def _vertex_uv(

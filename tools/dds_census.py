@@ -23,7 +23,7 @@ import os
 import stat
 import struct
 import sys
-import zlib
+import aya_inflate
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -73,32 +73,18 @@ def _metadata_dds(source: bytes, envelope: str, limits: TextureMetadataLimits) -
         if len(source) > limits.dds_bytes:
             raise _MetadataUnsupported("DDS exceeds the admitted expanded-byte limit")
         return source
-    out, position, members = bytearray(), 0, 0
-    source_view = memoryview(source)
-    while position < len(source):
-        if len(source) - position < 4:
-            raise TextureError("truncated AYA member length")
-        length, = struct.unpack_from("<I", source, position)
-        position += 4
-        if not length or length > len(source) - position:
-            raise TextureError("bad AYA member length")
-        members += 1
-        if members > limits.members:
-            raise _MetadataUnsupported("AYA exceeds the admitted member-count limit")
-        decoder = zlib.decompressobj()
-        try:
-            decoded = decoder.decompress(source_view[position:position + length], limits.dds_bytes - len(out) + 1)
-        except zlib.error as error:
-            raise TextureError("invalid AYA zlib member") from error
-        if len(decoded) > limits.dds_bytes - len(out):
-            raise _MetadataUnsupported("AYA exceeds the admitted expanded-byte limit")
-        if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-            raise TextureError("AYA member is truncated or contains trailing compressed bytes")
-        out.extend(decoded)
-        position += length
-    if not members:
-        raise TextureError("empty AYA envelope")
-    return bytes(out)
+    try:
+        return aya_inflate.inflate_aya_bytes(
+            source,
+            max_inflated_bytes=limits.dds_bytes,
+            max_members=limits.members,
+        )
+    except aya_inflate.AyaInflateError as error:
+        if error.code == "member_count_limit":
+            raise _MetadataUnsupported("AYA exceeds the admitted member-count limit") from error
+        if error.code == "inflate_limit":
+            raise _MetadataUnsupported("AYA exceeds the admitted expanded-byte limit") from error
+        raise TextureError(str(error)) from error
 
 
 def _metadata_alpha(layout: str, top: memoryview, width: int, height: int, budget: int) -> dict:
@@ -319,24 +305,14 @@ MAX_CENSUS_MIPS = 32
 
 
 def inflate_aya(data: bytes) -> bytes:
-    out, position = bytearray(), 0
-    while position < len(data):
-        if position + 4 > len(data):
-            raise TextureError("truncated AYA member length")
-        (length,) = struct.unpack_from("<I", data, position)
-        member = data[position + 4:position + 4 + length]
-        if length == 0 or len(member) != length:
-            raise TextureError("bad AYA member length")
-        remaining = MAX_CENSUS_INFLATED_BYTES - len(out)
-        dec = zlib.decompressobj()
-        block = dec.decompress(member, remaining + 1)
-        if len(block) > remaining or dec.unconsumed_tail:
-            raise TextureError("AYA inflated byte limit exceeded")
-        if not dec.eof or dec.unused_data:
-            raise TextureError("incomplete or trailing zlib data in AYA member")
-        out += block + dec.flush()
-        position += 4 + length
-    return bytes(out)
+    try:
+        return aya_inflate.inflate_aya_bytes(
+            data,
+            max_inflated_bytes=MAX_CENSUS_INFLATED_BYTES,
+            allow_empty=True,
+        )
+    except aya_inflate.AyaInflateError as error:
+        raise TextureError(str(error)) from error
 
 
 def header(dds: bytes) -> dict:

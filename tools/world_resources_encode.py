@@ -66,6 +66,7 @@ sys.path.insert(0, str(TOOLS))
 
 import install_discovery as discovery  # noqa: E402
 import world_resources_decode as wrd  # noqa: E402
+import aya_inflate
 import aya_archive_inventory as archive_limits  # noqa: E402
 
 MODEL_FORMAT = "onslaught.world-body.v1"
@@ -585,30 +586,17 @@ def level_worlds(raw: bytes) -> dict:
 
 def inflate(members: list[bytes]) -> list[bytes]:
     """Bound every member and the total before materializing a complete archive."""
-    if not members or len(members) > MAX_ARCHIVE_MEMBERS:
-        raise EncodeError("archive is empty or exceeds the member-count limit")
-    blocks = []
-    packed_total = inflated_total = 0
-    for index, member in enumerate(members):
-        packed_total += len(member) + 4
-        if not 0 < len(member) <= PACK_BUFFER_SIZE or packed_total > MAX_ARCHIVE_BYTES:
-            raise EncodeError(f"compressed archive/member limit at member {index}")
-        remaining = MAX_ARCHIVE_INFLATED_BYTES - inflated_total
-        limit = min(MAX_INFLATED_MEMBER_BYTES, remaining)
-        decoder = zlib.decompressobj()
-        try:
-            block = decoder.decompress(member, limit + 1)
-        except zlib.error as error:
-            raise EncodeError(f"invalid zlib data in member {index}") from error
-        if len(block) > limit or decoder.unconsumed_tail:
-            raise EncodeError(f"inflated archive/member limit at member {index}")
-        if not decoder.eof:
-            raise EncodeError(f"truncated zlib stream in member {index}")
-        if decoder.unused_data:
-            raise EncodeError(f"trailing data after zlib stream in member {index}")
-        inflated_total += len(block)
-        blocks.append(block)
-    return blocks
+    try:
+        return aya_inflate.inflate_member_list(
+            members,
+            max_compressed_bytes=MAX_ARCHIVE_BYTES,
+            max_inflated_bytes=MAX_ARCHIVE_INFLATED_BYTES,
+            max_members=MAX_ARCHIVE_MEMBERS,
+            max_member_compressed_bytes=PACK_BUFFER_SIZE,
+            max_member_inflated_bytes=MAX_INFLATED_MEMBER_BYTES,
+        )
+    except aya_inflate.AyaInflateError as error:
+        raise EncodeError(str(error)) from error
 
 
 def shadow_archive(source: bytes, wdat_level: int = NO_LEVEL) -> bytes:

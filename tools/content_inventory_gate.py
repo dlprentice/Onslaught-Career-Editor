@@ -142,6 +142,7 @@ def walk_folder(game: Path) -> tuple[dict[str, int], list[str]]:
 MAX_INFLATED_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 
+# Intentionally independent of tools/aya_inflate.py so the inventory gate double-checks archive framing.
 def inflate_members(data: bytes) -> bytes:
     """AYA's members, with nothing but zlib: u32 stored length, then a complete zlib stream."""
     out, position, total = [], 0, 0

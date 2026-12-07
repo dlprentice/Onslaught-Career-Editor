@@ -19,7 +19,7 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-import content_catalog_tests as fixtures
+import catalog_test_fixtures as fixtures
 import msl_compile as mc
 import msl_gate as gate
 import world_resources_decode as wrd

@@ -20,7 +20,8 @@ path = [
     ".editorconfig",
     ".gitattributes",
     ".gitignore",
-    "package.json",
+    "justfile",
+    "pyproject.toml",
     "REUSE.toml",
 ]
 SPDX-FileCopyrightText = "David Prentice and Onslaught Toolkit contributors"

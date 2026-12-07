@@ -26,7 +26,7 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
-import content_catalog_tests as fixtures
+import catalog_test_fixtures as fixtures
 import inline_mesh_walk
 import inline_mesh_walk_tests as inline_tests
 import safe_generated_output as safe

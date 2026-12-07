@@ -24,7 +24,7 @@ import os
 import stat
 import struct
 import sys
-import zlib
+import aya_inflate
 from pathlib import Path
 
 import install_discovery as discovery
@@ -44,24 +44,15 @@ MAX_SOURCE_BYTES = 64 << 20
 
 def inflate_aya(data: bytes) -> bytes:
     """Concatenated members of u32le stored length + zlib stream."""
-    out, pos = bytearray(), 0
-    while pos < len(data):
-        if pos + 4 > len(data):
-            raise GrammarError("truncated AYA member length")
-        (length,) = struct.unpack_from("<I", data, pos)
-        member = data[pos + 4:pos + 4 + length]
-        if length == 0 or len(member) != length:
-            raise GrammarError("bad AYA member length")
-        remaining = MAX_INFLATED_BYTES - len(out)
-        decoder = zlib.decompressobj()
-        chunk = decoder.decompress(member, remaining + 1)
-        if len(chunk) > remaining or decoder.unconsumed_tail:
-            raise GrammarError("AYA inflated size exceeds limit")
-        if not decoder.eof or decoder.unused_data:
-            raise GrammarError("truncated or trailing bytes in AYA member")
-        out += chunk
-        pos += 4 + length
-    return bytes(out)
+    try:
+        return aya_inflate.inflate_aya_bytes(
+            data,
+            max_compressed_bytes=MAX_SOURCE_BYTES,
+            max_inflated_bytes=MAX_INFLATED_BYTES,
+            allow_empty=True,
+        )
+    except aya_inflate.AyaInflateError as error:
+        raise GrammarError(str(error)) from error
 
 
 class Stream:
