@@ -44,6 +44,10 @@ _HTML_ANCHOR_RE = re.compile(r"""<(?!/)[^>]*?\b(?:id|name)\s*=\s*["']([^"']+)["'
 _LINE_ANCHOR_RE = re.compile(r"^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$")
 _REF_DEF_RE = re.compile(r"""^[ \t]{0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$""")
 _RAW_OPEN_RE = re.compile(r"<(pre|script|style|textarea)(?:\s[^>]*)?>", re.I)
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+_CODE_SPAN_BREAK_RE = re.compile(r"\r?\n[ \t]*(?:\r?\n|(?:[-*+]|\d+[.)])[ \t]+)")
+_TABLE_DELIM_RE = re.compile(r"^[ \t]*\|?(?:[ \t]*:?-{1,}:?[ \t]*\|)+[ \t]*(?::?-{1,}:?[ \t]*)?\|?[ \t]*$")
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 _HTML_TAG_RE = re.compile(
     r"""<(?:[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?|/[A-Za-z][A-Za-z0-9-]*\s*)>"""
 )
@@ -108,17 +112,29 @@ def _strip_containers(line: str) -> Tuple[str, int, int | None]:
         return s, ind, list_col
 
 
+def _strip_blockquotes(line: str) -> Tuple[str, int]:
+    """Strip nested blockquote prefixes (<= 3 leading spaces each); return (content, leading_spaces)."""
+    rest = line.expandtabs(4)
+    while True:
+        s = rest.lstrip(" ")
+        ind = len(rest) - len(s)
+        if ind <= 3 and s.startswith(">"):
+            rest = s[2:] if s.startswith("> ") else s[1:]
+            continue
+        return s, ind
+
+
 def _mask_lines(text: str, mask_indented: bool) -> str:
     """Replace fenced (and optionally indented) code blocks with spaces, preserving line count."""
     out: List[str] = []
-    fence_char, fence_len, prev_blank, in_indented, list_cont = "", 0, True, False, None
+    fence_char, fence_len, fence_base, prev_blank, in_indented, list_cont = "", 0, 0, True, False, None
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         nl = line[len(body):]
         if fence_char:
-            s = body.lstrip(" \t>")
-            if s.startswith(fence_char * fence_len) and s.strip(fence_char + " \t") == "":
-                fence_char, fence_len = "", 0
+            s, close_ind = _strip_blockquotes(body)
+            if close_ind <= fence_base + 3 and s.startswith(fence_char * fence_len) and s.strip(fence_char + " \t") == "":
+                fence_char, fence_len, fence_base = "", 0, 0
             out.append(" " * len(body) + nl); prev_blank = False; continue
         if not body.strip():
             in_indented, prev_blank = False, True; out.append(line); continue
@@ -128,9 +144,11 @@ def _mask_lines(text: str, mask_indented: bool) -> str:
             list_cont, in_indented = list_col, False
         elif list_cont is not None and raw_ind < list_cont:
             list_cont = None
-        m_fence = _FENCE_OPEN_RE.match(rest)
+        eff_ind = (ind - list_cont) if (list_col is None and list_cont is not None and ind >= list_cont) else ind
+        m_fence = _FENCE_OPEN_RE.match(rest) if eff_ind <= 3 else None
         if m_fence and not (m_fence.group(1)[0] == "`" and "`" in m_fence.group(2)):
             fence_char, fence_len = m_fence.group(1)[0], len(m_fence.group(1))
+            fence_base = list_cont if list_cont is not None else 0
             in_indented, prev_blank = False, False; out.append(" " * len(body) + nl); continue
         if mask_indented and (
             (list_col is not None and ind >= 4) or (in_indented and ind >= 4)
@@ -141,14 +159,57 @@ def _mask_lines(text: str, mask_indented: bool) -> str:
     return "".join(out)
 
 
+def _is_table_row(text: str, line_start: int, line_end: int) -> bool:
+    line = text[line_start:line_end].rstrip("\r")
+    if line.lstrip(" \t").startswith("|"):
+        return True
+    if not _UNESCAPED_PIPE_RE.search(line):
+        return False
+    # Check adjacent lines for a GFM table delimiter row (or pipe-started row).
+    if line_end < len(text):
+        n_end = text.find("\n", line_end + 1)
+        nxt = text[line_end + 1 : len(text) if n_end == -1 else n_end].rstrip("\r")
+        if _TABLE_DELIM_RE.match(nxt):
+            return True
+    pos = line_start
+    while pos > 0:
+        prev_start = text.rfind("\n", 0, pos - 1) + 1
+        prev = text[prev_start : pos - 1].rstrip("\r")
+        if _TABLE_DELIM_RE.match(prev):
+            return True
+        if not prev.strip() or not _UNESCAPED_PIPE_RE.search(prev):
+            break
+        pos = prev_start
+    return False
+
+
 def _code_span_end(text: str, pos: int) -> int | None:
     m = re.match(r"`+", text[pos:])
     if not m:
         return None
     ticks, start = m.group(0), pos + len(m.group(0))
-    para_end = text.find("\n\n", start)
-    close = re.search(rf"(?<!`){re.escape(ticks)}(?!`)", text[start:] if para_end == -1 else text[start:para_end])
+    line_start = text.rfind("\n", 0, pos) + 1
+    line_end = text.find("\n", pos)
+    if line_end == -1:
+        line_end = len(text)
+    limit = len(text)
+    if _is_table_row(text, line_start, line_end):
+        limit = line_end
+        pm = _UNESCAPED_PIPE_RE.search(text, start, limit)
+        if pm:
+            limit = pm.start()
+    else:
+        bm = _CODE_SPAN_BREAK_RE.search(text, start)
+        if bm:
+            limit = bm.start()
+    close = re.search(rf"(?<!`){re.escape(ticks)}(?!`)", text[start:limit])
     return (start + close.end()) if close else None
+
+
+def _is_block_start(text: str, pos: int) -> bool:
+    line_start = text.rfind("\n", 0, pos) + 1
+    s, ind = _strip_blockquotes(text[line_start:pos])
+    return s == "" and ind <= 3
 
 
 def _mask_html(text: str) -> str:
@@ -173,9 +234,16 @@ def _mask_html(text: str) -> str:
                     end = c + 1 if c != -1 else n
                     out.append(blank(text[i:end])); i = end; continue
                 if m_raw := _RAW_OPEN_RE.match(text, i):
-                    mc = re.search(rf"</{m_raw.group(1)}\s*>", text[m_raw.end():], re.I)
-                    end = (m_raw.end() + mc.end()) if mc else n
-                    out.append(blank(text[i:end])); i = end; continue
+                    if _is_block_start(text, i):
+                        mc = re.search(rf"</{m_raw.group(1)}\s*>", text[m_raw.end():], re.I)
+                        end = (m_raw.end() + mc.end()) if mc else n
+                        out.append(blank(text[i:end])); i = end; continue
+                    bm = _BLANK_LINE_RE.search(text, m_raw.end())
+                    search_end = bm.start() if bm else n
+                    mc = re.search(rf"</{m_raw.group(1)}\s*>", text[m_raw.end():search_end], re.I)
+                    if mc:
+                        end = m_raw.end() + mc.end()
+                        out.append(blank(text[i:end])); i = end; continue
                 if m_tag := _HTML_TAG_RE.match(text, i):
                     out.append(m_tag.group(0)); i = m_tag.end(); continue
                 out.append(ch); i += 1
@@ -406,6 +474,21 @@ def self_test() -> int:
         sb, _, ss = check_links([root / "sub.md"], root)
         if ss != {"refs/absent": 1} or [b["target"] for b in sb] != ["refs/present/g.md", "refs/other/g.md"]:
             failures.append(f"submodules broken={sb} skipped={ss}")
+        regressions = [
+            ("4space_indented_fence_hides_EOF", "Intro\n\n    ```\n    example\n\n[broken](missing.md)\n", ["missing.md"]),
+            ("4space_indented_closing_fence", "```\n    ```\n[inside](ignored.md)\n```\n[broken](missing.md)\n", ["missing.md"]),
+            ("space_blank_line_backtick", "odd ` tick\n   \n[broken](missing.md) and `code`\n", ["missing.md"]),
+            ("list_item_backtick", "- odd `\n- [broken](missing.md) and `code`\n", ["missing.md"]),
+            ("table_cell_backtick", "| col1 | col2 |\n| --- | --- |\n| odd ` | [broken](missing.md) and `code` |\n", ["missing.md"]),
+            ("table_escaped_pipe_code", "| `a \\| [ignored](x.md)` | [broken](missing.md) |\n", ["missing.md"]),
+            ("midline_unclosed_pre", "literal <pre> then [broken](missing.md)\n", ["missing.md"]),
+        ]
+        for rname, rtxt, rwant in regressions:
+            rp = root / f"reg_{rname}.md"
+            rp.write_text(rtxt, encoding="utf-8")
+            rb, _, _ = check_links([rp], root)
+            if [b["target"] for b in rb] != rwant:
+                failures.append(f"regression {rname}: got {[b[target] for b in rb]} want {rwant}")
     print("md_link_check self-test: " + ("PASS" if not failures else f"FAIL {failures}"))
     return 0 if not failures else 1
 
