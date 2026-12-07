@@ -5,7 +5,10 @@
 Protects user game installations and source inputs from overwrite or symlink
 redirection while writing generated catalogues, inventories, previews, or
 staged mods. All directory traversal on POSIX uses O_DIRECTORY | O_NOFOLLOW
-directory file descriptors and atomic temp-file publication.
+directory file descriptors and atomic temp-file publication; on Windows or
+platforms without dir_fd support, it falls back to lstat/identity-verified
+non-dir_fd operations while keeping symlink, reparse-point, hardlink,
+directory-swap, traversal, and game-tree protections intact.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ _FILE_READ_FLAGS = (
     | getattr(os, "O_NOFOLLOW", 0)
     | getattr(os, "O_NONBLOCK", 0)
     | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
 )
 _FILE_CREATE_FLAGS = (
     os.O_WRONLY
@@ -44,7 +48,23 @@ _FILE_CREATE_FLAGS = (
     | os.O_EXCL
     | getattr(os, "O_NOFOLLOW", 0)
     | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
 )
+
+
+_DIR_FD_SUPPORTED = (
+    os.name != "nt"
+    and os.open in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.link in os.supports_dir_fd
+)
+
+
+def _supports_dir_fd() -> bool:
+    return _DIR_FD_SUPPORTED
 
 
 def _norm(path: Path) -> str:
@@ -166,31 +186,86 @@ def _open_dir_chain(path: Path, *, create: bool = False) -> list[tuple[Path, int
         raise UnsafeGeneratedOutputError(f"cannot open directory {path}: {exc}") from exc
 
 
+def _open_dir_chain_no_dir_fd(path: Path, *, create: bool = False) -> list[tuple[Path, tuple[int, int]]]:
+    absolute = validate_local_absolute_path(path, label="directory")
+    parts = absolute.parts
+    chain: list[tuple[Path, tuple[int, int]]] = []
+    try:
+        root_path = Path(parts[0])
+        st = os.lstat(root_path)
+        if _is_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            raise UnsafeGeneratedOutputError(f"not a safe directory: {root_path}")
+        chain.append((root_path, (st.st_dev, st.st_ino)))
+        cur_path = root_path
+        for comp in parts[1:]:
+            _validate_component_name(comp)
+            cur_path = cur_path / comp
+            try:
+                st = os.lstat(cur_path)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(cur_path, 0o755)
+                except FileExistsError:
+                    pass
+                st = os.lstat(cur_path)
+            if _is_symlink_or_reparse(st):
+                raise UnsafeGeneratedOutputError(f"refusing symlink or reparse point in directory: {cur_path}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise UnsafeGeneratedOutputError(f"not a directory: {cur_path}")
+            chain.append((cur_path, (st.st_dev, st.st_ino)))
+        return chain
+    except UnsafeGeneratedOutputError:
+        raise
+    except OSError as exc:
+        raise UnsafeGeneratedOutputError(f"cannot open directory {path}: {exc}") from exc
+
+
 class _HeldDirectory:
-    """Holds open directory descriptors along a path and verifies no component was swapped."""
+    """Holds open directory descriptors (or verified path identities on Windows) along a path."""
 
     def __init__(self, path: Path, *, create: bool = False) -> None:
         self.path = validate_local_absolute_path(path, label="directory")
-        self._chain = _open_dir_chain(self.path, create=create)
+        self._use_dir_fd = _supports_dir_fd()
+        if self._use_dir_fd:
+            self._chain = _open_dir_chain(self.path, create=create)
+            self._path_chain: list[tuple[Path, tuple[int, int]]] = []
+        else:
+            self._chain = []
+            self._path_chain = _open_dir_chain_no_dir_fd(self.path, create=create)
 
     @property
-    def fd(self) -> int:
+    def fd(self) -> int | None:
+        if not self._chain:
+            return None
         return self._chain[-1][1]
 
     @property
     def identity(self) -> tuple[int, int]:
-        return self._chain[-1][2]
+        if self._chain:
+            return self._chain[-1][2]
+        return self._path_chain[-1][1]
 
     def verify(self) -> None:
-        for index in range(1, len(self._chain)):
-            parent_fd = self._chain[index - 1][1]
-            child_path, _, expected = self._chain[index]
-            try:
-                st = os.stat(child_path.name, dir_fd=parent_fd, follow_symlinks=False)
-            except OSError as exc:
-                raise UnsafeGeneratedOutputError(f"directory binding lost for {child_path}: {exc}") from exc
-            if _is_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != expected:
-                raise UnsafeGeneratedOutputError(f"directory redirected or replaced: {child_path}")
+        if self._use_dir_fd:
+            for index in range(1, len(self._chain)):
+                parent_fd = self._chain[index - 1][1]
+                child_path, _, expected = self._chain[index]
+                try:
+                    st = os.stat(child_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except OSError as exc:
+                    raise UnsafeGeneratedOutputError(f"directory binding lost for {child_path}: {exc}") from exc
+                if _is_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != expected:
+                    raise UnsafeGeneratedOutputError(f"directory redirected or replaced: {child_path}")
+        else:
+            for child_path, expected in self._path_chain[1:]:
+                try:
+                    st = os.lstat(child_path)
+                except OSError as exc:
+                    raise UnsafeGeneratedOutputError(f"directory binding lost for {child_path}: {exc}") from exc
+                if _is_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != expected:
+                    raise UnsafeGeneratedOutputError(f"directory redirected or replaced: {child_path}")
 
     def close(self) -> None:
         while self._chain:
@@ -199,6 +274,7 @@ class _HeldDirectory:
                 os.close(fd)
             except OSError:
                 pass
+        self._path_chain.clear()
 
 
 class _HeldFile:
@@ -207,14 +283,27 @@ class _HeldFile:
     def __init__(self, path: Path) -> None:
         self.path = validate_local_absolute_path(path, label="protected source")
         self._parent = _HeldDirectory(self.path.parent, create=False)
+        self.fd = -1
         try:
-            self.fd = os.open(self.path.name, _FILE_READ_FLAGS, dir_fd=self._parent.fd)
-            st = os.fstat(self.fd)
-            if not stat.S_ISREG(st.st_mode):
-                os.close(self.fd)
-                self.fd = -1
-                raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {self.path}")
-            self.identity = (st.st_dev, st.st_ino)
+            if self._parent.fd is not None:
+                self.fd = os.open(self.path.name, _FILE_READ_FLAGS, dir_fd=self._parent.fd)
+                st = os.fstat(self.fd)
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(self.fd)
+                    self.fd = -1
+                    raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {self.path}")
+                self.identity = (st.st_dev, st.st_ino)
+            else:
+                lst = os.lstat(self.path)
+                if _is_symlink_or_reparse(lst) or not stat.S_ISREG(lst.st_mode):
+                    raise UnsafeGeneratedOutputError(f"protected source is not a regular file: {self.path}")
+                self.fd = os.open(os.fspath(self.path), _FILE_READ_FLAGS)
+                st = os.fstat(self.fd)
+                if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+                    os.close(self.fd)
+                    self.fd = -1
+                    raise UnsafeGeneratedOutputError(f"protected source changed while opening: {self.path}")
+                self.identity = (st.st_dev, st.st_ino)
         except UnsafeGeneratedOutputError:
             self._parent.close()
             raise
@@ -225,7 +314,10 @@ class _HeldFile:
     def verify(self) -> None:
         self._parent.verify()
         try:
-            st = os.stat(self.path.name, dir_fd=self._parent.fd, follow_symlinks=False)
+            if self._parent.fd is not None:
+                st = os.stat(self.path.name, dir_fd=self._parent.fd, follow_symlinks=False)
+            else:
+                st = os.lstat(self.path)
         except OSError as exc:
             raise UnsafeGeneratedOutputError(f"protected source binding lost for {self.path}: {exc}") from exc
         if _is_symlink_or_reparse(st) or (st.st_dev, st.st_ino) != self.identity:
@@ -323,9 +415,12 @@ class SecuredOutputRoot:
         parent = self.ensure_directory(target.parent)
         return target, self._dirs[parent]
 
-    def _check_existing_target(self, parent_fd: int, name: str, *, replace_existing: bool) -> None:
+    def _check_existing_target(self, parent: _HeldDirectory, name: str, *, replace_existing: bool) -> None:
         try:
-            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if parent.fd is not None:
+                st = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+            else:
+                st = os.lstat(parent.path / name)
         except FileNotFoundError:
             return
         except OSError as exc:
@@ -343,20 +438,30 @@ class SecuredOutputRoot:
         target, parent = self._parent_dir(path)
         self._verify_all()
         try:
-            st = os.stat(target.name, dir_fd=parent.fd, follow_symlinks=False)
+            if parent.fd is not None:
+                st = os.stat(target.name, dir_fd=parent.fd, follow_symlinks=False)
+            else:
+                st = os.lstat(target)
         except FileNotFoundError:
             return
         if _is_symlink_or_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise UnsafeGeneratedOutputError(f"refusing to unlink unsafe destination: {target}")
-        os.unlink(target.name, dir_fd=parent.fd)
+        if parent.fd is not None:
+            os.unlink(target.name, dir_fd=parent.fd)
+        else:
+            os.unlink(target)
 
     @contextlib.contextmanager
     def _atomic_writer(self, path: Path, *, binary: bool, replace_existing: bool = True) -> Iterator[IO]:
         target, parent = self._parent_dir(path)
         self._verify_all()
-        self._check_existing_target(parent.fd, target.name, replace_existing=replace_existing)
+        self._check_existing_target(parent, target.name, replace_existing=replace_existing)
         temp_name = f".{target.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-        fd = os.open(temp_name, _FILE_CREATE_FLAGS, 0o644, dir_fd=parent.fd)
+        temp_path = parent.path / temp_name
+        if parent.fd is not None:
+            fd = os.open(temp_name, _FILE_CREATE_FLAGS, 0o644, dir_fd=parent.fd)
+        else:
+            fd = os.open(os.fspath(temp_path), _FILE_CREATE_FLAGS, 0o644)
         published = False
         try:
             mode = "wb" if binary else "w"
@@ -370,20 +475,37 @@ class SecuredOutputRoot:
                 yield handle
                 handle.flush()
             self._verify_all()
-            self._check_existing_target(parent.fd, target.name, replace_existing=replace_existing)
-            if replace_existing:
-                os.replace(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+            self._check_existing_target(parent, target.name, replace_existing=replace_existing)
+            if parent.fd is not None:
+                if replace_existing:
+                    os.replace(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+                else:
+                    try:
+                        os.link(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+                    except FileExistsError as exc:
+                        raise UnsafeGeneratedOutputError(
+                            f"refusing to overwrite existing destination: {target}"
+                        ) from exc
+                    os.unlink(temp_name, dir_fd=parent.fd)
             else:
-                try:
-                    os.link(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
-                except FileExistsError as exc:
-                    raise UnsafeGeneratedOutputError(f"refusing to overwrite existing destination: {target}") from exc
-                os.unlink(temp_name, dir_fd=parent.fd)
+                if replace_existing:
+                    os.replace(temp_path, target)
+                else:
+                    try:
+                        os.link(temp_path, target)
+                    except FileExistsError as exc:
+                        raise UnsafeGeneratedOutputError(
+                            f"refusing to overwrite existing destination: {target}"
+                        ) from exc
+                    os.unlink(temp_path)
             published = True
         finally:
             if not published:
                 try:
-                    os.unlink(temp_name, dir_fd=parent.fd)
+                    if parent.fd is not None:
+                        os.unlink(temp_name, dir_fd=parent.fd)
+                    else:
+                        os.unlink(temp_path)
                 except OSError:
                     pass
 

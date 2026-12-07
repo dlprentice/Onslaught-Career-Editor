@@ -25,6 +25,14 @@ class SafeGeneratedOutputTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_posix_uses_dir_fd_by_default(self) -> None:
+        if os.name == "nt":
+            self.assertFalse(output._supports_dir_fd())
+        else:
+            self.assertTrue(output._supports_dir_fd())
+            with output.SecuredOutputRoot(self.dest, protected_sources=[self.source]) as secured:
+                self.assertIsNotNone(secured._dirs[self.dest].fd)
+
     def test_atomic_writes_and_unlink(self) -> None:
         with output.SecuredOutputRoot(self.dest, protected_sources=[self.source]) as secured:
             secured.atomic_write_text(self.dest / "a.txt", "one\n")
@@ -123,6 +131,57 @@ class SafeGeneratedOutputTests(unittest.TestCase):
             secured.atomic_write_text(txt_path, "01.vid\n")
         self.assertEqual(1, json.loads(json_path.read_text())["summary"]["file_count"])
         self.assertEqual(payload, (self.source / "01.vid").read_bytes())
+
+    def test_windows_non_dir_fd_fallback_avoids_dir_fd_and_keeps_guards(self) -> None:
+        src_file = self.source / "input.bin"
+        src_file.write_bytes(b"source bytes")
+
+        def forbid_dir_fd(fn):
+            def wrapper(*args, **kwargs):
+                for bad in ("dir_fd", "src_dir_fd", "dst_dir_fd"):
+                    if bad in kwargs and kwargs[bad] is not None:
+                        raise NotImplementedError(f"{bad} unavailable on Windows")
+                return fn(*args, **kwargs)
+            return wrapper
+
+        with (
+            patch.object(output, "_supports_dir_fd", return_value=False),
+            patch.object(os, "open", side_effect=forbid_dir_fd(os.open)),
+            patch.object(os, "mkdir", side_effect=forbid_dir_fd(os.mkdir)),
+            patch.object(os, "stat", side_effect=forbid_dir_fd(os.stat)),
+            patch.object(os, "unlink", side_effect=forbid_dir_fd(os.unlink)),
+            patch.object(os, "replace", side_effect=forbid_dir_fd(os.replace)),
+            patch.object(os, "link", side_effect=forbid_dir_fd(os.link)),
+        ):
+            with output.SecuredOutputRoot(self.dest, protected_sources=[self.source, src_file]) as secured:
+                secured.atomic_write_text(self.dest / "a.txt", "win-ok\n")
+                secured.atomic_write_json(self.dest / "sub" / "b.json", {"win": True})
+                secured.atomic_write_new_bytes(self.dest / "c.bin", b"fresh")
+                with self.assertRaises(output.UnsafeGeneratedOutputError):
+                    secured.atomic_write_new_bytes(self.dest / "c.bin", b"overwrite")
+                secured.unlink_published(self.dest / "a.txt")
+
+                # Symlink and hardlink destinations remain refused in fallback mode.
+                sym = self.dest / "sym.txt"
+                sym.symlink_to(src_file)
+                with self.assertRaises(output.UnsafeGeneratedOutputError):
+                    secured.atomic_write_text(sym, "bad")
+                hard = self.dest / "hard.txt"
+                os.link(src_file, hard)
+                with self.assertRaises(output.UnsafeGeneratedOutputError):
+                    secured.atomic_write_text(hard, "bad")
+                with self.assertRaises(output.UnsafeGeneratedOutputError):
+                    secured.unlink_published(hard)
+
+                # Directory swap during publish remains refused in fallback mode.
+                held = self.root / "held-win-out"
+                self.dest.rename(held)
+                self.dest.symlink_to(self.source)
+                with self.assertRaises(output.UnsafeGeneratedOutputError):
+                    secured.atomic_write_text(self.dest / "input.bin", "clobber")
+
+            self.assertEqual(b"source bytes", src_file.read_bytes())
+            self.assertEqual(b"fresh", (held / "c.bin").read_bytes())
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ Thumbs.db
 
 # Local validation scratch
 __pycache__/
+*.egg-info/
 *.pyc
 *.pyo
 /.pytest_cache/

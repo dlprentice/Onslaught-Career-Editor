@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "onslaught-toolkit"
 version = "2.1.0"
@@ -15,3 +19,6 @@ schema = ["jsonschema>=4.0"]
 Homepage = "https://github.com/dlprentice/onslaught-toolkit"
 Repository = "https://github.com/dlprentice/onslaught-toolkit"
 Issues = "https://github.com/dlprentice/onslaught-toolkit/issues"
+
+[tool.setuptools]
+py-modules = []

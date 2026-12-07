@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SUITES: tuple[tuple[str, ...], ...] = (
+    ("tools/public_allowlist_safety_check_tests.py",),
     ("tools/install_discovery_tests.py",),
     ("tools/safe_generated_output.py", "--self-test"),
     ("tools/safe_generated_output_tests.py",),
