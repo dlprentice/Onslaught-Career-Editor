@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Checks tools/particle_set_walk.py on authored particle sets (no game bytes): what the walk reads, every reason it
-refuses, and its tables against the reader they were taken from (the C# copies in tools/godot_reader_fixtures/), so the two cannot
-drift apart unnoticed."""
+refuses, and its tables against the pinned format contract (tools/format_contracts/particle-set-contract.json)."""
 from __future__ import annotations
 
+import json
 import random
-import re
 import unittest
 from pathlib import Path
 
 import particle_set_walk as psw
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTICLES = ROOT / "tools" / "godot_reader_fixtures"
+CONTRACT_PATH = ROOT / "tools" / "format_contracts" / "particle-set-contract.json"
 SEP = psw.SEPARATOR
 
 
@@ -183,97 +182,48 @@ class RefusalTests(unittest.TestCase):
                      particle_set((1, "Spark", ["Colour_Range NONE"] * (psw.WORKSPACE + 1))))
 
 
-def enum_members(source: str, name: str) -> list[str]:
-    body = re.search(rf"public enum {name}\s*\{{(.*?)\}}", source, re.S).group(1)
-    return [m.split("=")[0].strip() for m in body.replace("\n", " ").split(",") if m.strip()]
-
-
-def switch_cases(body: str, order: list[str]) -> dict[str, str]:
-    """Every Pst label of a switch body (with C# range patterns expanded in enum order) and the text of its arm."""
-    arms: dict[str, str] = {}
-    pieces = re.split(r"\n\s*(case\s[^:]*?:|default:)", body)
-    for label, arm in zip(pieces[1::2], pieces[2::2]):
-        span = re.fullmatch(r"case >= Pst\.(\w+) and <= Pst\.(\w+):", label)
-        names = order[order.index(span.group(1)):order.index(span.group(2)) + 1] if span else re.findall(r"Pst\.(\w+)", label)
-        for name in names:
-            arms[name] = arm
-    return arms
-
-
 class TablesTests(unittest.TestCase):
-    """The walk's tables are the reader's: TokenArchive.cs, ParticleSet.cs and ParticleDescriptors.cs, as onslaught-godot has them
-    (copies in tools/godot_reader_fixtures/). A missing copy is a failure, not a skip."""
+    """The walk's tables match tools/format_contracts/particle-set-contract.json (pinned from
+    onslaught-preservation formats/tokenarchive-semantics.md and formats/particle-par.md).
+    A missing contract file is a failure, not a skip."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.archive = (PARTICLES / "TokenArchive.cs").read_text(encoding="utf-8")
-        cls.descriptors = (PARTICLES / "ParticleDescriptors.cs").read_text(encoding="utf-8")
-        cls.set_source = (PARTICLES / "ParticleSet.cs").read_text(encoding="utf-8")
-        cls.order = [m for m in enum_members(cls.archive, "Pst") if m != "None"]
-        names = re.search(r"Names =\s*\[(.*?)\];", cls.archive, re.S).group(1)
-        cls.names = re.findall(r'"((?:[^"\\]|\\.)*)"', names)
-        cls.token = dict(zip(cls.order, cls.names))
+        if not CONTRACT_PATH.is_file():
+            raise AssertionError(f"particle set contract table is missing: {CONTRACT_PATH}")
+        cls.contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
-    def test_the_tokens_are_the_reader_s(self):
-        self.assertEqual(len(self.order), len(self.names))
-        self.assertEqual(set(self.names[1:]), psw.TOKENS)
-        self.assertEqual(self.token["Separator"], psw.SEPARATOR)
-        self.assertIn('HeaderPrefix = "ParticleSystemEd_File_"', self.archive)
-        self.assertTrue(psw.SIGNATURE.startswith("ParticleSystemEd_File_"))
+    def test_the_tokens_are_the_contract_s(self):
+        self.assertEqual(set(self.contract["tokens"]), psw.TOKENS)
+        self.assertEqual(self.contract["separator"], psw.SEPARATOR)
+        self.assertTrue(psw.SIGNATURE.startswith(self.contract["headerPrefix"]))
 
-    def test_the_value_shapes_are_read_token_s_arms(self):
-        body = re.search(r"switch \(token\)\s*\{(.*?)\n    \}\n", self.archive, re.S).group(1)
-        arms = switch_cases(body, self.order)
-        shapes: dict[str, set[str]] = {"int": set(), "float": set(), "string": set(), "reference": set(), "marker": set()}
-        for member, arm in arms.items():
-            if "ScanI" in arm:
-                shapes["int"].add(self.token[member])
-            elif "_names.Add(afterToken)" in arm:
-                shapes["reference"].add(self.token[member])
-            elif "sval = afterToken" in arm:
-                shapes["string"].add(self.token[member])
-            elif "ScanF" in arm:
-                shapes["float"].add(self.token[member])
-            elif "return true" in arm and member != "None":
-                shapes["marker"].add(self.token[member])
-        self.assertEqual(shapes["int"], psw.INT)
-        self.assertEqual(shapes["float"], psw.FLOAT)
-        self.assertEqual(shapes["string"], psw.STRING)
-        self.assertEqual(shapes["reference"], psw.REFERENCE)
-        self.assertEqual(shapes["marker"], {"", psw.SEPARATOR})
-        listed = {self.token[member] for member in arms if member != "None"}
-        self.assertEqual(set(self.names) - listed, psw.FLOAT_REFERENCE)  # the default arm
-        self.assertIn("ival = _names.Count", body.split("default:")[1])
+    def test_the_value_shapes_match_the_contract(self):
+        shapes = self.contract["valueShapes"]
+        self.assertEqual(set(shapes["int"]), psw.INT)
+        self.assertEqual(set(shapes["float"]), psw.FLOAT)
+        self.assertEqual(set(shapes["string"]), psw.STRING)
+        self.assertEqual(set(shapes["reference"]), psw.REFERENCE)
+        self.assertEqual(set(shapes["marker"]), {"", psw.SEPARATOR})
+        self.assertEqual(set(shapes["floatReference"]), psw.FLOAT_REFERENCE)
 
-    def test_each_descriptor_type_takes_what_its_load_reads(self):
-        kinds = enum_members(self.descriptors, "PdType")
-        classes = re.findall(r"public sealed partial class Pd(\w+) : ParticleDescriptor\s*\{(.*?)\n\}", self.descriptors, re.S)
-        self.assertEqual(len(classes), len(psw.TYPES))
-        stale = set()
-        for _class_name, body in classes:
-            kind = re.search(r"PdType Type => PdType\.(\w+);", body).group(1)
-            load = body[body.index("public override void Load"):]
-            arms = switch_cases(load, self.order)
-            name, takes = psw.TYPES[kinds.index(kind)]
-            self.assertEqual(name, kind)
-            self.assertEqual({self.token[member] for member in arms}, takes, kind)
-            stale |= {self.token[m] for m, arm in arms.items() if "SetFloatRef" in arm and self.token[m] in psw.FLOAT}
-            if kind == "Timeline":
-                counted = {self.token[m] for m, arm in arms.items() if "++]" in arm}
-                self.assertEqual(counted, set(psw.TIMELINE_COUNTED))
-                self.assertIn(f"Enumerable.Range(0, {psw.TIMELINE_ENTRIES})", body)
-            if kind == "SimpleSprite":
-                sizes = [int(size) for size in re.findall(r"\n\s*(\d+) => \(\d+, \d+\),", body)]
-                self.assertEqual(sizes, list(psw.SPRITE_TEXTURE_SIZES))
-        self.assertEqual(stale, set(psw.STALE_SLOT_FLOATS))
+    def test_each_descriptor_type_matches_the_contract(self):
+        contract_types = self.contract["descriptorTypes"]
+        self.assertEqual(len(contract_types), len(psw.TYPES))
+        for type_id_str, spec in contract_types.items():
+            name, takes = psw.TYPES[int(type_id_str)]
+            self.assertEqual(name, spec["name"])
+            self.assertEqual(set(spec["tokens"]), takes, name)
+        self.assertEqual(set(self.contract["staleSlotFloats"]), set(psw.STALE_SLOT_FLOATS))
+        self.assertEqual(set(self.contract["timelineCounted"]), set(psw.TIMELINE_COUNTED))
+        self.assertEqual(self.contract["spriteTextureSizes"], list(psw.SPRITE_TEXTURE_SIZES))
 
-    def test_the_limits_are_the_reader_s(self):
-        self.assertIn(f"name.Length > {psw.NAME_LIMIT} ? name[..{psw.NAME_LIMIT}]", self.set_source)
-        # Retail CTokenArchive limits (onslaught-decomp src/TokenArchive.cpp;
-        # onslaught-preservation/formats/tokenarchive-semantics.md): 999-byte line buffer
-        # and 10,000-entry destination-pointer workspace.
-        self.assertEqual(psw.LINE_BUFFER, 999)
-        self.assertEqual(psw.WORKSPACE, 10_000)
+    def test_the_limits_match_the_contract(self):
+        limits = self.contract["limits"]
+        self.assertEqual(psw.NAME_LIMIT, limits["nameLimit"])
+        self.assertEqual(psw.LINE_BUFFER, limits["lineBuffer"])
+        self.assertEqual(psw.WORKSPACE, limits["workspace"])
+        self.assertEqual(psw.TIMELINE_ENTRIES, limits["timelineEntries"])
 
     def test_texture_before_blend_mode_and_disallowed_ref_with_emitter_stale_slot(self):
         # Texture appearing before Blend_Mode must resolve to the descriptor's final Blend_Mode.

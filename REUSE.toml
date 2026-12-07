@@ -20,7 +20,6 @@ path = [
     ".editorconfig",
     ".gitattributes",
     ".gitignore",
-    ".gitmodules",
     "package.json",
     "REUSE.toml",
 ]
@@ -40,6 +39,7 @@ path = [
     "lore-book/**",
     "tools/**/*.md",
     "tools/format_contracts/*.tsv",
+    "tools/format_contracts/*.json",
     "tests_shared/fixtures/README.md",
 ]
 SPDX-FileCopyrightText = "David Prentice and Onslaught Toolkit contributors"

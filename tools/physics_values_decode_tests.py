@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Checks tools/physics_values_decode.py on authored physics scripts (no game bytes), and checks its value tables
-against the typed reader they were taken from (the C# copies in tools/godot_reader_fixtures/), so the two cannot drift apart
-unnoticed."""
+against the pinned format contract (tools/format_contracts/physics-value-ids.tsv)."""
 from __future__ import annotations
 
-import re
 import struct
 import unittest
 from pathlib import Path
@@ -13,10 +11,7 @@ from pathlib import Path
 import physics_values_decode as physics
 
 ROOT = Path(__file__).resolve().parents[1]
-REGISTRY = ROOT / "tools" / "godot_reader_fixtures"
-FUNCTIONS = {"ApplyUnitValue": "unit", "ApplyFeatureValue": "feature", "ApplyHazardValue": "hazard",
-             "ApplyWeaponValue": "weapon", "ApplyWeaponModeValue": "weapon-mode", "ApplyRoundValue": "round",
-             "ApplySpawnerValue": "spawner", "ApplyExplosionValue": "explosion", "ApplyComponentValue": "component"}
+CONTRACT_PATH = ROOT / "tools" / "format_contracts" / "physics-value-ids.tsv"
 
 
 def script(*statements: tuple[int, str, list[tuple[int, bytes]]], version: int = 18, tail: bytes = b"") -> bytes:
@@ -108,40 +103,33 @@ class ParseTests(unittest.TestCase):
             physics.MAX_STATEMENTS, physics.MAX_VALUES = statements, values
 
 
-def rebuild_signatures() -> dict[str, dict[int, str]]:
-    """Each Apply*Value's case ids and the reads it makes, from the rebuild's C#: Int i, Float f, String s, and the
-    unit helpers UnitString (one string) and UnitFlag (one int)."""
-    source = "\n".join(path.read_text(encoding="utf-8") for path in sorted(REGISTRY.glob("PhysicsRegistry*.cs")))
+def load_contract_signatures() -> dict[str, dict[int, str]]:
+    """Load family -> {value_id: signature} from tools/format_contracts/physics-value-ids.tsv."""
     out: dict[str, dict[int, str]] = {}
-    for match in re.finditer(r"private (?:static )?bool (Apply\w+Value)\([^)]*\)\s*\{(.*?)\n    \}\n", source, re.S):
-        family = FUNCTIONS.get(match.group(1))
-        if family is None:
-            continue
-        rows: dict[int, str] = {}
-        cases = list(re.finditer(r"case (\d+(?: or \d+)*):", match.group(2)))
-        for number, case in enumerate(cases):
-            end = cases[number + 1].start() if number + 1 < len(cases) else match.group(2).find("default:")
-            body = match.group(2)[case.end():end]
-            reads = re.findall(r"r\.(Int|Float|String)\(\)|(UnitString)\(|(UnitFlag)\(", body)
-            signature = "".join("s" if s else "i" if flag else kind[0].lower() for kind, s, flag in reads)
-            for value_id in case.group(1).split(" or "):
-                rows[int(value_id)] = signature
-        out[family] = rows
+    lines = [
+        line for line in CONTRACT_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert lines and lines[0] == "family\tvalue_id\tsignature", f"unexpected header in {CONTRACT_PATH}"
+    for line in lines[1:]:
+        parts = line.split("\t")
+        assert len(parts) == 3, f"malformed row in {CONTRACT_PATH}: {line!r}"
+        family, value_id_str, signature = parts
+        out.setdefault(family, {})[int(value_id_str)] = signature
     return out
 
 
-class RebuildTableTests(unittest.TestCase):
-    """The tables against the physics reader's C# source. The copies in tools/godot_reader_fixtures/ are tracked, so a
-    missing copy fails here: it must not turn into a silent skip."""
+class ContractTableTests(unittest.TestCase):
+    """The tables match tools/format_contracts/physics-value-ids.tsv (pinned from
+    onslaught-preservation formats/physics-round-value-ids.md). A missing contract file is a failure, not a skip."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        missing = [name for name in ("PhysicsRegistry.cs", "PhysicsRegistry.Families.cs") if not (REGISTRY / name).is_file()]
-        if missing:
-            raise AssertionError(f"the physics reader copies are missing from {REGISTRY}: {missing}")
+        if not CONTRACT_PATH.is_file():
+            raise AssertionError(f"physics contract table is missing: {CONTRACT_PATH}")
 
-    def test_every_value_class_reads_what_the_rebuild_reads(self):
-        signatures = rebuild_signatures()
+    def test_every_value_class_matches_the_contract(self):
+        signatures = load_contract_signatures()
         self.assertEqual(sorted(signatures), sorted(physics.VALUE_TABLES))
         for family, table in physics.VALUE_TABLES.items():
             with self.subTest(family=family):

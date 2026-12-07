@@ -38,7 +38,7 @@ caller controls stdout, including any redirection; never redirect these streams 
 folder. `stage --as-mod` is the one command that writes: tools/world_mod_stage.py builds exactly the folder the CE mod
 loader admits and publishes it through safe_generated_output (a destination inside the game folder is refused, nothing is
 replaced, mod.json is written last). It needs a CE build whose Mods section lists world files; its pins
-(--baseline-sha256, --model-sha256 and the base-world pair) are the identities world_edit_move.py's preview prints.
+(--baseline-sha256, --model-sha256 and the base-world pair) pin the level's world body and JSON model.
 """
 from __future__ import annotations
 
@@ -843,11 +843,11 @@ def cmd_encode(args) -> int:
     return 0
 
 
-MAX_MODEL_BYTES = 64 << 20  # world_edit_move.py's model ceiling
+MAX_MODEL_BYTES = 64 << 20  # bounded world JSON model ceiling
 
 
 def read_model_file(path: Path, label: str) -> bytes:
-    """A model JSON file as bytes, bounded; its SHA-256 is the identity world_edit_move.py's preview pins."""
+    """A model JSON file as bytes, bounded; its SHA-256 is checked against --model-sha256."""
     fd = _open_regular_nofollow(path, label=label)
     try:
         info = os.fstat(fd)
@@ -1046,8 +1046,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--ce-min", help="with --as-mod: the oldest CE version, such as 0.1.11")
     s.add_argument("--ce-max", help="with --as-mod: the newest CE version")
     s.add_argument("--base-world", type=nonempty_path, help="with --as-mod: an edited model for the level's base (BSWD) world")
-    s.add_argument("--baseline-sha256", help="with --as-mod: pin the level's own world body (world_edit_move.py's baseline)")
-    s.add_argument("--model-sha256", help="with --as-mod: pin the --world model (world_edit_move.py's model)")
+    s.add_argument("--baseline-sha256", help="with --as-mod: pin the level's own world body (SHA-256 of the level's world body)")
+    s.add_argument("--model-sha256", help="with --as-mod: pin the --world model (SHA-256 of the --world JSON file)")
     s.add_argument("--base-baseline-sha256", help="with --as-mod: pin the level's base world body")
     s.add_argument("--base-model-sha256", help="with --as-mod: pin the --base-world model")
     args = ap.parse_args(argv)

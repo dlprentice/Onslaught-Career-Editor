@@ -159,7 +159,7 @@ FAMILIES = (
     ("ogg-voice", lambda p: p.startswith("data/sounds/") and p.endswith(".ogg"),
      "voice", L_VOICE + "; " + L_OGG_READ, "tools/content_catalog.py (Ogg/Vorbis headers)", "catalogued"),
     ("bink-video", lambda p: p.startswith("data/video/") and p.endswith(".vid"),
-     "film", L_FMV + "; " + L_FEVIDEO + "; " + L_BRIEFING, "tools/export_video_manifest.py (hashes); "
+     "film", L_FMV + "; " + L_FEVIDEO + "; " + L_BRIEFING,
      "tools/content_catalog.py (Bink header)", "catalogued"),
     ("sfx-catalog", lambda p: p.startswith("data/sounds/") and p.endswith(".sfx"),
      "sound-event table", gtd.L_SFX_INIT + " -> " + L_SFX + " (the PC reads data\\sounds\\sounds.sfx only)",
@@ -3963,16 +3963,319 @@ def _absolutize_preserving_traversal(path: Path) -> Path:
     return Path(os.path.abspath(raw))
 
 
+
+_TARGET_WORLD_RE = re.compile(r"^data/worlds/world([0-9]{3})\.wrd$", re.IGNORECASE)
+_TARGET_ARCHIVE_LEVEL_RE = re.compile(r"^data/resources/([0-9]{3})_res_pc\.aya$", re.IGNORECASE)
+_TARGET_SHORT_NAME_RE = re.compile(r"~[0-9]")
+_TARGET_FORBIDDEN_CHARS = set('\\:*?"<>|')
+_TARGET_WINDOWS_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)}
+)
+_MAX_TARGET_CATALOG_BYTES = 128 << 20
+
+
+def _is_valid_mod_target_path(path: str) -> bool:
+    if not isinstance(path, str) or not path or len(path) > 240:
+        return False
+    if not path.startswith("data/") or path.endswith("/"):
+        return False
+    if any(not 0x20 <= ord(ch) < 0x7F or ch in _TARGET_FORBIDDEN_CHARS for ch in path):
+        return False
+    parts = path.split("/")
+    if len(parts) > 12:
+        return False
+    for part in parts:
+        if not part or part in (".", "..") or len(part) > 128:
+            return False
+        if part[0] == " " or part[-1] in (" ", "."):
+            return False
+        if _TARGET_SHORT_NAME_RE.search(part):
+            return False
+        if part.split(".", 1)[0].rstrip(" ").casefold() in _TARGET_WINDOWS_DEVICES:
+            return False
+    return True
+
+
+def _classify_target_kind(path: str, asset_types: set[str]) -> str:
+    low = path.casefold()
+    if _TARGET_WORLD_RE.fullmatch(low):
+        return "world"
+    if _TARGET_ARCHIVE_LEVEL_RE.fullmatch(low):
+        return "archive"
+    if low.startswith("data/resources/dxtntextures/") or low.startswith("data/resources/textures/"):
+        return "texture"
+    if low.startswith("data/resources/meshes/"):
+        return "mesh"
+    if low.startswith("data/sounds/") or low.startswith("data/music/"):
+        return "audio"
+    if low.startswith("data/video/"):
+        return "video"
+    if low.startswith("data/language/") or low.endswith((".dat", ".par", ".sfx")):
+        return "table"
+    if asset_types:
+        return sorted(asset_types)[0]
+    return "file"
+
+
+def _has_traversal_or_symlink(path: Path) -> bool:
+    raw = Path(path)
+    if ".." in raw.parts:
+        return True
+    abs_path = Path(os.path.abspath(raw))
+    current = Path(abs_path.anchor)
+    for component in abs_path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
+def _read_regular_catalog_bytes(path: Path, max_bytes: int = _MAX_TARGET_CATALOG_BYTES) -> bytes:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise CatalogInputError(f"refusing parent directory traversal in path: {path}")
+    abs_path = Path(os.path.abspath(raw))
+    parts = abs_path.parts
+    if len(parts) < 2:
+        raise CatalogInputError(f"{path}: must be a regular file")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    current_fd: int | None = None
+    try:
+        current_fd = os.open(parts[0], dir_flags)
+        for index, component in enumerate(parts[1:]):
+            is_last = index == len(parts) - 2
+            child_fd = os.open(component, file_flags if is_last else dir_flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = child_fd
+        fd = current_fd
+        current_fd = None
+    except OSError as error:
+        if current_fd is not None:
+            os.close(current_fd)
+        raise CatalogInputError(f"cannot open {path}: {error}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise CatalogInputError(f"{path}: must be a regular file (not a directory, FIFO or symlink)")
+        if info.st_size > max_bytes:
+            raise CatalogInputError(f"{path}: exceeds {max_bytes} byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                block = handle.read(65536)
+                if not block:
+                    break
+                total += len(block)
+                if total > max_bytes:
+                    raise CatalogInputError(f"{path}: exceeds {max_bytes} byte limit")
+                chunks.append(block)
+        return b"".join(chunks)
+    except OSError as error:
+        raise CatalogInputError(f"cannot read {path}: {error}") from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _iter_catalog_records(catalog_path: Path):
+    """Yield asset/file dicts from a content_catalog directory, .jsonl file, or .json file."""
+    raw = Path(catalog_path)
+    if _has_traversal_or_symlink(raw):
+        if raw.exists() or raw.is_symlink() or ".." in raw.parts:
+            raise CatalogInputError(f"refusing symlink or traversal in catalog path: {catalog_path}")
+        raise CatalogInputError(f"catalog not found: {catalog_path}")
+    target = Path(os.path.abspath(raw))
+    if target.is_dir():
+        try:
+            jsonl = discovery.resolve_path(target, "assets.jsonl")
+        except discovery.DiscoveryError as error:
+            raise CatalogInputError(f"{catalog_path}: {error}") from error
+        if jsonl is not None:
+            target = jsonl
+        else:
+            try:
+                candidates = sorted(discovery.matching_files(target, lambda name: name.endswith(".json")))
+            except discovery.DiscoveryError as error:
+                raise CatalogInputError(f"{catalog_path}: {error}") from error
+            if not candidates:
+                raise CatalogInputError(f"{catalog_path}: directory contains no assets.jsonl or .json catalog")
+            target = candidates[0]
+    if target.is_symlink() or not target.is_file():
+        raise CatalogInputError(f"catalog not found: {catalog_path}")
+
+    raw_bytes = _read_regular_catalog_bytes(target)
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise CatalogInputError(f"{target}: catalog is not valid UTF-8: {error}") from error
+
+    if target.suffix.casefold() == ".jsonl":
+        for lineno, line in enumerate(decoded.splitlines(), 1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                record = json.loads(text)
+            except json.JSONDecodeError as error:
+                raise CatalogInputError(f"{target}:{lineno}: invalid JSON: {error}") from error
+            if isinstance(record, dict):
+                yield record
+        return
+
+    try:
+        payload = json.loads(decoded)
+    except json.JSONDecodeError as error:
+        raise CatalogInputError(f"{target}: cannot read JSON catalog: {error}") from error
+    if isinstance(payload, list):
+        for record in payload:
+            if isinstance(record, dict):
+                yield record
+    elif isinstance(payload, dict):
+        for key in ("assets", "files", "records", "items"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                for record in value:
+                    if isinstance(record, dict):
+                        yield record
+                return
+        raise CatalogInputError(f"{target}: JSON object does not contain an assets/files/records list")
+    else:
+        raise CatalogInputError(f"{target}: unsupported catalog root type")
+
+
+def discover_catalog_targets(
+    catalog_path: Path,
+    *,
+    target_type: str = "all",
+    query: str = "",
+    limit: int | None = None,
+) -> dict[str, object]:
+    """Extract valid replaceable `data/...` target paths and level IDs from a Content Catalogue."""
+    containers: dict[str, set[str]] = {}
+    levels: set[int] = set()
+    records_read = 0
+
+    for record in _iter_catalog_records(catalog_path):
+        records_read += 1
+        rec_type = str(record.get("type") or "").strip()
+        source = record.get("source")
+        raw_path: str | None = None
+        if isinstance(source, dict) and isinstance(source.get("container"), str):
+            raw_path = source["container"]
+        elif isinstance(record.get("path"), str):
+            raw_path = record["path"]
+
+        if raw_path:
+            normalized = raw_path.replace("\\", "/")
+            if normalized.casefold().startswith("data/"):
+                normalized = "data/" + normalized[5:]
+            if _is_valid_mod_target_path(normalized):
+                containers.setdefault(normalized, set())
+                if rec_type:
+                    containers[normalized].add(rec_type)
+                match = _TARGET_ARCHIVE_LEVEL_RE.fullmatch(normalized)
+                if match:
+                    levels.add(int(match.group(1)))
+
+        if rec_type == "level":
+            level_obj = record.get("level")
+            if isinstance(level_obj, dict) and type(level_obj.get("number")) is int:
+                if 0 <= level_obj["number"] <= 999:
+                    levels.add(level_obj["number"])
+            elif type(record.get("levelNumber")) is int and 0 <= record["levelNumber"] <= 999:
+                levels.add(record["levelNumber"])
+
+    targets: list[dict[str, object]] = []
+    for path in sorted(containers):
+        kind = _classify_target_kind(path, containers[path])
+        targets.append(
+            {
+                "path": path,
+                "kind": kind,
+                "mode": "replace",
+                "catalogTypes": sorted(containers[path]),
+            }
+        )
+    for level in sorted(levels):
+        wrd = f"data/worlds/world{level:03d}.wrd"
+        if wrd not in containers:
+            targets.append(
+                {
+                    "path": wrd,
+                    "kind": "world",
+                    "mode": "add-or-replace",
+                    "level": level,
+                    "catalogTypes": ["level"],
+                }
+            )
+
+    wanted_type = (target_type or "all").strip().casefold()
+    wanted_query = (query or "").strip().casefold()
+    filtered = [
+        row
+        for row in targets
+        if (wanted_type == "all" or str(row["kind"]).casefold() == wanted_type)
+        and (not wanted_query or wanted_query in str(row["path"]).casefold())
+    ]
+    total_matching = len(filtered)
+    if limit is not None and limit >= 0:
+        filtered = filtered[:limit]
+
+    return {
+        "catalog": str(catalog_path),
+        "recordsRead": records_read,
+        "levels": sorted(levels),
+        "totalTargets": len(targets),
+        "matchingTargets": total_matching,
+        "targets": filtered,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", type=_nonempty_path, default=os.environ.get("BEA_GAME") or None)
     parser.add_argument("--out", type=_nonempty_path, default=ROOT / "local-data" / "content-catalog")
     parser.add_argument("--decomp", type=_nonempty_path, help="optional onslaught-decomp checkout: adds texture and mesh "
                         "names that game code looks up literally")
+    parser.add_argument("--catalog", type=_nonempty_path, help="existing content_catalog output dir, assets.jsonl, or JSON file for --list-targets")
+    parser.add_argument("--list-targets", action="store_true", help="list valid replaceable data/... paths and level IDs from --catalog")
+    parser.add_argument("--type", default="all", help="filter --list-targets by kind (all, texture, mesh, world, archive, audio, video, table)")
+    parser.add_argument("--filter", default="", help="case-insensitive substring filter for --list-targets")
+    parser.add_argument("--limit", type=int, default=None, help="maximum targets printed by --list-targets")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON for --list-targets")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
+    if args.list_targets:
+        if args.catalog is None:
+            parser.error("--list-targets requires --catalog <path>")
+        try:
+            report = discover_catalog_targets(
+                args.catalog, target_type=args.type, query=args.filter, limit=args.limit
+            )
+        except CatalogInputError as error:
+            parser.error(str(error))
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(
+                f"Catalog: {report['catalog']} "
+                f"({report['recordsRead']} records, {len(report['levels'])} levels, "
+                f"{report['matchingTargets']}/{report['totalTargets']} matching targets)"
+            )
+            for row in report["targets"]:
+                print(f"  [{row['kind']:7s}] ({row['mode']:14s}) {row['path']}")
+        return 0
     if args.game is None:
         parser.error("--game (or BEA_GAME) is required")
     game = _absolutize_preserving_traversal(args.game)

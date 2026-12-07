@@ -3449,5 +3449,55 @@ class FullAuditRegressionTests(unittest.TestCase):
                 self.assertEqual(rc, 1, gate_out.getvalue())
 
 
+
+class CatalogTargetDiscoveryTests(unittest.TestCase):
+    def test_discover_catalog_targets_jsonl_json_filtering_and_cli(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_dir = root / "cat"
+            cat_dir.mkdir()
+            rows = [
+                {"type": "texture", "source": {"container": "data/resources/dxtntextures/a.aya"}},
+                {"type": "mesh", "source": {"container": "DATA\\resources\\meshes\\m.aya"}},
+                {"type": "level", "source": {"container": "data/resources/100_res_pc.aya"}, "level": {"number": 100}},
+                {"type": "level", "level": {"number": True}},  # bool must not be treated as int level 1
+                {"type": "file", "path": "data/language/english.dat"},
+                {"type": "file", "path": "../escape.dat"},
+            ]
+            (cat_dir / "assets.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            report = catalog.discover_catalog_targets(cat_dir)
+            self.assertEqual([100], report["levels"])
+            paths = [row["path"] for row in report["targets"]]
+            self.assertIn("data/resources/dxtntextures/a.aya", paths)
+            self.assertIn("data/resources/meshes/m.aya", paths)
+            self.assertIn("data/worlds/world100.wrd", paths)
+            self.assertIn("data/language/english.dat", paths)
+            self.assertNotIn("../escape.dat", paths)
+
+            filtered = catalog.discover_catalog_targets(cat_dir, target_type="world", query="100", limit=1)
+            self.assertEqual(1, len(filtered["targets"]))
+            self.assertEqual("data/worlds/world100.wrd", filtered["targets"][0]["path"])
+
+            json_file = root / "catalog.json"
+            json_file.write_text(json.dumps({"assets": rows}), encoding="utf-8")
+            self.assertEqual(report["levels"], catalog.discover_catalog_targets(json_file)["levels"])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = catalog.main(["--catalog", str(cat_dir), "--list-targets", "--json"])
+            self.assertEqual(0, rc)
+            cli_report = json.loads(buf.getvalue())
+            self.assertEqual(report["totalTargets"], cli_report["totalTargets"])
+
+            sym = root / "link.json"
+            sym.symlink_to(json_file)
+            with self.assertRaises(catalog.CatalogInputError):
+                catalog.discover_catalog_targets(sym)
+            with self.assertRaises(SystemExit) as caught:
+                catalog.main(["--list-targets"])
+            self.assertEqual(2, caught.exception.code)
+
 if __name__ == "__main__":
     unittest.main()

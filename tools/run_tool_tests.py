@@ -38,14 +38,12 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/safe_generated_output_tests.py",),
     # AYA archive, texture and CMSH mesh/animation inspection suites.
     ("tools/aya_archive_inventory_tests.py",),
-    ("tools/aya_corpus_chunk_inventory.py", "--self-test"),
     ("tools/aya_cross_platform_compare_tests.py",),
     ("tools/aya_texture_fidelity_census_tests.py",),
     ("tools/cmsh_animation_usage_census_tests.py",),
     ("tools/cmsh_grammar_walk_tests.py",),
     ("tools/cmsh_static_preview_tests.py",),
     ("tools/model_transform_catalog_tests.py",),
-    ("tools/level_asset_xref_tests.py",),
     ("tools/dds_census_tests.py",),
     ("tools/dds_metadata_tests.py",),
     # JSON Content Catalogue and Content Inventory suites.
@@ -57,21 +55,10 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/particle_set_walk_tests.py",),
     ("tools/named_things_tests.py",),
     ("tools/game_tables_decode_tests.py",),
-    ("tools/export_asset_catalog_tests.py",),
-    ("tools/export_video_manifest.py", "--self-test"),
-    ("tools/export_language_corpus.py", "--self-test"),
     # World codec, mod staging, terrain and MSL compiler/inspector suites.
     ("tools/world_resources_encode_tests.py",),
     ("tools/inline_mesh_walk_tests.py",),
     ("tools/world_mod_stage_tests.py",),
-    ("tools/mod_starter_tests.py",),
-    ("tools/level888_build_tests.py",),
-    ("tools/level888_ps2_import_tests.py",),
-    ("tools/ps2_mesh_tests.py",),
-    ("tools/world_edit_preview_tests.py",),
-    ("tools/world_edit_move_tests.py",),
-    ("tools/world_thing_index_tests.py",),
-    ("tools/heightfield_lookup_tests.py",),
     ("tools/msl_compile_tests.py",),
     ("tools/mission_script_inspect_tests.py",),
     # Format and decoder suites.
@@ -82,7 +69,6 @@ SUITES: tuple[tuple[str, ...], ...] = (
     ("tools/language_dat_decode_tests.py",),
     ("tools/options_entries_decode_tests.py",),
     ("tools/xap_bank_walk_tests.py",),
-    ("tools/ps2_disc_tests.py",),
 )
 
 # Test files that are deliberately not in SUITES, each with why and where they run instead. The registry self-test fails for any

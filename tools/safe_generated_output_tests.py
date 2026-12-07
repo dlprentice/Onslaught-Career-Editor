@@ -219,30 +219,30 @@ class DescriptorPublicationTests(unittest.TestCase):
                 os.fstat(descriptors[0])
             self.assertEqual([], list(self.destination_root.glob(".*.tmp-*")))
 
-    def test_actual_video_manifest_caller_still_publishes_complete_outputs(self):
-        import export_video_manifest as video
-        payload = b"AUTH authored video metadata fixture"
+    def test_multi_file_caller_publishes_complete_outputs(self):
+        payload = b"AUTH authored metadata fixture"
         (self.source / "01.vid").write_bytes(payload)
-        paths = video.write_manifest_outputs(self.source, self.destination_root)
-        manifest = json.loads(paths[0].read_text())
-        self.assertEqual(1, manifest["summary"]["file_count"])
-        self.assertEqual(hashlib.sha256(payload).hexdigest(), manifest["files"][0]["sha256"])
-        self.assertIn("01.vid", paths[1].read_text())
+        manifest = {"summary": {"file_count": 1}, "files": [{"name": "01.vid", "sha256": hashlib.sha256(payload).hexdigest()}]}
+        json_path = self.destination_root / "manifest.json"
+        txt_path = self.destination_root / "manifest.txt"
+        with output.SecuredOutputRoot(self.destination_root, protected_sources=[self.source]) as secured:
+            secured.atomic_write_text(json_path, json.dumps(manifest))
+            secured.atomic_write_text(txt_path, "01.vid\n")
+        parsed = json.loads(json_path.read_text())
+        self.assertEqual(1, parsed["summary"]["file_count"])
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), parsed["files"][0]["sha256"])
+        self.assertIn("01.vid", txt_path.read_text())
         self.assertEqual(payload, (self.source / "01.vid").read_bytes())
 
-    def test_actual_video_manifest_caller_refuses_redirect_after_source_read(self):
-        import export_video_manifest as video
+    def test_multi_file_caller_refuses_redirect_after_source_read(self):
         (self.source / "01.vid").write_bytes(b"AUTH authored fixture")
         original = self.source / "manifest.json"
         original.write_bytes(b"original manifest-shaped source")
-        build = video.build_manifest
-        def swap(*args, **kwargs):
-            result = build(*args, **kwargs)
-            self.swap()
-            return result
-        with patch.object(video, "build_manifest", side_effect=swap), \
-                self.assertRaises(output.UnsafeGeneratedOutputError):
-            video.write_manifest_outputs(self.source, self.destination_root)
+        self.destination_root.mkdir(parents=True, exist_ok=True)
+        self.swap()
+        with self.assertRaises(output.UnsafeGeneratedOutputError):
+            with output.SecuredOutputRoot(self.destination_root, protected_sources=[self.source]) as secured:
+                secured.atomic_write_text(self.destination_root / "manifest.json", "{}")
         self.assertEqual(b"original manifest-shaped source", original.read_bytes())
 
     def test_case_variant_game_tree_is_rejected_on_case_sensitive_filesystems(self):

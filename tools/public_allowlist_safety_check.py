@@ -310,10 +310,6 @@ RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
         'local-lab/NOTES.md':
             'self-test fixture text for the header check, naming paths in the ignored lab folder',
     },
-    'tools/export_asset_catalog_tests.py': {
-        '/home/player/private.aya':
-            'a synthetic path in a unit test; no real account',
-    },
     'tools/md_link_check.py': {
         'local-lab/':
             'the scope note it prints says the ignored lab folder is invisible to the check',
@@ -325,10 +321,6 @@ RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
     'tools/msl_compile_tests.py': {
         '656e645f736372697074':
             'the ASCII bytes of the text end_script that ends every script record: a format constant the compiler writes, not game data',
-    },
-    'tools/world_edit_preview_tests.py': {
-        '0102030405060708090a':
-            'synthetic trailer bytes counting 01 to 0a, made up in the test',
     },
     'tools/worldheaders_decode_tests.py': {
         '/home/player/secret.dat':

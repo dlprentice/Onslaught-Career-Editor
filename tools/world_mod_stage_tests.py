@@ -518,18 +518,15 @@ class StageAsModTests(Base):
             if path.is_file():
                 self.assertEqual(1, path.stat().st_nlink)
 
-    def test_an_edit_made_by_the_move_tool_stages_with_the_pins_its_preview_printed(self) -> None:
-        baseline = self.root / "world200.wrd"
-        baseline.write_bytes(self.body)
-        move = [sys.executable, str(TOOLS / "world_edit_move.py"), str(baseline), "--thing", "0", "--position", "12.5", "3", "4"]
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        preview = subprocess.run(move, capture_output=True, timeout=60, env=env)
-        self.assertEqual(0, preview.returncode, preview.stderr)
-        report = json.loads(preview.stdout)["preview"]
-        pins = ["--baseline-sha256", report["baseline"]["sha256"], "--model-sha256", report["model"]["sha256"]]
-        emitted = subprocess.run([*move, *pins, "--emit-model", "--acknowledge-unvalidated"], capture_output=True, timeout=60, env=env)
-        self.assertEqual(0, emitted.returncode, emitted.stderr)
-        self.model_file.write_bytes(emitted.stdout)
+    def test_a_direct_json_thing_move_stages_with_matching_baseline_and_model_pins(self) -> None:
+        edited = json.loads(json.dumps(self.model))
+        edited["things"][0]["init"]["position"] = [12.5, 3.0, 4.0]
+        model_bytes = (json.dumps(edited, indent=2) + "\n").encode("utf-8")
+        self.model_file.write_bytes(model_bytes)
+        pins = [
+            "--baseline-sha256", hashlib.sha256(self.body).hexdigest(),
+            "--model-sha256", hashlib.sha256(model_bytes).hexdigest(),
+        ]
         result = self.cli(*self.stage_args("--world", str(self.model_file), *pins))
         self.assertEqual(0, result.returncode, result.stderr)
         mod = self.out / "tank-move"
