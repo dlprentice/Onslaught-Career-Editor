@@ -1,6 +1,6 @@
 # Onslaught Modding & Content Toolkit: agent guide
 
-Status: active — the single instruction file for this repository; `CLAUDE.md` only points here
+Status: active — the single instruction file for this repository
 Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: what this repository holds, which documents own its state, and the evidence, data, safety and licensing rules that apply here.
 
