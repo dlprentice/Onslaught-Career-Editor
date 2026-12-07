@@ -1,20 +1,16 @@
-# Local lab overlay
+# Local Lab Overlay
 
 Status: active — the ignored-directory boundary
-Last updated: 2026-11-21
+Last updated: 2026-12-07
 Summary: which ignored local paths own retail inputs and generated catalogue/inventory outputs, and what may be promoted into tracked source.
-
-This page records the ignored local-directory boundary. Public contributors do not need or receive maintainer lab inputs; [CONTRIBUTING.md](../CONTRIBUTING.md) owns public setup. Use your own licensed game files only when a tool needs them, and keep all game inputs and generated outputs ignored.
 
 ## Ignored local directories
 
-- **`local-data/`** (Git-ignored inside this checkout): default local home for Python virtual environments (`local-data/venv`), generated JSON Content Catalogues (`local-data/content-catalog`), Content Inventories (`local-data/content-inventory`), staged mod previews and other private local outputs.
-- **`local-lab/`** (Git-ignored, maintainer workstation only; absent in public clones and fresh worktrees): retained read-only retail specimens and historical evidence corpus. Fresh clones and child worktrees never copy this directory; pass explicit `--game` paths when running retail gates.
-- **`.artifacts/`** (Git-ignored): optional output directory for offline diagnostic reports such as `md_link_check.py` (without `--check-only`).
+Two git-ignored directories keep private retail inputs and generated outputs strictly out of Git:
 
-## Safety rules
+- `local-data/` — local generated outputs from Toolkit commands (JSON Content Catalogues, byte-level Content Inventories, texture/animation censuses and preview renders). Never committed; guarded by `python3 tools/check.py safety`.
+- `local-lab/` — optional maintainer symlink or local copy pointing at private read-only retail specimens and analysis artifacts outside the repository. Never committed and excluded from documentation checks.
 
-- Git ignore is a publication boundary, not a backup. Never run root-level `git clean -x` or `git clean -X`, and never bulk-stage ignored folders.
-- Do not store secrets or credentials inside ignored folders; use the system secret store.
-- Treat retail game installations and pristine specimens as read-only inputs; every Toolkit writer requires an explicit output directory outside the game tree.
-- Before committing any new fixture or metadata, retain only small authored or public-safe structures and verify with `npm run test:safety`. Retail binaries/assets, real saves, generated catalogues/inventories, raw captures and Ghidra databases stay local and untracked.
+## Promotion rule
+
+Only authored Python code, schemas, format-contract metadata tables (field offsets, token/ID tables with zero retail bytes), authored unit tests and documentation may be promoted into tracked source. Verify every change with `python3 tools/check.py`.

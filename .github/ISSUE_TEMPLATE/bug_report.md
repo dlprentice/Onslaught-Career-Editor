@@ -1,16 +1,10 @@
 ---
 name: Bug report
-about: "Report a problem with the Modding & Content Toolkit tools, schemas, lore or documentation (game docs: onslaught-preservation)"
+about: Report a bug in Onslaught Toolkit tools, schemas, lore or documentation
 title: "[Bug] "
 labels: bug
 assignees: ""
 ---
-
-<!--
-Status: active issue template
-Last updated: 2026-11-21 (repurposed for the Onslaught Modding & Content Toolkit)
-Summary: report Toolkit tool, catalogue, schema or documentation bugs without leaking retail data or private paths.
--->
 
 ## Area
 
@@ -20,12 +14,12 @@ Choose one:
 - [ ] Format decoders / World / MSL / Mod tools
 - [ ] Lore and documentation
 
-Issues with playing the game, Career/Backups/Mods/Editor UI or the launcher belong in [Onslaught CE's issues](https://github.com/dlprentice/onslaught-ce/issues); game format/mechanics docs belong in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/issues); Godot rebuild issues belong in [onslaught-godot](https://github.com/dlprentice/onslaught-godot/issues).
+Issues with playing the game, Career/Backups/Mods/Editor UI, `port/tools/mods.py` or the launcher belong in [Onslaught CE](https://github.com/dlprentice/onslaught-ce/issues); game format/mechanics docs belong in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation/issues); decompilation matching belongs in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp/issues).
 
 ## Environment
 
 - Operating system and version:
-- Python version (and whether `numpy`, `Pillow`, `jsonschema` are installed):
+- Python version (and optional packages `jsonschema`, `numpy`, `Pillow` if installed):
 - Commit SHA:
 - Game install (Steam, other retail copy, or none for authored tests):
 
@@ -40,8 +34,6 @@ What happened instead?
 ## Reproduction
 
 List the exact commands and minimal synthetic inputs that reproduce the problem. Remove local user paths, machine names and any retail game data.
-
-Do not attach game binaries, extracted assets, generated retail catalogues/inventories, saves, raw captures, secrets or unredacted private paths.
 
 ## Safety Check
 

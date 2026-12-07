@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an improvement to the Modding & Content Toolkit tools, schemas, lore or documentation
+about: Suggest an improvement to Onslaught Toolkit tools, schemas, lore or documentation
 title: "[Feature] "
 labels: enhancement
 assignees: ""
@@ -14,7 +14,7 @@ Choose one:
 - [ ] Format decoders / World / MSL / Mod tools
 - [ ] Lore and documentation
 
-Player-facing gameplay, Career/Backups/Mods/Editor UI and launcher requests belong in [Onslaught CE](https://github.com/dlprentice/onslaught-ce/issues); see [Where to contribute](https://github.com/dlprentice/Onslaught-Career-Editor/blob/main/CONTRIBUTING.md#where-to-contribute).
+Player-facing gameplay, Career/Backups/Mods/Editor UI and launcher requests belong in [Onslaught CE](https://github.com/dlprentice/onslaught-ce/issues); see [Where to contribute](https://github.com/dlprentice/onslaught-ce/blob/main/CONTRIBUTING.md#where-to-contribute).
 
 ## Problem
 

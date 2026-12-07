@@ -5,7 +5,7 @@ test_one_inline_mesh_of_the_profile_is_admitted and test_an_inline_mesh_the_load
 stager refuses what the loader refuses, and says why in the loader's words. The cases that concern the chunk around the stream (the reference name, the runtime id, the optional word,
 the kept flag, a second inline mesh) are in world_mod_stage_tests.py's structure table, which runs the whole archive walk.
 
-The builders are shared: world_mod_stage_tests.py and level888_build_tests.py make inline meshes with them."""
+The builders are shared: world_mod_stage_tests.py makes inline meshes with them."""
 from __future__ import annotations
 
 import ast

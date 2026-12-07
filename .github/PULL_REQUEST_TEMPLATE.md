@@ -10,7 +10,7 @@ Areas affected:
 - [ ] Format decoders / World / MSL / Mod tools
 - [ ] Lore and documentation
 
-Changes to Onslaught CE belong in [onslaught-ce](https://github.com/dlprentice/onslaught-ce); decompilation work belongs in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp); game documentation belongs in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation); Godot rebuild work belongs in [onslaught-godot](https://github.com/dlprentice/onslaught-godot).
+Changes to Onslaught CE belong in [onslaught-ce](https://github.com/dlprentice/onslaught-ce); decompilation work belongs in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp); game documentation belongs in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation).
 
 Main paths changed:
 
@@ -18,7 +18,7 @@ Out of scope:
 
 ## Validation
 
-Validation run (exact local commands and results):
+Validation run (`python3 tools/check.py` / `reuse lint` and exact results):
 
 Validation intentionally skipped (relevant commands and reason):
 
@@ -35,6 +35,6 @@ Validation intentionally skipped (relevant commands and reason):
 
 ## State And Risks
 
-Documentation state update (for example `CURRENT_CAPABILITIES.md`, `tools/README.md`, `PROJECT-INDEX.md`, or `none`):
+Documentation state update (for example `docs/CURRENT_CAPABILITIES.md`, `tools/README.md`, `docs/PROJECT-INDEX.md`, or `none`):
 
 Remaining risks or follow-ups:
