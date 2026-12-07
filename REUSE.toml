@@ -29,12 +29,11 @@ SPDX-License-Identifier = "GPL-3.0-only"
 
 # Documentation, lore and format-contract data tables. lore/** and lore-book/**
 # quote developers, interviews and articles; those quotations stay with their
-# authors (README.MD's licence table and onslaught-preservation's
+# authors (README.md's licence table and onslaught-preservation's
 # history/attribution.md).
 [[annotations]]
 path = [
     "*.md",
-    "*.MD",
     ".github/**",
     "docs/**",
     "lore/**",

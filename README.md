@@ -21,9 +21,9 @@ To contribute to any part of the project, start with [Where to contribute](CONTR
 | Explore the byte-matching decompilation | [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp) |
 | Ask a question or share an idea | [Onslaught CE Discussions](https://github.com/dlprentice/onslaught-ce/discussions) |
 | Contribute a change | [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
-| Choose the checks for a change | [VALIDATION.md](VALIDATION.md) |
-| Find where code and documents live | [PROJECT-INDEX.md](PROJECT-INDEX.md) |
-| See the direction, work queue and demonstrated capabilities | [GOAL.md](GOAL.md), [PROGRAM.md](PROGRAM.md) and [CURRENT_CAPABILITIES.md](CURRENT_CAPABILITIES.md) |
+| Choose the checks for a change | [VALIDATION.md](docs/VALIDATION.md) |
+| Find where code and documents live | [PROJECT-INDEX.md](docs/PROJECT-INDEX.md) |
+| See the direction, work queue and demonstrated capabilities | [GOAL.md](docs/GOAL.md), [PROGRAM.md](docs/PROGRAM.md) and [CURRENT_CAPABILITIES.md](docs/CURRENT_CAPABILITIES.md) |
 
 ## What this repository holds
 
@@ -69,7 +69,7 @@ The two forks under `references/` are pinned references, not contribution target
 | [`tests_shared/`](tests_shared/fixtures/README.md) | Narrow reviewed save regression fixture (`gold_career_save.bin`) used by inventory tests |
 | [`references/`](references/) | Pinned public `Onslaught` and `AYAResourceExtractor` submodules (source references, not proof of retail behavior) |
 
-[`PROJECT-INDEX.md`](PROJECT-INDEX.md) maps source ownership and dependencies; [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md) states what is demonstrated today and what is not. Retired surfaces (the Godot/.NET Companion GUI, WinUI v1.0.11, AppCore, CLI, Electron, Python GUI, WPF and the frozen copies of `rebuild/` and `reverse-engineering/`) remain in Git history; WinUI v1.0.11 release notes remain in [`CHANGELOG.md`](CHANGELOG.md).
+[`PROJECT-INDEX.md`](docs/PROJECT-INDEX.md) maps source ownership and dependencies; [`CURRENT_CAPABILITIES.md`](docs/CURRENT_CAPABILITIES.md) states what is demonstrated today and what is not. Retired surfaces (the Godot/.NET Companion GUI, WinUI v1.0.11, AppCore, CLI, Electron, Python GUI, WPF and the frozen copies of `rebuild/` and `reverse-engineering/`) remain in Git history; WinUI v1.0.11 release notes remain in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Setup and checks
 
@@ -116,7 +116,7 @@ python3 -B tools/content_inventory.py --game /path/to/game --out local-data/cont
 python3 -B tools/content_inventory_gate.py --game /path/to/game --inventory local-data/content-inventory
 ```
 
-Root [`package.json`](package.json) is the command authority; [`VALIDATION.md`](VALIDATION.md) selects the smallest gate for each change.
+Root [`package.json`](package.json) is the command authority; [`VALIDATION.md`](docs/VALIDATION.md) selects the smallest gate for each change.
 
 ## Data and mutation safety
 
@@ -126,7 +126,7 @@ Root [`package.json`](package.json) is the command authority; [`VALIDATION.md`](
 - Keep retail binaries, assets, generated catalogues/inventories, real saves, Ghidra databases, decompiler output, raw captures and secrets out of Git; `npm run test:safety` enforces the boundary.
 - No telemetry: nothing in this repository collects or sends usage data.
 
-The tracked regression fixture [`tests_shared/fixtures/gold_career_save.bin`](tests_shared/fixtures/README.md) is the reviewed exception to the no-save rule. See [`SECURITY.md`](SECURITY.md) and [`LOCAL_LAB_OVERLAY.md`](LOCAL_LAB_OVERLAY.md) for handling local inputs.
+The tracked regression fixture [`tests_shared/fixtures/gold_career_save.bin`](tests_shared/fixtures/README.md) is the reviewed exception to the no-save rule. See [`SECURITY.md`](SECURITY.md) and [`LOCAL_LAB_OVERLAY.md`](docs/LOCAL_LAB_OVERLAY.md) for handling local inputs.
 
 ## Licenses
 

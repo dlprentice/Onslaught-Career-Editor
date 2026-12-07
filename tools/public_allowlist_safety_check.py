@@ -340,9 +340,9 @@ RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
 # (a hex run, another private path or the same token in another file still fails).
 RETAIL_TEXT_ALLOW_PREFIX: dict[str, dict[str, str]] = {
     "AGENTS.md": {"local-lab/": "the repository guide names the ignored lab folder and the files it holds"},
-    "DOCUMENTATION.md": {"local-lab/": "the documentation guide says the ignored lab folder is outside the header and link checks"},
-    "LOCAL_LAB_OVERLAY.md": {"local-lab/": "this document describes the ignored lab folder and how a clone is pointed at it"},
-    "PROJECT-INDEX.md": {"local-lab/": "the project index says what the ignored lab folder holds"},
+    "docs/DOCUMENTATION.md": {"local-lab/": "the documentation guide says the ignored lab folder is outside the header and link checks"},
+    "docs/LOCAL_LAB_OVERLAY.md": {"local-lab/": "this document describes the ignored lab folder and how a clone is pointed at it"},
+    "docs/PROJECT-INDEX.md": {"local-lab/": "the project index says what the ignored lab folder holds"},
 }
 
 # A generated file that holds only authored synthetic data may carry every finding of one rule, in that file only.

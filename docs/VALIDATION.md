@@ -2,11 +2,11 @@
 
 Status: active — the gate-selection table
 Last updated: 2026-11-28 (updated `npm run test:tools` retail-skip note for `worldheaders_decode.py --self-test`)
-Summary: choosing the smallest local check that proves the contract you changed. Root [`package.json`](package.json) owns the npm shortcuts.
+Summary: choosing the smallest local check that proves the contract you changed. Root [`package.json`](../package.json) owns the npm shortcuts.
 
 Validation is proportional to the contract changed. The commands below are options, not a required sequence.
 
-Documentation, safety and authored tool tests use the [public prerequisites](README.MD#setup-and-checks) (Git, Python 3.12+ with `numpy`, `Pillow` and `jsonschema`, and initialized reference submodules for the full safety scan). No retail game installation, Godot or .NET SDK is required for authored tests. Retail verification gates require your own lawfully obtained installation of *Battle Engine Aquila*.
+Documentation, safety and authored tool tests use the [public prerequisites](../README.md#setup-and-checks) (Git, Python 3.12+ with `numpy`, `Pillow` and `jsonschema`, and initialized reference submodules for the full safety scan). No retail game installation, Godot or .NET SDK is required for authored tests. Retail verification gates require your own lawfully obtained installation of *Battle Engine Aquila*.
 
 | Change | Focused evidence |
 | --- | --- |

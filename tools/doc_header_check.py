@@ -56,7 +56,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKLOG_PATH = REPO_ROOT / "tools" / "doc_header_backlog.txt"
-STANDARD_PATH = "DOCUMENTATION.md"
+STANDARD_PATH = "docs/DOCUMENTATION.md"
 
 # The date DOCUMENTATION.md took effect. Used only by the wave-shard ratchet,
 # which gates its two optional fields on the shard's own `Reviewed at:` stamp
@@ -99,14 +99,14 @@ GOVERNANCE_PATHS = frozenset(
         "AGENTS.md",
         "CODE_OF_CONDUCT.md",
         "CONTRIBUTING.md",
-        "CURRENT_CAPABILITIES.md",
-        "DOCUMENTATION.md",
-        "GOAL.md",
-        "LOCAL_LAB_OVERLAY.md",
-        "PROGRAM.md",
-        "README.MD",
+        "README.md",
         "SECURITY.md",
-        "VALIDATION.md",
+        "docs/CURRENT_CAPABILITIES.md",
+        "docs/DOCUMENTATION.md",
+        "docs/GOAL.md",
+        "docs/LOCAL_LAB_OVERLAY.md",
+        "docs/PROGRAM.md",
+        "docs/VALIDATION.md",
     }
 )
 
@@ -1368,7 +1368,7 @@ def _self_test() -> int:
         ),
         (
             "governance needs no Evidence",
-            "GOAL.md",
+            "docs/GOAL.md",
             "# The goal\n\n> Status: standing objective\n> Date: 2026-07-27\n> Summary: what is wanted.\n\n## Body\n",
             [],
         ),
@@ -1387,8 +1387,8 @@ def _self_test() -> int:
 
     # classification
     class_cases = [
-        ("GOAL.md", CLASS_GOVERNANCE),
-        ("PROGRAM.md", CLASS_GOVERNANCE),
+        ("docs/GOAL.md", CLASS_GOVERNANCE),
+        ("docs/PROGRAM.md", CLASS_GOVERNANCE),
         ("reverse-engineering/RE-INDEX.md", CLASS_INDEX),
         ("reverse-engineering/save-file/_index.md", CLASS_INDEX),
         ("tools/README.md", CLASS_INDEX),

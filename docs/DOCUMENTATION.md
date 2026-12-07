@@ -5,7 +5,7 @@ Last updated: 2026-11-28 (updated retired local `reverse-engineering/` examples 
 Summary: every tracked document declares whether it is live, how old its claim
 is, and what it settles; a finding additionally declares whether its evidence is
 MEASURED, SOURCE, INFERRED or UNKNOWN, and names its specimen when it quotes
-shipped bytes. Enforced by [`tools/doc_header_check.py`](tools/doc_header_check.py).
+shipped bytes. Enforced by [`tools/doc_header_check.py`](../tools/doc_header_check.py).
 
 ---
 
@@ -91,7 +91,7 @@ two different jobs:
   falsified in the same block. That is a good document.
 
 - **`Summary:`** when the document makes no claim — an index, a guide, a
-  reference table (such as [`README.MD`](README.MD), [`tools/README.md`](tools/README.md),
+  reference table (such as [`README.md`](../README.md), [`tools/README.md`](../tools/README.md),
   or the archived `cli-parameters.md`).
 
 Say what your verdict rests on, and say explicitly when a prior note is
@@ -119,7 +119,7 @@ here:
 
 - **A bare grade is rejected.** `Evidence: MEASURED` with nothing after it is a
   label, not evidence. Name the capture, the byte comparison, the test, or the
-  source file and line. Per [`AGENTS.md`](AGENTS.md) (Ground rules): every behaviour claim cites a capture,
+  source file and line. Per [`AGENTS.md`](../AGENTS.md) (Ground rules): every behaviour claim cites a capture,
   byte comparison, focused test, or pinned source file and line.
 - **`UNKNOWN` is a passing value.** An honest unknown with a route to settling it
   is a good outcome; a plausible guess dressed as a fact is the failure mode that
@@ -250,7 +250,7 @@ Reachability is a separate diagnostic:
 
 ### The ratchet
 
-[`tools/doc_header_backlog.txt`](tools/doc_header_backlog.txt) lists the
+[`tools/doc_header_backlog.txt`](../tools/doc_header_backlog.txt) lists the
 documents that predate this standard. They are reported and do not fail.
 Everything else is enforced, so **a newly added document is gated from the moment
 it exists** — which is the only property that matters for stopping the corpus
@@ -325,7 +325,7 @@ cleanup batch. Prior wording and implementation history remain in Git.
 ## See also
 
 - [`VALIDATION.md`](VALIDATION.md) — choosing the smallest gate for a change.
-- [`AGENTS.md`](AGENTS.md) — the contributor guide, and the evidence rules this
+- [`AGENTS.md`](../AGENTS.md) — the contributor guide, and the evidence rules this
   standard mechanises.
 - [`GOAL.md`](GOAL.md) — the evidence partition the `Evidence:` grades follow.
 - [`rebuild/PROVENANCE.md`](https://github.com/dlprentice/onslaught-godot/blob/main/rebuild/PROVENANCE.md) in onslaught-godot — the

@@ -4,7 +4,7 @@ Status: active — the contributor entry point
 Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: which public repository takes which kind of work, what a first contribution needs and runs, what must never be added to the repository, and which checks a change owes.
 
-This public repository holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, format/modding tools (`tools/`), canonical lore (`lore/`, `lore-book/`) and the project overview ([`GOAL.md`](GOAL.md), [`PROGRAM.md`](PROGRAM.md)). Keep changes focused and use the existing validation gates.
+This public repository holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, format/modding tools (`tools/`), canonical lore (`lore/`, `lore-book/`) and the project overview ([`GOAL.md`](docs/GOAL.md), [`PROGRAM.md`](docs/PROGRAM.md)). Keep changes focused and use the existing validation gates.
 
 ## Where to contribute
 
@@ -21,7 +21,7 @@ Questions and ideas: https://github.com/dlprentice/onslaught-ce/discussions
 | The byte-matching decompilation: functions, tools, matching notes | [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp) | Generated repository, same import route. Matching requires your own copy of the game plus the compiler/SDK inputs its guide names. |
 | The Godot rebuild | [onslaught-godot](https://github.com/dlprentice/onslaught-godot) | Edited directly: pull requests are reviewed and merged there. |
 | How the game works: file formats, saves, mechanics, levels, engine | [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation) | Edited directly. Uses `onslaught-decomp` function names. |
-| The JSON Content Catalogue, Content Inventory, format decoders, mod-staging tools, lore and project goals/program ([GOAL.md](GOAL.md), [PROGRAM.md](PROGRAM.md)) | This repository, [Onslaught-Career-Editor](https://github.com/dlprentice/Onslaught-Career-Editor) | Edited directly. The former standalone Companion GUI was retired in favour of Onslaught CE's built-in screens. |
+| The JSON Content Catalogue, Content Inventory, format decoders, mod-staging tools, lore and project goals/program ([GOAL.md](docs/GOAL.md), [PROGRAM.md](docs/PROGRAM.md)) | This repository, [Onslaught-Career-Editor](https://github.com/dlprentice/Onslaught-Career-Editor) | Edited directly. The former standalone Companion GUI was retired in favour of Onslaught CE's built-in screens. |
 
 One rule for findings: function identity, naming and matching go to `onslaught-decomp`; behaviour, format and mechanics documentation goes to `onslaught-preservation`. The forks [dlprentice/Onslaught](https://github.com/dlprentice/Onslaught) and [dlprentice/AYAResourceExtractor](https://github.com/dlprentice/AYAResourceExtractor) under `references/` are pinned references, not contribution targets.
 
@@ -40,10 +40,10 @@ None of the authored checks need an invitation, a private repository, Godot, .NE
 
 Steps:
 
-1. Read [`README.MD`](README.MD), [`AGENTS.md`](AGENTS.md) and [`tools/README.md`](tools/README.md) (or the relevant lore/doc owner).
+1. Read [`README.md`](README.md), [`AGENTS.md`](AGENTS.md) and [`tools/README.md`](tools/README.md) (or the relevant lore/doc owner).
 2. Fork this repository and clone with submodules: `git clone --recurse-submodules https://github.com/<your-account>/Onslaught-Career-Editor.git` (or run `git submodule update --init --recursive` in an existing clone). Keep the recorded pins in `references/` unchanged unless intentionally updating a reference.
 3. Create a branch from upstream `main`: `git switch -c my-change`. Run the relevant checks before editing to establish your baseline.
-4. Make one focused change in the files that own it. Any new or edited Markdown file needs the `Status:`, `Last updated:` and `Summary:` header that [`DOCUMENTATION.md`](DOCUMENTATION.md) specifies (`tools/doc_header_check.py` enforces it). Any new `*_tests.py` file must be registered in `tools/run_tool_tests.py`.
+4. Make one focused change in the files that own it. Any new or edited Markdown file needs the `Status:`, `Last updated:` and `Summary:` header that [`DOCUMENTATION.md`](docs/DOCUMENTATION.md) specifies (`tools/doc_header_check.py` enforces it). Any new `*_tests.py` file must be registered in `tools/run_tool_tests.py`.
 5. Repeat the checks and keep their exact output.
 6. Push your branch to your fork and open a pull request against `dlprentice/Onslaught-Career-Editor`, filling in the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 
@@ -58,7 +58,7 @@ New code files start with an `SPDX-License-Identifier: GPL-3.0-only` comment.
 
 ## Files and retail inputs
 
-Never commit retail binaries, game assets, converted copies, generated catalogues/inventories, arbitrary saves, Ghidra databases or backups, decompiler output, decomp source, debugger logs, private captures, credentials or `.env*` files. Use ignored `local-data/` ([`LOCAL_LAB_OVERLAY.md`](LOCAL_LAB_OVERLAY.md)) for local inputs and generated outputs.
+Never commit retail binaries, game assets, converted copies, generated catalogues/inventories, arbitrary saves, Ghidra databases or backups, decompiler output, decomp source, debugger logs, private captures, credentials or `.env*` files. Use ignored `local-data/` ([`LOCAL_LAB_OVERLAY.md`](docs/LOCAL_LAB_OVERLAY.md)) for local inputs and generated outputs.
 
 - All Toolkit tools must treat the game installation as read-only and write outputs only to stdout, to fresh explicit output directories outside the game tree via `tools/safe_generated_output.py`, or (for `tools/level888_ps2_import.py stage`) to an explicit Onslaught CE user folder outside the game tree guarded by game-install conflict checks and backup/rename/rollback.
 - Save-related tools must start from real baselines and preserve unknown bytes rather than synthesizing `.bes` saves from scratch.
@@ -66,4 +66,4 @@ Never commit retail binaries, game assets, converted copies, generated catalogue
 
 ## Validation
 
-Use [`VALIDATION.md`](VALIDATION.md) to pick the smallest gate for your change. For documentation and payload boundary checks, run `npm run test:docs` and `npm run test:safety`; for tool changes, run the affected `*_tests.py` and `npm run test:tools`.
+Use [`VALIDATION.md`](docs/VALIDATION.md) to pick the smallest gate for your change. For documentation and payload boundary checks, run `npm run test:docs` and `npm run test:safety`; for tool changes, run the affected `*_tests.py` and `npm run test:tools`.

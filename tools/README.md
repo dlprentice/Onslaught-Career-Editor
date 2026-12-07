@@ -39,8 +39,8 @@ python -m pip install numpy Pillow jsonschema
 ## Documentation integrity
 
 - [`md_link_check.py`](md_link_check.py): validates every local Markdown path and heading anchor across tracked files (`--self-test` and `--check-only`).
-- [`md_reachability_check.py`](md_reachability_check.py): offline reachability diagnostic from `CLAUDE.md`, `AGENTS.md` and `README.MD` (optional; not part of `npm run test:docs`).
-- [`doc_header_check.py`](doc_header_check.py): enforces the header contract in [`DOCUMENTATION.md`](../DOCUMENTATION.md) (`Status:`, `Last updated:` / `Date:`, `Summary:` / `Verdict:`, plus `Evidence:` and `Specimen:` on findings). [`doc_header_backlog.txt`](doc_header_backlog.txt) sits at zero entries and must remain empty.
+- [`md_reachability_check.py`](md_reachability_check.py): offline reachability diagnostic from `AGENTS.md` and `README.md` (optional; not part of `npm run test:docs`).
+- [`doc_header_check.py`](doc_header_check.py): enforces the header contract in [`DOCUMENTATION.md`](../docs/DOCUMENTATION.md) (`Status:`, `Last updated:` / `Date:`, `Summary:` / `Verdict:`, plus `Evidence:` and `Specimen:` on findings). [`doc_header_backlog.txt`](doc_header_backlog.txt) sits at zero entries and must remain empty.
 
 ## Payload and output safety
 

@@ -4,7 +4,7 @@ Status: active — the single instruction file for this repository
 Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
 Summary: what this repository holds, which documents own its state, and the evidence, data, safety and licensing rules that apply here.
 
-This repository (`Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, asset/format decoders, mod-staging tools, canonical lore library and project overview. If guide files exist above this checkout on your machine, follow them too. Contributors start with [CONTRIBUTING.md](CONTRIBUTING.md#where-to-contribute) and [README.MD](README.MD#setup-and-checks); no private checkout is required.
+This repository (`Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, asset/format decoders, mod-staging tools, canonical lore library and project overview. If guide files exist above this checkout on your machine, follow them too. Contributors start with [CONTRIBUTING.md](CONTRIBUTING.md#where-to-contribute) and [README.md](README.md#setup-and-checks); no private checkout is required.
 
 ## What this is
 
@@ -12,7 +12,7 @@ A preservation and modding-tooling repository for *Battle Engine Aquila* (2003).
 
 - [`tools/`](tools/README.md): the `src/`-verified JSON Content Catalogue (`content_catalog.py`, `content_catalog.schema.json`, `content_catalog_gate.py`), Content Inventory (`content_inventory.py`, `content_inventory.schema.json`, `content_inventory_gate.py`), asset/format decoders and mod-staging utilities, plus repository doc/safety gates.
 - [`lore/`](lore/_index.md) and [`lore-book/`](lore-book/BOOK.md): canonical public lore and development history.
-- Project overview and coordination guides: [`GOAL.md`](GOAL.md), [`PROGRAM.md`](PROGRAM.md), [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md), [`PROJECT-INDEX.md`](PROJECT-INDEX.md) and [`VALIDATION.md`](VALIDATION.md).
+- Project overview and coordination guides: [`GOAL.md`](docs/GOAL.md), [`PROGRAM.md`](docs/PROGRAM.md), [`CURRENT_CAPABILITIES.md`](docs/CURRENT_CAPABILITIES.md), [`PROJECT-INDEX.md`](docs/PROJECT-INDEX.md) and [`VALIDATION.md`](docs/VALIDATION.md).
 
 Where related work lives:
 
@@ -23,9 +23,9 @@ Where related work lives:
 
 ## Checkouts and branches
 
-- Public contributions use fork and pull request per [CONTRIBUTING.md](CONTRIBUTING.md). Contributor checks need no private lab inputs or retail game files ([README.MD](README.MD#setup-and-checks)).
+- Public contributions use fork and pull request per [CONTRIBUTING.md](CONTRIBUTING.md). Contributor checks need no private lab inputs or retail game files ([README.md](README.md#setup-and-checks)).
 - `main` is the integration branch; topic branches merge when their focused gates pass. Never merge pre-flatten history branches.
-- Worktrees never receive a copied retail corpus; keep generated catalogues, inventories and scratch outputs in ignored `local-data/` ([LOCAL_LAB_OVERLAY.md](LOCAL_LAB_OVERLAY.md)).
+- Worktrees never receive a copied retail corpus; keep generated catalogues, inventories and scratch outputs in ignored `local-data/` ([LOCAL_LAB_OVERLAY.md](docs/LOCAL_LAB_OVERLAY.md)).
 
 ## Ground rules
 
@@ -40,12 +40,12 @@ Where related work lives:
 
 ## Reference routing
 
-- Source layout and ownership: [PROJECT-INDEX.md](PROJECT-INDEX.md)
-- Setup and commands: [README.MD](README.MD#setup-and-checks) and [package.json](package.json)
-- Gate selection: [VALIDATION.md](VALIDATION.md)
+- Source layout and ownership: [PROJECT-INDEX.md](docs/PROJECT-INDEX.md)
+- Setup and commands: [README.md](README.md#setup-and-checks) and [package.json](package.json)
+- Gate selection: [VALIDATION.md](docs/VALIDATION.md)
 - Tools catalogue and Python prerequisites: [tools/README.md](tools/README.md)
-- Documentation header standard: [DOCUMENTATION.md](DOCUMENTATION.md)
-- Ignored local data boundary: [LOCAL_LAB_OVERLAY.md](LOCAL_LAB_OVERLAY.md)
+- Documentation header standard: [DOCUMENTATION.md](docs/DOCUMENTATION.md)
+- Ignored local data boundary: [LOCAL_LAB_OVERLAY.md](docs/LOCAL_LAB_OVERLAY.md)
 - Security and private reporting: [SECURITY.md](SECURITY.md)
 
 ## Definition of done
