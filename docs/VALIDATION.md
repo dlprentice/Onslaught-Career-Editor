@@ -1,7 +1,7 @@
 # Validation
 
 Status: active — the gate-selection table
-Last updated: 2026-11-28 (updated `npm run test:tools` retail-skip note for `worldheaders_decode.py --self-test`)
+Last updated: 2026-11-28
 Summary: choosing the smallest local check that proves the contract you changed. Root [`package.json`](../package.json) owns the npm shortcuts.
 
 Validation is proportional to the contract changed. The commands below are options, not a required sequence.

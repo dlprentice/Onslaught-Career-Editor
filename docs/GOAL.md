@@ -1,7 +1,7 @@
 # The goal
 
 Status: standing maintainer objective; not complete
-Last updated: 2026-11-28 (updated Onslaught CE release-line reference to 0.1.17.x)
+Last updated: 2026-11-28
 Summary: what David wants from the Onslaught preservation ecosystem now, where each part is owned, and the evidence and safety rules that still apply.
 
 This is the maintainer's statement of what is wanted across the project. Measurements can correct implementation claims; they cannot narrow or mark this objective complete. Earlier Ghidra-campaign records remain in Git history and the private historical archive.

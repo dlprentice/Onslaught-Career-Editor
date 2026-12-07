@@ -1,7 +1,7 @@
 # Local lab overlay
 
 Status: active — the ignored-directory boundary
-Last updated: 2026-11-21 (updated for the repurposed Onslaught Modding & Content Toolkit)
+Last updated: 2026-11-21
 Summary: which ignored local paths own retail inputs and generated catalogue/inventory outputs, and what may be promoted into tracked source.
 
 This page records the ignored local-directory boundary. Public contributors do not need or receive maintainer lab inputs; [CONTRIBUTING.md](../CONTRIBUTING.md) owns public setup. Use your own licensed game files only when a tool needs them, and keep all game inputs and generated outputs ignored.

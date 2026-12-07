@@ -713,6 +713,8 @@ def main(argv: list[str]) -> int:
     if args.path is None:
         if "BEA_GAME" in os.environ and not os.environ["BEA_GAME"]:
             ap.error("BEA_GAME is set but empty")
+        if args.self_test and "BEA_GAME" not in os.environ:
+            ap.error("--self-test requires an explicit worldheaders.dat path or BEA_GAME (never implicitly reads Steam)")
         try:
             args.path = default_path(strict_collision=True)
         except WorldHeadersError as error:

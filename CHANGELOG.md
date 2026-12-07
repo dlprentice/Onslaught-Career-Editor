@@ -1,7 +1,7 @@
 # Onslaught Toolkit changelog
 
 Status: historical — the retired WinUI app's release record; no further entries
-Last updated: 2026-11-06 (evidence grade corrected and a pointer to current releases added; 2026-10-21: marked historical, the unreleased section and the never-published 1.0.12 candidate removed)
+Last updated: 2026-11-06
 Evidence: INFERRED — each entry summarises the release notes and tag for its version.
 Summary: per-version record of the retired WinUI app's releases, for downloaders
 who arrive from the Releases page. The WinUI app is no longer maintained.

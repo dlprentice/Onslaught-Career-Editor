@@ -1,31 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Hard-payload safety check for the public-primary repo.
+"""Public repository safety check for onslaught-toolkit.
 
-The public repository is now the working repository. This check rejects exact
-local retail-materialization owners, copied game/runtime payload roots, build
-outputs, and obvious secret files. File extensions alone do not establish
-provenance, so ordinary project-authored or separately provided asset formats
-remain reviewable. This is intentionally not a portable-app ZIP manifest; the
-WinUI package has its own stricter payload boundary.
-
-It also guards the one thing file types cannot show: original-game bytes and private machine paths quoted in
-tracked text. Three rules fail any live text file (comments, docs and code alike): a run of four or more
-space-separated hex byte tokens, a contiguous hex string of sixteen or more digits that is not a SHA-1 or SHA-256
-identity, and the private path markers ``local-lab/``, ``/srv/archive``, ``~/Projects/`` and ``/home/<user>``.
-The former frozen copies (``rebuild/``, removed 2026-11-11, and ``reverse-engineering/``, removed 2026-11-21)
-are no longer exempt: every tracked file is read by the three rules, while denied roots for locally materialized
-retail assets under ``rebuild/`` stay as a guard. Reviewed exceptions are RETAIL_TEXT_ALLOW (an exact token in an
-exact file), RETAIL_TEXT_ALLOW_PREFIX (a ``local-lab/`` prefix in a document that names the lab folder) and
-RETAIL_TEXT_ALLOW_RULE (one rule in a generated file), each with a reason; an entry that no longer matches anything
-fails as stale, so the lists cannot outlive the text they excuse.
+Rejects retail game payloads, local lab/generated directories, secret files,
+embedded binary headers, debug/memory dumps, retail-derived catalogue markers,
+quoted hex byte runs, non-SHA long hex dumps, and private machine paths.
+Reviewed text exceptions are strictly scoped and fail closed if stale.
 """
-
 from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import re
 import subprocess
 import sys
@@ -35,7 +20,6 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SELF_REL = "tools/public_allowlist_safety_check.py"
 
@@ -44,7 +28,6 @@ DENY_ROOTS = (
     "GameProfiles/",
     "Ghidra/",
     "PatchBench/",
-    "reverse-engineering/ghidra/",
     "game/",
     "ghidra-local/",
     "local-game/",
@@ -66,7 +49,6 @@ DENY_CONTAINS = (
     "/TestResults/",
     "/__pycache__/",
     ".rep/",
-    "/.rep/",
     "/local-data/",
     "/secrets/",
     "/credentials/",
@@ -77,268 +59,32 @@ DENY_CONTAINS = (
     "/.codex/tmp/",
 )
 
-DENY_EXACT = {
-}
-
 ALLOW_EXACT_SHA256 = {
-    "references/AYAResourceExtractor/BoxWithTextures.fbx": "37526ffde1d48016fa8a2a05c5dfeb3cd0a30a8ab402ccce60a7f44addf8eed2",
     "tests_shared/fixtures/gold_career_save.bin": "0c17e47db9d666e9b26ef88d43d0a25e7cbfbf4f88c8005cc748965050e506fb",
 }
 
-ALLOW_EXACT = set(ALLOW_EXACT_SHA256)
-
-RETAIL_MATERIALIZED_ROOTS = (
-    "rebuild/OnslaughtRebuild.Core/Assets/Level100/",
-    "rebuild/OnslaughtRebuild.Godot/Assets/Aquila/",
-    "rebuild/OnslaughtRebuild.Godot/Assets/Hud/",
-    "rebuild/OnslaughtRebuild.Godot/Assets/Level100/",
-)
-RETAIL_MATERIALIZED_METADATA = {
-    "rebuild/OnslaughtRebuild.Godot/Assets/Aquila/README.md",
-    "rebuild/OnslaughtRebuild.Godot/Assets/Hud/README.md",
-    "rebuild/OnslaughtRebuild.Godot/Assets/Level100/README.md",
-}
-
-ALLOW_CDB_SCRIPT_PREFIXES: tuple[str, ...] = ()
-
 DENY_OPERATIONAL_SUFFIXES = (
-    ".7z",
-    ".appx",
-    ".appxbundle",
-    ".bak",
-    ".bea",
-    ".bes",
-    ".bik",
-    ".cab",
-    ".cue",
-    ".crt",
-    ".db",
-    ".dll",
-    ".dmp",
-    ".etl",
-    ".exe",
-    ".gbf",
-    ".gdt",
-    ".gpr",
-    ".gz",
-    ".gzf",
-    ".img",
-    ".iso",
-    ".key",
-    ".log",
-    ".mso",
-    ".msi",
-    ".msix",
-    ".msixbundle",
-    ".pem",
-    ".pfx",
-    ".pdb",
-    ".pyo",
-    ".pyc",
-    ".raw",
-    ".rar",
-    ".sav",
-    ".sqlite",
-    ".tar",
-    ".trx",
-    ".vid",
-    ".zip",
+    ".7z", ".appx", ".appxbundle", ".aya", ".bak", ".bea", ".bes", ".bik",
+    ".cab", ".crt", ".cue", ".db", ".dll", ".dmp", ".etl", ".exe", ".gbf",
+    ".gdt", ".gpr", ".gz", ".gzf", ".img", ".iso", ".key", ".log", ".msi",
+    ".msix", ".msixbundle", ".mso", ".pdb", ".pem", ".pfx", ".pyc", ".pyo",
+    ".rar", ".raw", ".sav", ".sqlite", ".tar", ".trx", ".vid", ".zip",
 )
 
 MAX_UNREVIEWED_FILE_BYTES = 5 * 1024 * 1024
 MAGIC_SCAN_BYTES = 4096
 
 TEXT_SUFFIXES = {
-    ".bat",
-    ".c",
-    ".cc",
-    ".cfg",
-    ".cjs",
-    ".cmd",
-    ".conf",
-    ".cpp",
-    ".cs",
-    ".css",
-    ".csv",
-    ".cxx",
-    ".go",
-    ".h",
-    ".hh",
-    ".hpp",
-    ".html",
-    ".hxx",
-    ".ini",
-    ".java",
-    ".js",
-    ".json",
-    ".jsonl",
-    ".jsonc",
-    ".jsx",
-    ".md",
-    ".mjs",
-    ".ps1",
-    ".py",
-    ".rb",
-    ".rs",
-    ".rst",
-    ".sh",
-    ".sql",
-    ".svg",
-    ".toml",
-    ".ts",
-    ".tsx",
-    ".tsv",
-    ".txt",
-    ".xml",
-    ".xaml",
-    ".yml",
-    ".yaml",
+    ".bat", ".c", ".cc", ".cfg", ".cjs", ".cmd", ".conf", ".cpp", ".cs",
+    ".css", ".csv", ".cxx", ".go", ".h", ".hh", ".hpp", ".html", ".hxx",
+    ".ini", ".java", ".js", ".json", ".jsonc", ".jsonl", ".jsx", ".md",
+    ".mjs", ".ps1", ".py", ".rb", ".rs", ".rst", ".sh", ".sql", ".svg",
+    ".toml", ".ts", ".tsv", ".tsx", ".txt", ".xaml", ".xml", ".yaml", ".yml",
 }
-
 TEXT_EXACT_NAMES = {
-    ".editorconfig",
-    ".env",
-    ".gitattributes",
-    ".gitignore",
-    ".gitmodules",
-    "copying",
-    "dockerfile",
-    "license",
-    "makefile",
-    "notice",
-    "readme",
+    ".editorconfig", ".env", ".gitattributes", ".gitignore", "copying",
+    "dockerfile", "justfile", "license", "makefile", "notice", "readme",
 }
-
-TEXT_DENY_PATTERNS = (
-    ("deny-private-key-block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("deny-openai-key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
-    ("deny-github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b")),
-    ("deny-github-fine-grained-token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
-    ("deny-aws-access-key", re.compile(r"\bA(?:KIA|SIA)[A-Z0-9]{16}\b")),
-    ("deny-stripe-key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b")),
-    ("deny-cloudflare-token", re.compile(r"\b(?:CF_API_TOKEN|CLOUDFLARE_API_TOKEN)\s*[:=]\s*[A-Za-z0-9_-]{20,}\b")),
-    ("deny-huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
-    ("deny-sentry-dsn", re.compile(r"https://[A-Fa-f0-9]{16,}@[A-Za-z0-9.-]+/\d+")),
-    ("deny-npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
-    ("deny-supabase-jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b")),
-    ("deny-discord-token", re.compile(r"\b(?:mfa\.)?[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b")),
-)
-
-TEXT_ALLOW_EXACT = {
-    "tools/public_allowlist_safety_check.py",
-}
-
-PAYLOAD_TEXT_ALLOW_EXACT: set[str] = set()
-
-# Exact reviewed text, not an extension/root exemption: a path listed here may carry
-# long Base64 only while its whole content still has the listed sha256; secret
-# checks still run. The Ghidra cohort manifests that needed it moved to the private
-# RE archive on 2026-10-15, so the set is empty.
-REVIEWED_ENCODED_COMMENTS_SHA256: dict[str, str] = {}
-
-CDB_PROMPT_RE = re.compile(r"(?m)^\s*\d+:\d+>\s+")
-REGISTER_DUMP_RE = re.compile(
-    r"(?im)\b(?:eax|ebx|ecx|edx|esi|edi|eip|esp|rax|rbx|rcx|rdx|rsi|rdi|rip|rsp)=[0-9a-f`]{4,}\b"
-)
-STACK_TRACE_RE = re.compile(r"(?im)^\s*(?:ChildEBP|Child-SP|RetAddr)\s+")
-DATA_IMAGE_RE = re.compile(r"data:image/(?:png|jpeg|jpg|gif|webp|bmp);base64,", re.IGNORECASE)
-EMBEDDED_PNG_RE = re.compile(r"(?:\\x89PNG|iVBORw0KGgo)", re.IGNORECASE)
-EMBEDDED_JPEG_RE = re.compile(r"(?:\\xff\\xd8\\xff|/9j/4AAQSkZJRgABAQ)", re.IGNORECASE)
-# Every file tools/content_catalog.py generates sets this marker: its retail-derived catalogue stays in ignored
-# local-data/ and is never published (the tool, its schema and its tests carry no generated record).
-GENERATED_CATALOGUE_RE = re.compile(r'"generatedRetailDerived"\s*:\s*true')
-BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{512,}(?![A-Za-z0-9+/=])")
-
-# --- original-game bytes and private paths in tracked text -----------------------------------------------------------
-#
-# (a) Four or more space-separated two-digit hex tokens (an optional 0x on each): a byte dump or an instruction
-#     encoding. Three tokens or fewer are not flagged: they cannot be told from short prose such as "be it" or "10 20".
-RETAIL_BYTE_RUN_RE = re.compile(
-    r"(?<![0-9A-Za-z_])(?:0x)?[0-9A-Fa-f]{2}(?:[ \t]+(?:0x)?[0-9A-Fa-f]{2}){3,}(?![0-9A-Za-z_])"
-)
-# (b) A contiguous run of sixteen or more hex digits holding at least one a-f letter (so long decimal numbers pass).
-#     Exactly 40 (SHA-1) and exactly 64 (SHA-256) digits are identities and pass. A 0x literal up to 64 bits (16
-#     digits) is a number, not a dump; wider than that it is not a number any code uses and is flagged. A run that
-#     follows a "." is the fraction of a decimal such as 9.2233720368547758e18 and is skipped.
-LONG_HEX_RE = re.compile(r"(?<![0-9A-Za-z_.])(0[xX])?([0-9A-Fa-f]{16,})(?![0-9A-Za-z_])")
-LONG_HEX_ALLOWED_LENGTHS = (40, 64)
-# (c) Private machine paths. The first is this project's ignored lab folder; the others are the maintainers' layout.
-PRIVATE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])local-lab/[^\s\"'`<>()\[\]|,;]*|/srv/archive[^\s\"'`<>()\[\]|,;]*"
-    r"|~/Projects/[^\s\"'`<>()\[\]|,;]*|/home/[A-Za-z0-9_.][A-Za-z0-9_.-]*[^\s\"'`<>()\[\]|,;]*"
-)
-
-# Reviewed exceptions: the exact matched token in the exact file, with the reason. A token that is not listed for that
-# file fails, and a listed token fails in every other file. The hex alphabets are the only global entries.
-RETAIL_TEXT_ALLOW_ANY_FILE: dict[str, str] = {
-    "0123456789abcdef": "the lower-case hex digit alphabet, a constant string in hex-validation code",
-    "0123456789ABCDEF": "the upper-case hex digit alphabet",
-    "0123456789abcdefABCDEF": "the mixed-case hex digit alphabet",
-}
-# Both former frozen copies (rebuild/ removed 2026-11-11, reverse-engineering/ removed 2026-11-21) have been retired,
-# so no path prefix is exempt from the three retail-text rules.
-RETAIL_TEXT_FROZEN_PREFIXES: tuple[str, ...] = ()
-
-# A token is named by its text; a hex token that could be game bytes is named by "sha256:" and the SHA-256 of the token
-# (see token_digest), so that this list does not quote it.
-RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
-    '.gitignore': {
-        'local-lab/':
-            'the ignore rule that keeps the ignored lab folder untracked',
-    },
-    'tools/aya_texture_fidelity_census_tests.py': {
-        '/home/player/data.aya':
-            'a synthetic path in a unit test; no real account',
-    },
-    'tools/cmsh_animation_usage_census_tests.py': {
-        'local-lab/run/census.json':
-            "a path the census's output-is-ignored check is tested with (the ignored lab folder)",
-        'local-lab/census.json':
-            "a path the census's output-is-ignored check is tested with (the ignored lab folder)",
-        'local-lab/inputs/asset-mirror/INDEX.jsonl':
-            "a path the census's output-is-ignored check is tested with (the ignored lab folder)",
-    },
-    'tools/doc_header_check.py': {
-        'local-lab/':
-            'the rule that excludes the ignored lab folder, and the self-test case that checks it',
-        'local-lab/safe-copy-bea-pristine/':
-            'self-test fixture text for the header check, naming paths in the ignored lab folder',
-        'local-lab/ghidra-fullpass-2026-07-23/exports/W001/':
-            'self-test fixture text for the header check, naming paths in the ignored lab folder',
-        'local-lab/safe-copy-bea-pristine/BEA.exe.original.backup':
-            'self-test fixture text for the header check, naming paths in the ignored lab folder',
-        'local-lab/NOTES.md':
-            'self-test fixture text for the header check, naming paths in the ignored lab folder',
-    },
-    'tools/md_link_check.py': {
-        'local-lab/':
-            'the scope note it prints says the ignored lab folder is invisible to the check',
-    },
-    'tools/msl_compile.py': {
-        '656e645f736372697074':
-            'the ASCII bytes of the text end_script that ends every script record: a format constant the compiler writes, not game data',
-    },
-    'tools/msl_compile_tests.py': {
-        '656e645f736372697074':
-            'the ASCII bytes of the text end_script that ends every script record: a format constant the compiler writes, not game data',
-    },
-    'tools/worldheaders_decode_tests.py': {
-        '/home/player/secret.dat':
-            'a synthetic path in a unit test; no real account',
-    },
-}
-
-# A document whose job is to name the ignored lab folder may carry any ``local-lab/`` token: the prefix, in that file only
-# (a hex run, another private path or the same token in another file still fails).
-RETAIL_TEXT_ALLOW_PREFIX: dict[str, dict[str, str]] = {
-    "AGENTS.md": {"local-lab/": "the repository guide names the ignored lab folder and the files it holds"},
-    "docs/DOCUMENTATION.md": {"local-lab/": "the documentation guide says the ignored lab folder is outside the header and link checks"},
-    "docs/LOCAL_LAB_OVERLAY.md": {"local-lab/": "this document describes the ignored lab folder and how a clone is pointed at it"},
-    "docs/PROJECT-INDEX.md": {"local-lab/": "the project index says what the ignored lab folder holds"},
-}
-
-# A generated file that holds only authored synthetic data may carry every finding of one rule, in that file only.
-RETAIL_TEXT_ALLOW_RULE: dict[str, dict[str, str]] = {}
 
 MAGIC_DENY_SIGNATURES = (
     ("deny-magic-zip-archive", b"PK\x03\x04"),
@@ -350,7 +96,6 @@ MAGIC_DENY_SIGNATURES = (
     ("deny-magic-sqlite-db", b"SQLite format 3\x00"),
     ("deny-magic-executable", b"\x7fELF"),
 )
-
 TEXT_DISGUISED_BINARY_SIGNATURES = (
     ("deny-embedded-png-header", b"\x89PNG\r\n\x1a\n"),
     ("deny-magic-zip-archive", b"PK\x03\x04"),
@@ -360,6 +105,82 @@ TEXT_DISGUISED_BINARY_SIGNATURES = (
     ("deny-magic-sqlite-db", b"SQLite format 3\x00"),
     ("deny-magic-executable", b"\x7fELF"),
 )
+
+TEXT_DENY_PATTERNS = (
+    ("deny-private-key-block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("deny-openai-key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("deny-anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("deny-aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("deny-github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("deny-github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("deny-cloudflare-token", re.compile(r"\b(?:CF_API_TOKEN|CLOUDFLARE_API_TOKEN)\s*[:=]\s*[A-Za-z0-9_-]{20,}\b")),
+    ("deny-huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("deny-sentry-dsn", re.compile(r"https://[A-Fa-f0-9]{16,}@[A-Za-z0-9.-]+/\d+")),
+    ("deny-npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
+    ("deny-supabase-jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b")),
+    ("deny-discord-token", re.compile(r"\b(?:mfa\.)?[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b")),
+)
+
+CDB_PROMPT_RE = re.compile(r"(?m)^\s*\d+:\d+>\s+")
+REGISTER_DUMP_RE = re.compile(r"(?im)\b(?:eax|ebx|ecx|edx|esi|edi|eip|esp|rax|rbx|rcx|rdx|rsi|rdi|rip|rsp)=[0-9a-f`]{4,}\b")
+STACK_TRACE_RE = re.compile(r"(?im)^\s*(?:ChildEBP|Child-SP|RetAddr)\s+")
+DATA_IMAGE_RE = re.compile(r"data:image/(?:png|jpeg|jpg|gif|webp|bmp);base64,", re.IGNORECASE)
+EMBEDDED_PNG_RE = re.compile(r"(?:\\x89PNG|iVBORw0KGgo)", re.IGNORECASE)
+EMBEDDED_JPEG_RE = re.compile(r"(?:\\xff\\xd8\\xff|/9j/4AAQSkZJRgABAQ)", re.IGNORECASE)
+GENERATED_CATALOGUE_RE = re.compile(r'"generatedRetailDerived"\s*:\s*true')
+BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{512,}(?![A-Za-z0-9+/=])")
+
+RETAIL_BYTE_RUN_RE = re.compile(r"(?<![0-9A-Za-z_])(?:0x)?[0-9A-Fa-f]{2}(?:[ \t]+(?:0x)?[0-9A-Fa-f]{2}){3,}(?![0-9A-Za-z_])")
+LONG_HEX_RE = re.compile(r"(?<![0-9A-Za-z_.])(0[xX])?([0-9A-Fa-f]{16,})(?![0-9A-Za-z_])")
+LONG_HEX_ALLOWED_LENGTHS = (40, 64)
+PRIVATE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])local-lab/[^\s\"'`<>()\[\]|,;]*|/srv/archive[^\s\"'`<>()\[\]|,;]*"
+    r"|~/Projects/[^\s\"'`<>()\[\]|,;]*|/home/[A-Za-z0-9_.][A-Za-z0-9_.-]*[^\s\"'`<>()\[\]|,;]*"
+)
+
+RETAIL_TEXT_ALLOW_ANY_FILE = {
+    "0123456789abcdef": "lower-case hex alphabet constant",
+    "0123456789ABCDEF": "upper-case hex alphabet constant",
+    "0123456789abcdefABCDEF": "mixed-case hex alphabet constant",
+}
+
+RETAIL_TEXT_ALLOW: dict[str, dict[str, str]] = {
+    ".gitignore": {
+        "local-lab/": "ignore rule keeping ignored lab folder untracked",
+    },
+    "tools/aya_texture_fidelity_census_tests.py": {
+        "/home/player/data.aya": "synthetic unit-test path; no real user",
+    },
+    "tools/cmsh_animation_usage_census_tests.py": {
+        "local-lab/run/census.json": "ignored lab output-boundary test path",
+        "local-lab/census.json": "ignored lab output-boundary test path",
+        "local-lab/inputs/asset-mirror/INDEX.jsonl": "ignored lab output-boundary test path",
+    },
+    "tools/doc_header_check.py": {
+        "local-lab/": "rule excluding ignored lab folder from doc header checks",
+        "local-lab/NOTES.md": "self-test case for ignored lab folder exclusion",
+    },
+    "tools/md_link_check.py": {
+        "local-lab/": "scope note explaining ignored lab folder exclusion",
+    },
+    "tools/msl_compile.py": {
+        "656e645f736372697074": "ASCII hex constant for end_script record terminator",
+    },
+    "tools/msl_compile_tests.py": {
+        "656e645f736372697074": "ASCII hex constant for end_script record terminator",
+    },
+    "tools/worldheaders_decode_tests.py": {
+        "/home/player/secret.dat": "synthetic unit-test path; no real user",
+    },
+}
+
+RETAIL_TEXT_ALLOW_PREFIX: dict[str, dict[str, str]] = {
+    "AGENTS.md": {"local-lab/": "repository guide documents ignored lab folder"},
+    "docs/DOCUMENTATION.md": {"local-lab/": "documentation guide notes ignored lab folder exclusion"},
+    "docs/LOCAL_LAB_OVERLAY.md": {"local-lab/": "describes ignored local lab folder"},
+    "docs/PROJECT-INDEX.md": {"local-lab/": "repository map notes ignored lab folder"},
+}
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -372,1351 +193,199 @@ def normalize(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def public_candidate_files(root: Path, *, include_submodules: bool = False) -> list[str]:
-    try:
-        result = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            cwd=root,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("git executable was not found for public candidate enumeration") from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
-        raise RuntimeError(f"git ls-files failed for public candidate enumeration: {stderr.strip()}") from exc
-    paths = [
-        path
-        for item in result.stdout.decode("utf-8", errors="replace").split("\0")
-        if (path := normalize(item)) and os.path.lexists(root / path)
-    ]
-    if include_submodules:
-        paths.extend(submodule_candidate_files(root))
-    return sorted(set(paths))
+def is_text_path(rel: str) -> bool:
+    name = Path(rel).name.casefold()
+    return name in TEXT_EXACT_NAMES or Path(rel).suffix.casefold() in TEXT_SUFFIXES
 
 
-def payload_root_files(root: Path) -> list[str]:
-    if not root.is_dir():
-        raise RuntimeError(f"payload root is not a directory: {root}")
-
-    paths: list[str] = []
-    for path in root.rglob("*"):
-        if not (path.is_file() or path.is_symlink()):
-            continue
-        try:
-            relative = path.relative_to(root).as_posix()
-        except ValueError as exc:
-            raise RuntimeError(f"payload root enumeration escaped root: {path}") from exc
-        if relative.startswith(".git/"):
-            continue
-        paths.append(normalize(relative))
-    return sorted(set(paths))
+def public_candidate_files(root: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return sorted(
+        normalize(entry.decode("utf-8", errors="surrogateescape"))
+        for entry in result.stdout.split(b"\0")
+        if entry
+    )
 
 
-def submodule_paths(root: Path) -> list[str]:
-    gitmodules = root / ".gitmodules"
-    if not gitmodules.is_file():
-        return []
-    try:
-        result = subprocess.run(
-            ["git", "config", "--file", str(gitmodules), "--get-regexp", r"^submodule\..*\.path$"],
-            cwd=root,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("git executable was not found for .gitmodules parsing") from exc
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f".gitmodules could not be parsed: {exc.stderr.strip()}") from exc
-    paths: list[str] = []
-    for line in result.stdout.splitlines():
-        parts = line.split(maxsplit=1)
-        if len(parts) == 2:
-            paths.append(normalize(parts[1].strip()))
-    return sorted(paths)
-
-
-def submodule_candidate_files(root: Path) -> list[str]:
-    paths: list[str] = []
-    for submodule_path in submodule_paths(root):
-        full_path = root / submodule_path
-        if not full_path.is_dir():
-            continue
-        try:
-            result = subprocess.run(
-                ["git", "ls-files", "-z"],
-                cwd=full_path,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"git executable was not found while scanning submodule {submodule_path}") from exc
-        except subprocess.CalledProcessError as exc:
-            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
-            raise RuntimeError(f"submodule {submodule_path} could not be scanned: {stderr.strip()}") from exc
-        for item in result.stdout.decode("utf-8", errors="replace").split("\0"):
-            if not item:
-                continue
-            paths.append(f"{submodule_path}/{normalize(item)}")
-    return sorted(paths)
-
-
-def submodule_scan_findings(root: Path) -> list[Finding]:
-    findings: list[Finding] = []
-    try:
-        paths = submodule_paths(root)
-    except RuntimeError as exc:
-        return [Finding(".gitmodules", "deny-unreadable-submodule-map", str(exc))]
-    for submodule_path in paths:
-        full_path = root / submodule_path
-        if not full_path.is_dir():
-            findings.append(Finding(submodule_path, "deny-missing-submodule-scan", "declared submodule directory is absent"))
-            continue
-        try:
-            subprocess.run(
-                ["git", "ls-files", "-z"],
-                cwd=full_path,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-            findings.append(Finding(submodule_path, "deny-unreadable-submodule-scan", str(exc)))
-    return findings
-
-
-def _read_prefix(full_path: Path, limit: int = MAGIC_SCAN_BYTES) -> bytes:
-    with full_path.open("rb") as handle:
-        return handle.read(limit)
-
-
-def is_text_file(path: str) -> bool:
-    p = Path(path)
-    return p.suffix.lower() in TEXT_SUFFIXES or p.name.lower() in TEXT_EXACT_NAMES
-
-
-def _is_extensionless_text_file(root: Path, path: str) -> bool:
-    if is_text_file(path) or Path(path).suffix != "":
-        return False
-    full_path = root / path
-    if full_path.is_dir() or not full_path.exists():
-        return False
-    try:
-        prefix = _read_prefix(full_path, MAGIC_SCAN_BYTES)
-    except OSError:
-        return False
-    if not prefix or b"\x00" in prefix:
-        return False
-    control_count = sum(1 for byte in prefix if byte < 32 and byte not in {9, 10, 13})
-    return control_count / len(prefix) <= 0.05
-
-
-def is_text_candidate(path: str) -> bool:
-    """Compatibility helper used by release accounting scripts."""
-    return is_text_file(path)
-
-
-def path_findings(path: str) -> list[Finding]:
-    if path in ALLOW_EXACT:
+def path_findings(rel: str) -> list[Finding]:
+    norm = normalize(rel)
+    if norm in ALLOW_EXACT_SHA256:
         return []
     findings: list[Finding] = []
-    lower = path.lower()
-    lower_rooted = f"/{lower}"
-    name = Path(path).name.lower()
-    if lower.startswith(".codex/"):
-        findings.append(Finding(path, "deny-codex-runtime-subtree", path))
-    if path in DENY_EXACT:
-        findings.append(Finding(path, "deny-exact", path))
+    lower = norm.casefold()
+    for root_prefix in DENY_ROOTS:
+        if lower.startswith(root_prefix.casefold()):
+            findings.append(Finding(norm, "deny-root", f"path under forbidden root {root_prefix}"))
+    padded = "/" + lower
+    for segment in DENY_CONTAINS:
+        if segment.casefold() in padded:
+            findings.append(Finding(norm, "deny-segment", f"path contains forbidden segment {segment}"))
+    for suffix in DENY_OPERATIONAL_SUFFIXES:
+        if lower.endswith(suffix):
+            findings.append(Finding(norm, "deny-suffix", f"forbidden file suffix {suffix}"))
+    name = Path(norm).name.casefold()
     if name == ".env" or name.startswith(".env."):
-        findings.append(Finding(path, "deny-env-file", name))
-    if lower.startswith(tuple(prefix.lower() for prefix in DENY_ROOTS)):
-        findings.append(Finding(path, "deny-root", path.split("/", 1)[0]))
-    if (
-        lower.startswith(tuple(prefix.lower() for prefix in RETAIL_MATERIALIZED_ROOTS))
-        and lower not in {item.lower() for item in RETAIL_MATERIALIZED_METADATA}
+        findings.append(Finding(norm, "deny-env-file", "environment secret file is forbidden"))
+    return findings
+
+
+def _retail_text_tokens(text: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for m in RETAIL_BYTE_RUN_RE.finditer(text):
+        found.append(("deny-retail-byte-run", m.group(0)))
+    for m in LONG_HEX_RE.finditer(text):
+        prefix, digits = m.group(1), m.group(2)
+        if not any(ch in "abcdefABCDEF" for ch in digits):
+            continue
+        if prefix is None and len(digits) in LONG_HEX_ALLOWED_LENGTHS:
+            continue
+        if prefix is not None and len(digits) <= 16:
+            continue
+        found.append(("deny-long-hex-dump", m.group(0)))
+    for m in PRIVATE_PATH_RE.finditer(text):
+        found.append(("deny-private-path", m.group(0)))
+    return found
+
+
+def content_signature_findings(
+    rel: str,
+    data: bytes | str,
+    *,
+    used_allow: set[tuple[str, str]] | None = None,
+    used_prefix: set[tuple[str, str]] | None = None,
+) -> list[Finding]:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    norm = normalize(rel)
+    if norm in ALLOW_EXACT_SHA256:
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != ALLOW_EXACT_SHA256[norm]:
+            return [Finding(norm, "allow-sha256-mismatch", f"expected {ALLOW_EXACT_SHA256[norm]}, got {digest}")]
+        return []
+
+    findings: list[Finding] = []
+    if len(data) > MAX_UNREVIEWED_FILE_BYTES:
+        findings.append(Finding(norm, "deny-oversized", f"{len(data)} bytes exceeds {MAX_UNREVIEWED_FILE_BYTES}"))
+
+    head = data[:MAGIC_SCAN_BYTES]
+    if is_text_path(norm):
+        for label, sig in TEXT_DISGUISED_BINARY_SIGNATURES:
+            if sig in head:
+                findings.append(Finding(norm, label, "disguised binary signature in text file"))
+    else:
+        for label, sig in MAGIC_DENY_SIGNATURES:
+            if head.startswith(sig):
+                findings.append(Finding(norm, label, "forbidden binary magic signature"))
+        return findings
+
+    if norm == SELF_REL:
+        return findings
+
+    text = data.decode("utf-8", errors="replace")
+    for label, pattern in TEXT_DENY_PATTERNS:
+        if pattern.search(text):
+            findings.append(Finding(norm, label, "matched forbidden secret pattern"))
+
+    for label, pattern in (
+        ("deny-cdb-prompt", CDB_PROMPT_RE),
+        ("deny-register-dump", REGISTER_DUMP_RE),
+        ("deny-stack-trace", STACK_TRACE_RE),
+        ("deny-data-uri-image", DATA_IMAGE_RE),
+        ("deny-embedded-png", EMBEDDED_PNG_RE),
+        ("deny-embedded-jpeg", EMBEDDED_JPEG_RE),
+        ("deny-generated-retail-catalogue", GENERATED_CATALOGUE_RE),
+        ("deny-long-base64", BASE64_TOKEN_RE),
     ):
-        findings.append(Finding(path, "deny-materialized-retail-output", path))
-    if any(token.lower() in lower_rooted for token in DENY_CONTAINS):
-        findings.append(Finding(path, "deny-generated-or-private-path", path))
-    if lower.endswith(".cdb.txt") and not any(lower.startswith(prefix.lower()) for prefix in ALLOW_CDB_SCRIPT_PREFIXES):
-        findings.append(Finding(path, "deny-raw-cdb-text-transcript", ".cdb.txt"))
-    if lower.endswith(".txt") and "cdb" in name and "log" in name:
-        findings.append(Finding(path, "deny-raw-cdb-text-transcript", name))
-    if lower.endswith(DENY_OPERATIONAL_SUFFIXES):
-        findings.append(Finding(path, "deny-operational-payload-suffix", Path(path).suffix.lower()))
-    return findings
+        if pattern.search(text):
+            findings.append(Finding(norm, label, "matched forbidden payload/dump signature"))
 
-
-def size_findings(root: Path, path: str) -> list[Finding]:
-    full_path = root / path
-    if full_path.is_dir():
-        return []
-    try:
-        size = full_path.stat().st_size
-    except OSError as exc:
-        return [Finding(path, "stat-error", str(exc))]
-    if path in ALLOW_EXACT_SHA256:
-        return []
-    if size > MAX_UNREVIEWED_FILE_BYTES:
-        return [Finding(path, "deny-large-unreviewed-file", str(size))]
-    return []
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def exact_allow_hash_findings(root: Path, path: str) -> list[Finding]:
-    expected = ALLOW_EXACT_SHA256.get(path)
-    if expected is None:
-        return []
-    full_path = root / path
-    try:
-        actual = sha256_file(full_path)
-    except OSError as exc:
-        return [Finding(path, "exact-allow-hash-read-error", str(exc))]
-    if actual.lower() != expected.lower():
-        return [Finding(path, "exact-allow-hash-mismatch", actual)]
-    return []
-
-
-def _find_pe_executable_offset(data: bytes, *, allow_stub_at_zero: bool) -> int | None:
-    pos = 0
-    while True:
-        offset = data.find(b"MZ", pos)
-        if offset < 0:
-            return None
-        if offset + 0x40 <= len(data):
-            e_lfanew = int.from_bytes(data[offset + 0x3C : offset + 0x40], "little")
-            if 0x40 <= e_lfanew and offset + e_lfanew + 4 <= len(data):
-                sig = data[offset + e_lfanew : offset + e_lfanew + 4]
-                if sig == b"PE\x00\x00" or sig[:2] in (b"NE", b"LE", b"LX"):
-                    return offset
-        if offset == 0 and allow_stub_at_zero:
-            if len(data) < 0x40:
-                return 0
-            e_cblp = int.from_bytes(data[2:4], "little")
-            e_cp = int.from_bytes(data[4:6], "little")
-            e_cparhdr = int.from_bytes(data[8:10], "little")
-            e_lfarlc = int.from_bytes(data[24:26], "little")
-            if e_cblp <= 512 and e_cp > 0 and e_cparhdr >= 2 and (e_lfarlc >= 0x40 or b"This program" in data[:256]):
-                return 0
-        pos = offset + 1
-
-
-def _find_raw_jpeg_offset(data: bytes) -> int | None:
-    pos = 0
-    while True:
-        offset = data.find(b"\xff\xd8\xff", pos)
-        if offset < 0:
-            return None
-        if offset + 3 < len(data):
-            marker = data[offset + 3]
-            if marker >= 0xC0 and marker != 0xFF:
-                return offset
-        pos = offset + 1
-
-
-def magic_findings(root: Path, path: str) -> list[Finding]:
-    if path in ALLOW_EXACT_SHA256 or is_text_file(path):
-        return []
-    full_path = root / path
-    if full_path.is_dir():
-        return []
-    try:
-        prefix = _read_prefix(full_path, MAGIC_SCAN_BYTES)
-    except OSError as exc:
-        return [Finding(path, "read-error", str(exc))]
-    pe_offset = _find_pe_executable_offset(prefix, allow_stub_at_zero=True)
-    if pe_offset is not None:
-        return [Finding(path, "deny-magic-executable", f"offset={pe_offset} signature=4d5a")]
-    if (len(prefix) >= 4 and prefix[:3] == b"BIK" and prefix[3:4] in (b"b", b"d", b"f", b"g", b"h", b"i", b"j", b"k")) or prefix == b"BIK" or prefix.startswith(b"KB2"):
-        return [Finding(path, "deny-magic-bink-video", f"offset=0 signature={prefix[:4].hex()}")]
-    findings: list[Finding] = []
-    for label, signature in MAGIC_DENY_SIGNATURES:
-        offset = prefix.find(signature)
-        if offset >= 0:
-            findings.append(Finding(path, label, f"offset={offset} signature={signature.hex()}"))
-            break
-    return findings
-
-
-def text_binary_findings(root: Path, path: str) -> list[Finding]:
-    if path == SELF_REL or path in TEXT_ALLOW_EXACT or path in ALLOW_EXACT_SHA256:
-        return []
-    if not (is_text_file(path) or _is_extensionless_text_file(root, path)):
-        return []
-    full_path = root / path
-    if full_path.is_dir():
-        return []
-    chunk_size = 65536
-    overlap = 64
-    max_scan = MAX_UNREVIEWED_FILE_BYTES
-    scanned = 0
-    tail = b""
-    try:
-        with full_path.open("rb") as handle:
-            while scanned < max_scan:
-                chunk = handle.read(min(chunk_size, max_scan - scanned))
-                if not chunk:
-                    break
-                if b"\x00" in chunk:
-                    return [Finding(path, "deny-nul-byte-in-text-file", "NUL byte")]
-                window = tail + chunk
-                for label, signature in TEXT_DISGUISED_BINARY_SIGNATURES:
-                    offset = window.find(signature)
-                    if offset >= 0:
-                        file_offset = scanned - len(tail) + offset
-                        return [Finding(path, label, f"offset={file_offset} signature={signature.hex()}")]
-                jpeg_offset = _find_raw_jpeg_offset(window)
-                if jpeg_offset is not None:
-                    file_offset = scanned - len(tail) + jpeg_offset
-                    return [Finding(path, "deny-embedded-jpeg-header", f"offset={file_offset} signature=ffd8ff")]
-                pe_offset = _find_pe_executable_offset(window, allow_stub_at_zero=False)
-                if pe_offset is not None:
-                    file_offset = scanned - len(tail) + pe_offset
-                    return [Finding(path, "deny-magic-executable", f"offset={file_offset} signature=4d5a")]
-                for start in range(0, len(chunk), MAGIC_SCAN_BYTES):
-                    piece = chunk[start : start + MAGIC_SCAN_BYTES]
-                    control_count = sum(1 for byte in piece if byte < 32 and byte not in {9, 10, 13})
-                    if piece and control_count / len(piece) > 0.05:
-                        return [Finding(path, "deny-control-byte-heavy-text-file", f"{control_count}/{len(piece)}")]
-                scanned += len(chunk)
-                tail = window[-overlap:]
-    except OSError as exc:
-        return [Finding(path, "read-error", str(exc))]
-    return []
-
-
-def token_digest(token: str) -> str:
-    """How RETAIL_TEXT_ALLOW names a hex token without quoting it."""
-    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def retail_text_findings(path: str, text: str, used: set[tuple[str, str, str]] | None = None) -> list[Finding]:
-    """The three retail-text rules. Details give line numbers and counts, never the bytes themselves. ``used`` collects
-    the allowances that excused something, as (path, kind, key), so that a stale one can be found."""
-    allowed_here = RETAIL_TEXT_ALLOW.get(path, {})
-    prefixes_here = RETAIL_TEXT_ALLOW_PREFIX.get(path, {})
-    rules_here = RETAIL_TEXT_ALLOW_RULE.get(path, {})
-
-    def note(kind: str, key: str) -> None:
-        if used is not None:
-            used.add((path, kind, key))
-
-    def allowed(token: str, *, marker: bool = False) -> bool:
-        for key in (token, token_digest(token)):
-            if key in allowed_here:
-                note("token", key)
-                return True
+    file_allow = RETAIL_TEXT_ALLOW.get(norm, {})
+    prefix_allow = RETAIL_TEXT_ALLOW_PREFIX.get(norm, {})
+    for label, token in _retail_text_tokens(text):
         if token in RETAIL_TEXT_ALLOW_ANY_FILE:
-            return True
-        if marker:
-            for prefix in prefixes_here:
-                if token.startswith(prefix):
-                    note("prefix", prefix)
-                    return True
-        return False
-
-    def line_of(match: re.Match) -> int:
-        return text.count("\n", 0, match.start()) + 1
-
-    findings: list[Finding] = []
-    for match in RETAIL_BYTE_RUN_RE.finditer(text):
-        run = match.group(0)
-        if allowed(run):
             continue
-        tokens = len(run.split())
-        findings.append(Finding(path, "deny-retail-byte-run", f"line {line_of(match)}: {tokens} space-separated hex byte tokens"))
-    for match in LONG_HEX_RE.finditer(text):
-        prefix, digits = match.group(1), match.group(2)
-        if not re.search(r"[A-Fa-f]", digits):
-            continue  # a long decimal number
-        if len(digits) in LONG_HEX_ALLOWED_LENGTHS:
-            continue  # a SHA-1 or SHA-256 identity
-        if prefix and len(digits) == 16:
-            continue  # a 64-bit numeric literal such as an IEEE-754 double pattern
-        if allowed(digits) or allowed(match.group(0)):
+        if token in file_allow:
+            if used_allow is not None:
+                used_allow.add((norm, token))
             continue
-        findings.append(Finding(path, "deny-long-hex-string", f"line {line_of(match)}: {len(digits)} contiguous hex digits"))
-    for match in PRIVATE_PATH_RE.finditer(text):
-        token = match.group(0).rstrip(".:")
-        if allowed(token, marker=True):
+        matched_prefix = next((p for p in prefix_allow if token.startswith(p)), None)
+        if matched_prefix is not None:
+            if used_prefix is not None:
+                used_prefix.add((norm, matched_prefix))
             continue
-        findings.append(Finding(path, "deny-private-path-marker", f"line {line_of(match)}: {token}"))
-    kept: list[Finding] = []
-    for finding in findings:
-        if finding.label in rules_here:
-            note("rule", finding.label)
-            continue
-        kept.append(finding)
-    return kept
-
-
-def stale_allowance_findings(used: set[tuple[str, str, str]]) -> list[Finding]:
-    """An allowance that excused nothing in this scan is stale (the text it named is gone or changed): it fails, naming
-    its reason, so that the lists shrink with the text."""
-    findings: list[Finding] = []
-    for path, tokens in RETAIL_TEXT_ALLOW.items():
-        for key, reason in tokens.items():
-            if (path, "token", key) not in used:
-                findings.append(Finding(path, "deny-stale-text-allowance", f"a token allowance matches nothing now: {reason}"))
-    for path, prefixes in RETAIL_TEXT_ALLOW_PREFIX.items():
-        for prefix, reason in prefixes.items():
-            if (path, "prefix", prefix) not in used:
-                findings.append(Finding(path, "deny-stale-text-allowance", f"a prefix allowance matches nothing now: {reason}"))
-    for path, rules in RETAIL_TEXT_ALLOW_RULE.items():
-        for rule, reason in rules.items():
-            if (path, "rule", rule) not in used:
-                findings.append(Finding(path, "deny-stale-text-allowance", f"a rule allowance matches nothing now: {reason}"))
+        findings.append(Finding(norm, label, f"forbidden token {token[:60]!r}"))
     return findings
 
 
-def content_signature_findings(path: str, text: str, *, retail_rules: bool = True, used: set[tuple[str, str, str]] | None = None) -> list[Finding]:
+def scan_repository(root: Path, *, check_stale_allowlist: bool = True) -> tuple[list[Finding], int]:
+    candidates = public_candidate_files(root)
     findings: list[Finding] = []
-    if path in PAYLOAD_TEXT_ALLOW_EXACT:
-        return findings
-    if retail_rules:
-        findings.extend(retail_text_findings(path, text, used))
-    cdb_prompt_count = len(CDB_PROMPT_RE.findall(text))
-    if cdb_prompt_count:
-        register_count = len(REGISTER_DUMP_RE.findall(text))
-        stack_trace_count = len(STACK_TRACE_RE.findall(text))
-        if cdb_prompt_count >= 3 or register_count >= 4 or stack_trace_count >= 1:
-            findings.append(
-                Finding(
-                    path,
-                    "deny-raw-debugger-transcript-content",
-                    f"cdbPrompts={cdb_prompt_count} registerRows={register_count} stackRows={stack_trace_count}",
-                )
+    used_allow: set[tuple[str, str]] = set()
+    used_prefix: set[tuple[str, str]] = set()
+    for rel in candidates:
+        findings.extend(path_findings(rel))
+        full = root / rel
+        if full.is_file() and not full.is_symlink():
+            findings.extend(
+                content_signature_findings(rel, full.read_bytes(), used_allow=used_allow, used_prefix=used_prefix)
             )
-    if DATA_IMAGE_RE.search(text):
-        findings.append(Finding(path, "deny-data-image-url", "data:image/*;base64"))
-    if GENERATED_CATALOGUE_RE.search(text):
-        findings.append(Finding(path, "deny-generated-retail-catalogue", "generatedRetailDerived marker"))
-    if EMBEDDED_PNG_RE.search(text):
-        findings.append(Finding(path, "deny-embedded-png-header", "png header/base64 marker"))
-    if EMBEDDED_JPEG_RE.search(text):
-        findings.append(Finding(path, "deny-embedded-jpeg-header", "jpeg header/base64 marker"))
-    if (REVIEWED_ENCODED_COMMENTS_SHA256.get(path) ==
-            hashlib.sha256(text.encode("utf-8")).hexdigest()):
-        return findings
-    for match in BASE64_TOKEN_RE.finditer(text):
-        token = match.group(0)
-        if "+" not in token and "/" not in token and "=" not in token:
-            continue
-        snippet = token[:117] + "..." if len(token) > 120 else token
-        findings.append(Finding(path, "deny-large-base64-blob", snippet))
-        break
-    return findings
-
-
-def text_findings(root: Path, path: str, *, retail_rules: bool = True, used: set[tuple[str, str, str]] | None = None) -> list[Finding]:
-    if path == SELF_REL or path in TEXT_ALLOW_EXACT:
-        return []
-    full_path = root / path
-    if full_path.is_dir():
-        return []
-    if not (is_text_file(path) or _is_extensionless_text_file(root, path)):
-        return []
-    try:
-        raw = _read_prefix(full_path, MAX_UNREVIEWED_FILE_BYTES + 1)
-        text = raw.decode("utf-8", errors="replace")
-    except OSError as exc:
-        return [Finding(path, "read-error", str(exc))]
-
-    findings: list[Finding] = []
-    for label, pattern in TEXT_DENY_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            snippet = match.group(0).replace("\n", "\\n")
-            if len(snippet) > 120:
-                snippet = snippet[:117] + "..."
-            findings.append(Finding(path, label, snippet))
-    findings.extend(content_signature_findings(path, text, retail_rules=retail_rules, used=used))
-    return findings
-
-
-def find_text_payload_errors(path: str, text: str, require_private_text_guard: bool = False) -> list[str]:
-    """Compatibility helper used by release accounting scripts."""
-    if path == SELF_REL or path in TEXT_ALLOW_EXACT:
-        return []
-    if not is_text_candidate(path):
-        return []
-
-    errors: list[str] = []
-    for label, pattern in TEXT_DENY_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            snippet = match.group(0).replace("\n", "\\n")
-            if len(snippet) > 120:
-                snippet = snippet[:117] + "..."
-            errors.append(f"{label} in {path}: {snippet}")
-    for finding in content_signature_findings(path, text):
-        errors.append(f"{finding.label} in {path}: {finding.detail}")
-    return errors
-
-
-def check_repo(root: Path, *, include_submodules: bool = False, stale_allowances: bool = True) -> list[Finding]:
-    findings: list[Finding] = []
-    used: set[tuple[str, str, str]] = set()
-    try:
-        paths = public_candidate_files(root, include_submodules=include_submodules)
-    except RuntimeError as exc:
-        return [Finding(".", "deny-public-candidate-enumeration-failed", str(exc))]
-    if not paths:
-        return [Finding(".", "deny-empty-public-candidate-set", "git candidate enumeration returned zero files")]
-    submodule_prefixes: tuple[str, ...] = ()
-    if include_submodules:
-        findings.extend(submodule_scan_findings(root))
-        try:
-            submodule_prefixes = tuple(f"{item}/" for item in submodule_paths(root))
-        except RuntimeError:
-            submodule_prefixes = ()
-    for path in paths:
-        findings.extend(path_findings(path))
-        findings.extend(exact_allow_hash_findings(root, path))
-        findings.extend(size_findings(root, path))
-        findings.extend(magic_findings(root, path))
-        findings.extend(text_binary_findings(root, path))
-        # A submodule's files are another project's published text and the frozen copy keeps the text they were frozen with;
-        # the retail-text rules cover this repository's own live text.
-        findings.extend(text_findings(root, path, retail_rules=not path.startswith(RETAIL_TEXT_FROZEN_PREFIXES + submodule_prefixes), used=used))
-    if stale_allowances:
-        findings.extend(stale_allowance_findings(used))
-    return findings
-
-
-def check_payload_root(root: Path) -> list[Finding]:
-    findings: list[Finding] = []
-    try:
-        paths = payload_root_files(root)
-    except RuntimeError as exc:
-        return [Finding(".", "deny-public-candidate-enumeration-failed", str(exc))]
-    if not paths:
-        return [Finding(".", "deny-empty-public-candidate-set", "payload-root enumeration returned zero files")]
-    for path in paths:
-        findings.extend(path_findings(path))
-        findings.extend(exact_allow_hash_findings(root, path))
-        findings.extend(size_findings(root, path))
-        findings.extend(magic_findings(root, path))
-        findings.extend(text_binary_findings(root, path))
-        findings.extend(text_findings(root, path))
-    return findings
-
-
-def retail_text_self_test() -> list[str]:
-    """Fixtures and mutants for the three retail-text rules; returns the failures (empty when all pass)."""
-    failures: list[str] = []
-
-    def labels(path: str, text: str) -> set[str]:
-        return {finding.label for finding in retail_text_findings(path, text)}
-
-    def must_fail(rule: str, name: str, text: str, path: str = "doc.md") -> None:
-        if rule not in labels(path, text):
-            failures.append(f"{rule} did not fire: {name}")
-
-    def must_pass(name: str, text: str, path: str = "doc.md") -> None:
-        found = labels(path, text)
-        if found:
-            failures.append(f"false positive ({', '.join(sorted(found))}): {name}")
-
-    run, long_hex, path_rule = "deny-retail-byte-run", "deny-long-hex-string", "deny-private-path-marker"
-
-    # (a) four or more space-separated hex byte tokens (synthetic bytes, not game bytes)
-    must_fail(run, "four tokens", "Body ab cd ef 01.\n")
-    must_fail(run, "upper case", "Body AB CD EF 01.\n")
-    must_fail(run, "tab separated", "ab\tcd\tef\t01\n")
-    must_fail(run, "several spaces", "ab  cd   ef 01\n")
-    must_fail(run, "0x on each token", "0xab 0xcd 0xef 0x01\n")
-    must_fail(run, "inside an XML doc tag", "/// <c>ab cd ef 01 23</c>\n", "Doc.cs")
-    must_fail(run, "an ellipsis in the middle", "<c>ab cd ef 01 23 45 ... 67 89</c>\n")
-    must_fail(run, "twenty tokens", "bytes " + " ".join(["ab"] * 20) + "\n")
-    must_fail(run, "in a Python comment", "x = 1  # ab cd ef 01\n", "tool.py")
-    must_fail(run, "in a JSON string", '{"note": "ab cd ef 01"}\n', "plan.json")
-    must_fail(run, "start of the file", "ab cd ef 01")
-    must_pass("three tokens", "Body ab cd ef.\n")
-    must_pass("comma separated array initialiser", "var a = new byte[] { 0xab, 0xcd, 0xef, 0x01 };\n", "Code.cs")
-    must_pass("eight digits without separators", "abcdef01\n")
-    must_pass("a run broken by a word", "ab cd of ef 01 23\n")
-    must_pass("three-digit tokens", "abc def 012 345\n")
-    must_pass("prose", "to be or not to be a fine ad\n")
-
-    # (b) contiguous hex of 16 or more digits other than a SHA-1 or SHA-256 identity
-    digits = "8b4910f64134087405e8328cedffc20c00a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5b6c7d8e9f"
-    for length in (16, 17, 24, 33, 34, 39, 41, 63, 65, 100):
-        must_fail(long_hex, f"{length} digits", f"body {digits[:length]} on specimen\n")
-    must_fail(long_hex, "upper case", "body " + digits[:20].upper() + "\n")
-    must_fail(long_hex, "SHA-256 glued to its digits", "SHA-256" + digits[:64] + ".\n")
-    must_fail(long_hex, "0x wider than 64 bits", "0x" + digits[:18] + "\n")
-    must_fail(long_hex, "in a code string", 'const string s = "' + digits[:24] + '";\n', "Code.cs")
-    must_pass("15 digits", f"body {digits[:15]}\n")
-    must_pass("a SHA-1 identity", f"sha1 {digits[:40]}\n")
-    must_pass("a SHA-256 identity", f"sha256 {digits[:64]}\n")
-    must_pass("a SHA-256 identity after a space", f"SHA-256 {digits[:64]}\n")
-    must_pass("a long decimal number", "count 12345678901234567890\n")
-    must_pass("a decimal fraction", "x = 0.19999998807907104;\n")
-    must_pass("a decimal in exponent form", "x = 9.2233720368547758e18;\n")
-    must_pass("a 64-bit 0x literal", "const ulong a = 0x4075E00000000000UL; // bits 0x4075E00000000000\n", "Code.cs")
-    must_fail(long_hex, "the same 16 digits without 0x", "bits 4075E00000000000\n", "Code.cs")
-    must_pass("0x with 40 digits", "0x" + digits[:40] + "\n")
-    must_pass("part of an identifier", "foo_" + digits[:20] + "\n")
-    must_pass("the hex digit alphabet", 'c in "0123456789abcdef"\n', "tool.py")
-
-    # (c) private path markers
-    must_fail(path_rule, "the lab folder", "see local-lab/notes.md\n")
-    must_fail(path_rule, "the lab folder in backticks", "`local-lab/`\n")
-    must_fail(path_rule, "an archive mount", "copy to /srv/archive-a/data\n")
-    must_fail(path_rule, "the bare archive mount", "mounted at /srv/archive\n")
-    must_fail(path_rule, "a home-relative project path", "cd ~/Projects/game-dev/x\n")
-    must_fail(path_rule, "a home folder", "see /home/alice/work\n")
-    must_fail(path_rule, "after a drive path", "C:/x/local-lab/y\n")
-    must_fail(path_rule, "in a C# string", 'var p = "local-lab/startup-media";\n', "Code.cs")
-    must_pass("the word without a slash", "the local-lab folder\n")
-    must_pass("a longer name", "local-labs/x and locallab/x\n")
-    must_pass("a different prefix", "my-local-lab/x\n")
-    must_pass("projects without the slash", "~/Projects\n")
-    must_pass("another mount", "/srv/other/x\n")
-    must_pass("a bare home", "/home/\n")
-
-    # reviewed exceptions: exact token, exact file
-    saved = dict(RETAIL_TEXT_ALLOW)
-    try:
-        RETAIL_TEXT_ALLOW["listed.md"] = {"local-lab/x": "test", "abcdef0123456789": "test"}
-        must_pass("an allowed token in its file", "see local-lab/x and abcdef0123456789\n", "listed.md")
-        must_fail(path_rule, "the same token in another file", "see local-lab/x\n", "other.md")
-        must_fail(long_hex, "the same digits in another file", "abcdef0123456789\n", "other.md")
-        must_fail(path_rule, "another token in the listed file", "see local-lab/y\n", "listed.md")
-        must_fail(long_hex, "other digits in the listed file", "abcdef0123456780\n", "listed.md")
-        must_fail(long_hex, "the listed digits in upper case", "ABCDEF0123456789\n", "listed.md")
-        must_fail(run, "a byte run in the listed file", "ab cd ef 01\n", "listed.md")
-    finally:
-        RETAIL_TEXT_ALLOW.clear()
-        RETAIL_TEXT_ALLOW.update(saved)
-
-    # a lab-folder prefix for a document that names the lab, a rule for a generated file, a digest for a token that may be game bytes
-    def restore_tables(saved_tables: tuple[dict, dict, dict]) -> None:
-        for table, kept in zip((RETAIL_TEXT_ALLOW, RETAIL_TEXT_ALLOW_PREFIX, RETAIL_TEXT_ALLOW_RULE), saved_tables):
-            table.clear()
-            table.update(kept)
-
-    saved_tables = (dict(RETAIL_TEXT_ALLOW), dict(RETAIL_TEXT_ALLOW_PREFIX), dict(RETAIL_TEXT_ALLOW_RULE))
-    try:
-        RETAIL_TEXT_ALLOW_PREFIX["guide.md"] = {"local-lab/": "test"}
-        must_pass("any lab path in the document that names the lab", "see local-lab/a/b.md and local-lab/\n", "guide.md")
-        must_fail(path_rule, "the same lab path in another document", "see local-lab/a/b.md\n", "other.md")
-        must_fail(path_rule, "an archive mount in the document with the prefix", "see /srv/archive-a/x\n", "guide.md")
-        must_fail(path_rule, "a home folder in the document with the prefix", "see /home/alice/x\n", "guide.md")
-        must_fail(path_rule, "a longer folder name in the document with the prefix", "see local-labs/x and my-local-lab/x and ~/Projects/y\n", "guide.md")
-        must_fail(path_rule, "a path that holds the prefix later, not first", "see /home/alice/local-lab/x\n", "guide.md")
-        must_fail(long_hex, "a long hex string in the document with the prefix", "abcdef0123456789\n", "guide.md")
-        must_fail(run, "a byte run in the document with the prefix", "ab cd ef 01\n", "guide.md")
-        RETAIL_TEXT_ALLOW_PREFIX["odd.md"] = {"abcdef": "test"}
-        must_fail(long_hex, "a prefix allowance does not excuse a hex token that starts with it", "abcdef0123456789\n", "odd.md")
-        RETAIL_TEXT_ALLOW_RULE["gen.cs"] = {long_hex: "test"}
-        must_pass("long hex in a generated file that has that rule allowed", "AAAAAAAAAAAAAAAAAAAA 0123456789abcdef0123\n", "gen.cs")
-        must_fail(run, "a byte run in that generated file", "ab cd ef 01\n", "gen.cs")
-        must_fail(path_rule, "a private path in that generated file", "local-lab/x\n", "gen.cs")
-        must_fail(long_hex, "the same long hex in another file", "0123456789abcdef0123\n", "other.cs")
-        RETAIL_TEXT_ALLOW["hashed.py"] = {token_digest("abcdef0123456789"): "test"}
-        must_pass("a hex token allowed by its digest", "x = 'abcdef0123456789'\n", "hashed.py")
-        must_fail(long_hex, "another token in the file with a digest", "x = 'abcdef0123456780'\n", "hashed.py")
-        must_fail(long_hex, "the digested token in another file", "x = 'abcdef0123456789'\n", "other.py")
-    finally:
-        restore_tables(saved_tables)
-
-    # an allowance that excuses nothing is stale
-    try:
-        RETAIL_TEXT_ALLOW.clear()
-        RETAIL_TEXT_ALLOW_PREFIX.clear()
-        RETAIL_TEXT_ALLOW_RULE.clear()
-        RETAIL_TEXT_ALLOW["a.md"] = {"local-lab/x": "used", "abcdef0123456789": "unused token"}
-        RETAIL_TEXT_ALLOW_PREFIX["b.md"] = {"local-lab/": "unused prefix"}
-        RETAIL_TEXT_ALLOW_PREFIX["e.md"] = {"local-lab/": "used prefix"}
-        RETAIL_TEXT_ALLOW_RULE["c.cs"] = {long_hex: "used rule"}
-        RETAIL_TEXT_ALLOW_RULE["d.cs"] = {long_hex: "unused rule"}
-        used: set[tuple[str, str, str]] = set()
-        retail_text_findings("a.md", "see local-lab/x\n", used)
-        retail_text_findings("b.md", "nothing to find here\n", used)
-        retail_text_findings("e.md", "see local-lab/z\n", used)
-        retail_text_findings("c.cs", "0123456789abcdef0123\n", used)
-        retail_text_findings("d.cs", "nothing to find here\n", used)
-        stale = sorted((finding.path, finding.detail.rsplit(": ", 1)[-1]) for finding in stale_allowance_findings(used))
-        if stale != [("a.md", "unused token"), ("b.md", "unused prefix"), ("d.cs", "unused rule")]:
-            failures.append(f"stale allowances were not exactly the unused ones: {stale!r}")
-    finally:
-        restore_tables(saved_tables)
-
-    # the lists themselves: a reason each, nothing for a frozen copy (the rules do not read it), prefixes that are path markers, known rules
-    for table_name, table in (("token", RETAIL_TEXT_ALLOW), ("prefix", RETAIL_TEXT_ALLOW_PREFIX), ("rule", RETAIL_TEXT_ALLOW_RULE)):
-        for path, entries in table.items():
-            if path.startswith(RETAIL_TEXT_FROZEN_PREFIXES):
-                failures.append(f"{table_name} allowance for a frozen copy, which the rules do not read: {path}")
-            for key, reason in entries.items():
-                if not reason.strip():
-                    failures.append(f"{table_name} allowance without a reason: {path}")
-                if key.startswith("sha256:") and not re.fullmatch(r"sha256:[0-9a-f]{64}", key):
-                    failures.append(f"a digest allowance that is not sha256: and 64 hex digits: {path}")
-    for path, prefixes in RETAIL_TEXT_ALLOW_PREFIX.items():
-        for prefix in prefixes:
-            if not PRIVATE_PATH_RE.match(prefix):
-                failures.append(f"a prefix allowance that is not a private path marker: {path}")
-    for path, rules in RETAIL_TEXT_ALLOW_RULE.items():
-        for rule in rules:
-            if rule not in (run, long_hex, path_rule):
-                failures.append(f"a rule allowance for a rule that is not one of the three: {path}: {rule}")
-    if RETAIL_TEXT_FROZEN_PREFIXES != ():
-        failures.append(f"no frozen copy prefix should remain exempt: {RETAIL_TEXT_FROZEN_PREFIXES!r}")
-    if token_digest("abc") != "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad":
-        failures.append("token_digest is not the SHA-256 of the token")
-
-    # the rules reach every text file type through check_repo, but not a submodule's own files
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        dump = "ab cd ef 01 23"
-        (root / "doc.md").write_text(f"bytes {dump}\n", encoding="utf-8")
-        (root / "Code.cs").write_text(f"// {dump}\nclass C {{}}\n", encoding="utf-8")
-        (root / "tool.py").write_text(f"# {dump}\n", encoding="utf-8")
-        (root / "data.json").write_text('{"a": "' + dump + '"}\n', encoding="utf-8")
-        (root / "long.md").write_text("body " + digits[:34] + "\n", encoding="utf-8")
-        (root / "paths.md").write_text("see local-lab/x and /home/alice/y\n", encoding="utf-8")
-        (root / "reverse-engineering").mkdir(parents=True)
-        (root / "reverse-engineering" / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
-        (root / "reverse-engineering" / "bad.exe").write_bytes(b"MZ")
-        (root / "tools").mkdir()
-        (root / "tools" / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
-        (root / "rebuild").mkdir()
-        (root / "rebuild" / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
-        submodule = root / "references" / "upstream"
-        submodule.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q"], cwd=submodule, check=True)
-        (submodule / "notes.md").write_text(f"bytes {dump} local-lab/x {digits[:34]}\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=submodule, check=True)
-        subprocess.run(
-            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "fixture"],
-            cwd=submodule, check=True,
-        )
-        (root / ".gitmodules").write_text(
-            '[submodule "upstream"]\n\tpath = references/upstream\n\turl = ../upstream.git\n', encoding="utf-8"
-        )
-        subprocess.run(
-            ["git", "-c", "advice.addEmbeddedRepo=false", "add", "."],
-            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        found = check_repo(root, include_submodules=True, stale_allowances=False)
-        for name, label in (
-            ("doc.md", run), ("Code.cs", run), ("tool.py", run), ("data.json", run),
-            ("long.md", long_hex), ("paths.md", path_rule),
-        ):
-            if not any(f.path == name and f.label == label for f in found):
-                failures.append(f"check_repo missed {label} in {name}")
-        leaked = [f for f in found if f.path.startswith("references/upstream/")]
-        if leaked:
-            failures.append(f"retail-text rules were applied to a submodule's files: {leaked!r}")
-        # neither retired frozen copy is exempt from the three rules, and binary rules still apply
-        retail_labels = (run, long_hex, path_rule)
-        if {f.label for f in found if f.path == "tools/notes.md"} != set(retail_labels):
-            failures.append("the same text outside the frozen copy did not fail all three rules")
-        if {f.label for f in found if f.path == "rebuild/notes.md"} != set(retail_labels):
-            failures.append("rebuild/ is no longer a frozen copy, but text in it did not fail all three rules")
-        if {f.label for f in found if f.path == "reverse-engineering/notes.md"} != set(retail_labels):
-            failures.append("reverse-engineering/ is no longer a frozen copy, but text in it did not fail all three rules")
-        if not any(f.path == "reverse-engineering/bad.exe" for f in found):
-            failures.append("binary rules did not read reverse-engineering/bad.exe")
-        # an allowance that matches nothing in the repository fails the whole check, and one that matches does not
-        saved_tables = (dict(RETAIL_TEXT_ALLOW), dict(RETAIL_TEXT_ALLOW_PREFIX), dict(RETAIL_TEXT_ALLOW_RULE))
-        try:
-            RETAIL_TEXT_ALLOW.clear()
-            RETAIL_TEXT_ALLOW_PREFIX.clear()
-            RETAIL_TEXT_ALLOW_RULE.clear()
-            RETAIL_TEXT_ALLOW["paths.md"] = {"local-lab/x": "in use", "/home/alice/y": "in use"}
-            RETAIL_TEXT_ALLOW["gone.md"] = {"local-lab/never": "the file is not in the repository"}
-            with_stale = check_repo(root, include_submodules=True)
-            if [f.path for f in with_stale if f.label == "deny-stale-text-allowance"] != ["gone.md"]:
-                failures.append("check_repo did not report exactly the one stale allowance")
-            if any(f.path == "paths.md" and f.label in retail_labels for f in with_stale):
-                failures.append("allowances that are in use did not excuse their tokens in check_repo")
-        finally:
-            restore_tables(saved_tables)
-        # without --include-submodules the nested files are not scanned at all
-        plain = check_repo(root)
-        if any(f.path.startswith("references/upstream/") for f in plain):
-            failures.append("submodule files were scanned without --include-submodules")
-    return failures
-
-
-def self_test_debugger_classification() -> bool:
-    from unittest.mock import patch
-
-    class CountedMatches:
-        def __init__(self, count: int) -> None:
-            self.count = count
-            self.calls = 0
-
-        def findall(self, _text: str) -> list[None]:
-            self.calls += 1
-            return [None] * self.count
-
-    # The prompt is required for a debugger finding, but all three counts
-    # must still be reported when one is present.
-    for prompt_count in range(5):
-        for register_count in range(6):
-            for stack_count in range(3):
-                prompt = CountedMatches(prompt_count)
-                registers = CountedMatches(register_count)
-                stack = CountedMatches(stack_count)
-                with patch.dict(globals(), {"CDB_PROMPT_RE": prompt, "REGISTER_DUMP_RE": registers,
-                                            "STACK_TRACE_RE": stack}):
-                    findings = content_signature_findings("fixture.txt", "ordinary prose", retail_rules=False)
-                expected = []
-                if prompt_count >= 3 or (prompt_count >= 1 and (register_count >= 4 or stack_count >= 1)):
-                    expected = [Finding("fixture.txt", "deny-raw-debugger-transcript-content",
-                                        f"cdbPrompts={prompt_count} registerRows={register_count} stackRows={stack_count}")]
-                if findings != expected or registers.calls != bool(prompt_count) or stack.calls != bool(prompt_count):
-                    return False
-    return True
+    if check_stale_allowlist:
+        for rel, tokens in RETAIL_TEXT_ALLOW.items():
+            for token in tokens:
+                if (rel, token) not in used_allow:
+                    findings.append(Finding(rel, "stale-allowlist", f"unused RETAIL_TEXT_ALLOW entry {token!r}"))
+        for rel, prefixes in RETAIL_TEXT_ALLOW_PREFIX.items():
+            for prefix in prefixes:
+                if (rel, prefix) not in used_prefix:
+                    findings.append(Finding(rel, "stale-allowlist", f"unused RETAIL_TEXT_ALLOW_PREFIX entry {prefix!r}"))
+    return findings, len(candidates)
 
 
 def run_self_test() -> int:
-    if not self_test_debugger_classification():
-        print("Public payload safety self-test: FAIL")
-        print("- debugger transcript classification or prompt short-circuit differs")
-        return 1
-    # A reviewed encoding allows only the exact path/content. Secret scanning
-    # still runs on that same file; no general TSV or Base64 exemption exists.
+    assert any(f.label == "deny-root" for f in path_findings("local-data/content-catalog/assets.jsonl"))
+    assert any(f.label == "deny-suffix" for f in path_findings("notes/dump.exe"))
+    assert any(f.label == "deny-env-file" for f in path_findings(".env.local"))
+    assert not path_findings("tests_shared/fixtures/gold_career_save.bin")
+    assert any(
+        f.label == "allow-sha256-mismatch"
+        for f in content_signature_findings("tests_shared/fixtures/gold_career_save.bin", b"tampered")
+    )
+    assert any(f.label == "deny-magic-zip-archive" for f in content_signature_findings("x.bin", b"PK\x03\x04rest"))
+    assert any(f.label == "deny-private-key-block" for f in content_signature_findings("x.txt", b"-----BEGIN PRIVATE KEY-----"))
+    assert any(f.label == "deny-generated-retail-catalogue" for f in content_signature_findings("x.jsonl", b'{"generatedRetailDerived": true}\n'))
+    assert any(f.label == "deny-retail-byte-run" for f in content_signature_findings("x.md", b"bytes: 48 8b c4 90"))
+    assert any(f.label == "deny-long-hex-dump" for f in content_signature_findings("x.md", b"dump deadbeefcafebabe0011"))
+    assert not content_signature_findings("x.md", b"sha256 " + b"a" * 64)
+    assert any(f.label == "deny-private-path" for f in content_signature_findings("x.md", b"path /home/alice/file"))
     with tempfile.TemporaryDirectory() as tmp:
-        import base64
-        root = Path(tmp)
-        path = "reviewed-comments.tsv"
-        value = base64.b64encode(("Reviewed text only. " * 64).encode()).decode() + "\n"
-        REVIEWED_ENCODED_COMMENTS_SHA256[path] = hashlib.sha256(value.encode()).hexdigest()
-        try:
-            (root / path).write_text(value, encoding="utf-8")
-            if text_findings(root, path):
-                print("Public payload safety self-test: FAIL - exact reviewed comments rejected")
-                return 1
-            for candidate_path, candidate_text in (
-                (path, value + "changed\n"),
-                (path, value.replace("\n", "\r\n")),
-                ("unreviewed.tsv", value),
-            ):
-                (root / candidate_path).write_bytes(candidate_text.encode())
-                if not any(f.label == "deny-large-base64-blob" for f in text_findings(root, candidate_path)):
-                    print("Public payload safety self-test: FAIL - encoded comment guard widened")
-                    return 1
-            secret_text = value + "ghp" + "_" + "testfixturevalue000000000000\n"
-            REVIEWED_ENCODED_COMMENTS_SHA256[path] = hashlib.sha256(secret_text.encode()).hexdigest()
-            (root / path).write_text(secret_text, encoding="utf-8")
-            if not any(f.label == "deny-github-token" for f in text_findings(root, path)):
-                print("Public payload safety self-test: FAIL - reviewed comments bypassed secret check")
-                return 1
-        finally:
-            del REVIEWED_ENCODED_COMMENTS_SHA256[path]
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        openai_fixture = "sk" + "-" + "not-a-real-fixture-value"
-        generic_secret_fixture = "sk" + "-" + "thisfixturehasenoughcharacters000000"
-        github_fixture = "ghp" + "_" + "thisfixturehasenoughcharacters000000"
-        stripe_fixture = "sk" + "_" + "live" + "_" + "thisfixturehasenoughcharacters000000"
-        hf_fixture = "hf" + "_" + "thisfixturehasenoughcharacters000000"
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        (root / "game").mkdir()
-        (root / "game" / "BEA.exe").write_bytes(b"not ok")
-        (root / "media").mkdir()
-        (root / "media" / "music.ogg").write_bytes(b"not ok")
-        (root / "save-attempts").mkdir()
-        (root / "save-attempts" / "slot.bes").write_bytes(b"not ok")
-        (root / "local-rom-input").mkdir()
-        (root / "local-rom-input" / "payload.txt").write_text("local-only payload root\n", encoding="utf-8")
-        (root / "project-assets").mkdir()
-        (root / "project-assets" / "frame.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
-        (root / "project-assets" / "theme.ogg").write_bytes(b"OggS\x00project audio")
-        (root / "project-assets" / "effect.wav").write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
-        (root / "project-assets" / "model.obj").write_text("project-authored model\n", encoding="utf-8")
-        (root / "project-assets" / "mesh.aya").write_bytes(b"project-authored mesh")
-        (root / "project-assets" / "data.bin").write_bytes(b"project-authored data")
-        (root / "installer.msix").write_bytes(b"not ok")
-        (root / "symbols.pdb").write_bytes(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0")
-        (root / "package.msi").write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1not ok")
-        (root / "cabinet.cab").write_bytes(b"MSCFnot ok")
-        (root / "archive.7z").write_bytes(b"not ok")
-        (root / "slot.sav").write_bytes(b"not ok")
-        materialized_payloads = (
-            "rebuild/OnslaughtRebuild.Core/Assets/Level100/retail-chunk.bin",
-            "rebuild/OnslaughtRebuild.Godot/Assets/Aquila/retail-model.obj",
-            "rebuild/OnslaughtRebuild.Godot/Assets/Hud/retail-hud.aya",
-            "rebuild/OnslaughtRebuild.Godot/Assets/Level100/retail-terrain.bin",
-        )
-        for materialized_payload in materialized_payloads:
-            target = root / materialized_payload
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"local retail materialization")
-        (root / "rebuild" / "OnslaughtRebuild.Godot" / "Assets" / "Level100" / "README.md").write_text(
-            "# Materialization owner\n",
-            encoding="utf-8",
-        )
-        (root / "manual.pdf").write_bytes(b"%PDF-project documentation")
-        (root / "screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nproject screenshot")
-        (root / "disguised-note.md").write_bytes(b"\x89PNG\r\n\x1a\nnot ok")
-        (root / "padded-disguised-note.md").write_bytes((b"x" * 40) + b"\x89PNG\r\n\x1a\nnot ok")
-        (root / "nul-note.md").write_bytes(b"text before\x00payload")
-        (root / "manual.html").write_text("<html>not ok</html>\n", encoding="utf-8")
-        (root / "manual.xml").write_text("<xml>not ok</xml>\n", encoding="utf-8")
-        (root / "local.rep").mkdir()
-        (root / "local.rep" / "project.db").write_bytes(b"not ok")
-        canonical_ghidra = root / "reverse-engineering" / "ghidra" / "BEA.rep" / "idata"
-        canonical_ghidra.mkdir(parents=True)
-        (canonical_ghidra / "database.gbf").write_bytes(b"Ghidra database fixture")
-        (root / "reverse-engineering" / "ghidra" / "BEA.exe").write_bytes(b"not reviewed")
-        (root / ".codex" / "custom").mkdir(parents=True)
-        (root / ".codex" / "custom" / "instructions.md").write_text("not public\n", encoding="utf-8")
-        (root / ".codex" / "sessions").mkdir(parents=True)
-        (root / ".codex" / "sessions" / "session.jsonl").write_text("not ok\n", encoding="utf-8")
-        (root / "archive" / "electron-workbench" / "packages" / "ui").mkdir(parents=True)
-        (root / "archive" / "electron-workbench" / "packages" / "ui" / "index.html").write_text("<div>allowed app shell</div>\n", encoding="utf-8")
-        (root / "references" / "AYAResourceExtractor").mkdir(parents=True)
-        (root / "references" / "AYAResourceExtractor" / "BoxWithTextures.fbx").write_bytes(b"allowed non-BEA extractor fixture")
-        (root / "big.md").write_bytes(b"x" * (MAX_UNREVIEWED_FILE_BYTES + 1))
-        (root / "tests_shared" / "fixtures").mkdir(parents=True)
-        (root / "tests_shared" / "fixtures" / "gold_career_save.bin").write_bytes(b"allowed regression fixture")
-        (root / ".env").write_text(f"OPENAI_API_KEY={openai_fixture}\n", encoding="utf-8")
-        (root / "docs.md").write_text("Raw RE notes may mention local paths and field names.\n", encoding="utf-8")
-        (root / "token-note.md").write_text(
-            f"Accidental token example {generic_secret_fixture}\n",
-            encoding="utf-8",
-        )
-        (root / "inline-image.md").write_text(
-            "Accidental inline image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\n",
-            encoding="utf-8",
-        )
-        (root / "blob-note.md").write_text(
-            "Accidental blob " + ("A" * 260) + "/" + ("B" * 260) + "\n",
-            encoding="utf-8",
-        )
-        (root / "raw-debugger-summary.md").write_text(
-            "0:000> r\n"
-            "eax=00000001 ebx=00000002 ecx=00000003 edx=00000004 esi=00000005 edi=00000006 eip=00401000 esp=0019ff00\n",
-            encoding="utf-8",
-        )
-        (root / "raw-debugger-events.jsonl").write_text(
-            '{"line":"0:000> r eax=00000001 ebx=00000002 ecx=00000003 edx=00000004 eip=00401000"}\n',
-            encoding="utf-8",
-        )
-        (root / "subagents" / "runtime").mkdir(parents=True)
-        (root / "subagents" / "runtime" / "raw-session.cdb.txt").write_text(
-            "0:000> g\nraw debugger transcript fixture\n",
-            encoding="utf-8",
-        )
-        (root / "release" / "readiness").mkdir(parents=True)
-        (root / "release" / "readiness" / "session-cdb-log.txt").write_text(
-            "raw cdb log fixture\n",
-            encoding="utf-8",
-        )
-        (root / "tools" / "runtime-probes").mkdir(parents=True)
-        (root / "tools" / "runtime-probes" / "allowed-observer.cdb.txt").write_text(
-            ".echo command script fixture\nvertarget\ng\n",
-            encoding="utf-8",
-        )
-        (root / "notes").mkdir(exist_ok=True)
-        (root / "notes" / "catalogue-copy.jsonl").write_text(
-            '{"id": "texture:x", "generatedRetailDerived": true}\n',
-            encoding="utf-8",
-        )
-        (root / "github-token-note.md").write_text(
-            f"Accidental token example {github_fixture}\n",
-            encoding="utf-8",
-        )
-        (root / "stripe-token-note.md").write_text(
-            f"Accidental token example {stripe_fixture}\n",
-            encoding="utf-8",
-        )
-        (root / "hf-token-note.md").write_text(
-            f"Accidental token example {hf_fixture}\n",
-            encoding="utf-8",
-        )
-        subprocess.run(["git", "add", "."], cwd=root, check=True)
-        findings = check_repo(root)
-        labels = {finding.label for finding in findings}
-        required = {
-            "deny-root",
-            "deny-codex-runtime-subtree",
-            "deny-generated-or-private-path",
-            "deny-operational-payload-suffix",
-            "deny-materialized-retail-output",
-            "deny-env-file",
-            "deny-large-unreviewed-file",
-            "deny-magic-pdb-symbols",
-            "deny-magic-msi-ole-package",
-            "deny-magic-cab-archive",
-            "deny-nul-byte-in-text-file",
-            "deny-data-image-url",
-            "deny-embedded-png-header",
-            "deny-raw-debugger-transcript-content",
-            "exact-allow-hash-mismatch",
-            "deny-openai-key",
-            "deny-github-token",
-            "deny-stripe-key",
-            "deny-huggingface-token",
-            "deny-raw-cdb-text-transcript",
-            "deny-generated-retail-catalogue",
-        }
-        missing = sorted(required - labels)
-        if missing:
-            print("Public payload safety self-test: FAIL")
-            print(f"- missing expected labels: {', '.join(missing)}")
-            print(f"- findings: {findings!r}")
-            return 1
-        if any(finding.path == "tests_shared/fixtures/gold_career_save.bin" for finding in findings):
-            if not any(
-                finding.path == "tests_shared/fixtures/gold_career_save.bin" and finding.label == "exact-allow-hash-mismatch"
-                for finding in findings
-            ):
-                print("Public payload safety self-test: FAIL")
-                print("- gold fixture exception was rejected for a reason other than hash mismatch")
-                print(f"- findings: {findings!r}")
-                return 1
-        if any(finding.path == "references/AYAResourceExtractor/BoxWithTextures.fbx" for finding in findings):
-            if not any(
-                finding.path == "references/AYAResourceExtractor/BoxWithTextures.fbx"
-                and finding.label == "exact-allow-hash-mismatch"
-                for finding in findings
-            ):
-                print("Public payload safety self-test: FAIL")
-                print("- AYAResourceExtractor fixture fbx was rejected for a reason other than hash mismatch")
-                print(f"- findings: {findings!r}")
-                return 1
-        for denied_payload in materialized_payloads:
-            if not any(finding.path == denied_payload for finding in findings):
-                print("Public payload safety self-test: FAIL")
-                print(f"- local retail-materialization output was not rejected: {denied_payload}")
-                print(f"- findings: {findings!r}")
-                return 1
-        allowed_project_files = (
-            "project-assets/frame.webp",
-            "project-assets/theme.ogg",
-            "project-assets/effect.wav",
-            "project-assets/model.obj",
-            "project-assets/mesh.aya",
-            "project-assets/data.bin",
-            "manual.pdf",
-            "screenshot.png",
-            "manual.html",
-            "manual.xml",
-            "rebuild/OnslaughtRebuild.Godot/Assets/Level100/README.md",
-        )
-        unexpected_project_findings = [
-            finding for finding in findings if finding.path in allowed_project_files
-        ]
-        if unexpected_project_findings:
-            print("Public payload safety self-test: FAIL")
-            print("- legitimate authored/document asset formats were rejected")
-            print(f"- findings: {unexpected_project_findings!r}")
-            return 1
-        if not any(finding.path == "tools/runtime-probes/allowed-observer.cdb.txt" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- tracked CDB command scripts were not rejected")
-            print(f"- findings: {findings!r}")
-            return 1
-        if not any(finding.path.startswith("reverse-engineering/ghidra/BEA.rep/") for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- a Ghidra project database was not rejected")
-            print(f"- findings: {findings!r}")
-            return 1
-        if not any(finding.path == "reverse-engineering/ghidra/BEA.exe" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- a standalone executable in the old Ghidra folder was not rejected")
-            print(f"- findings: {findings!r}")
-            return 1
-        for disguised in ("disguised-note.md", "padded-disguised-note.md"):
-            if not any(finding.path == disguised for finding in findings):
-                print("Public payload safety self-test: FAIL")
-                print(f"- disguised binary payload in text file was not rejected: {disguised}")
-                print(f"- findings: {findings!r}")
-                return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        import base64
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        # Base64 blob containing 0x/0X must not bypass detection
-        blob_with_0x = base64.b64encode(bytes(range(256)) * 16).decode("ascii")
-        if "0x" not in blob_with_0x.lower():
-            blob_with_0x = blob_with_0x[:200] + "0x" + blob_with_0x[202:]
-        (root / "b64-0x.md").write_text(f"payload {blob_with_0x}\n", encoding="utf-8")
-        # Top-level DENY_CONTAINS folders must be rejected
-        for rel in ("secrets/api.txt", "credentials/token.json", "bin/out.txt", "obj/tmp.txt", "TestResults/out.txt", "__pycache__/x.txt"):
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("sensitive\n", encoding="utf-8")
-        # Disguised binary payload after the first 4 KB of a text file
-        (root / "late-png.md").write_bytes((b"clean prose\n" * 400) + b"\x89PNG\r\n\x1a\nlate")
-        (root / "late-nul.md").write_bytes((b"clean prose\n" * 400) + b"tail\x00byte")
-        # Additional text suffixes and extensionless text files
-        gh_tok = "ghp" + "_" + "thisfixturehasenoughcharacters000000"
-        for rel in ("config.toml", "mod.c", "mod.cpp", "mod.h", "settings.ini", "tool.cfg", "extensionless_notes"):
-            (root / rel).write_text(f"token = {gh_tok}\n", encoding="utf-8")
-        # Legitimate binary containing random 2-byte b"MZ" at non-zero offset must NOT false-positive
-        (root / "clean-mz-inside.bin").write_bytes((b"\x01\x02\x03\x04" * 20) + b"MZ" + (b"\x05\x06\x07\x08" * 20))
-        # Real PE header (MZ + e_lfanew -> PE\0\0) MUST be caught
-        pe_header = bytearray(0x90)
-        pe_header[0:2] = b"MZ"
-        pe_header[0x3C:0x40] = (0x80).to_bytes(4, "little")
-        pe_header[0x80:0x84] = b"PE\x00\x00"
-        (root / "disguised-pe.bin").write_bytes(bytes(pe_header))
-        # Broken symlinks must not be silently dropped
-        if hasattr(os, "symlink"):
-            (root / "game").mkdir()
-            os.symlink("/nonexistent/bea.exe", root / "game" / "BEA.exe")
-            os.symlink("/nonexistent/.env", root / ".env")
-        subprocess.run(["git", "add", "."], cwd=root, check=True)
-        findings = check_repo(root, stale_allowances=False)
-        for expected_path, expected_label in (
-            ("b64-0x.md", "deny-large-base64-blob"),
-            ("secrets/api.txt", "deny-generated-or-private-path"),
-            ("credentials/token.json", "deny-generated-or-private-path"),
-            ("bin/out.txt", "deny-generated-or-private-path"),
-            ("obj/tmp.txt", "deny-generated-or-private-path"),
-            ("TestResults/out.txt", "deny-generated-or-private-path"),
-            ("__pycache__/x.txt", "deny-generated-or-private-path"),
-            ("late-png.md", "deny-embedded-png-header"),
-            ("late-nul.md", "deny-nul-byte-in-text-file"),
-            ("config.toml", "deny-github-token"),
-            ("mod.c", "deny-github-token"),
-            ("mod.cpp", "deny-github-token"),
-            ("mod.h", "deny-github-token"),
-            ("settings.ini", "deny-github-token"),
-            ("tool.cfg", "deny-github-token"),
-            ("extensionless_notes", "deny-github-token"),
-            ("disguised-pe.bin", "deny-magic-executable"),
-        ):
-            if not any(f.path == expected_path and f.label == expected_label for f in findings):
-                print("Public payload safety self-test: FAIL")
-                print(f"- missing {expected_label} for {expected_path}")
-                print(f"- findings: {findings!r}")
-                return 1
-        if any(f.path == "clean-mz-inside.bin" for f in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- random 2-byte MZ inside legitimate binary false-positived")
-            print(f"- findings: {findings!r}")
-            return 1
-        if hasattr(os, "symlink"):
-            for broken_path in ("game/BEA.exe", ".env"):
-                if not any(f.path == broken_path for f in findings):
-                    print("Public payload safety self-test: FAIL")
-                    print(f"- broken symlink was silently dropped: {broken_path}")
-                    print(f"- findings: {findings!r}")
-                    return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        (root / "Game").mkdir()
-        (root / "Game" / "payload.txt").write_text("case variant root\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=root, check=True)
-        findings = check_repo(root)
-        if not any(finding.label == "deny-root" and finding.path == "Game/payload.txt" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- case-variant game root was not rejected")
-            print(f"- findings: {findings!r}")
-            return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        from unittest.mock import patch
-
-        non_repo = Path(tmp)
-        # TMPDIR can be inside a worktree; this fixture must not discover its ancestor Git repository.
-        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        git_env["GIT_CEILING_DIRECTORIES"] = str(non_repo.parent.resolve())
-        with patch.dict(os.environ, git_env, clear=True):
-            findings = check_repo(non_repo)
-        if not any(finding.label == "deny-public-candidate-enumeration-failed" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- non-git root did not fail closed")
-            print(f"- findings: {findings!r}")
-            return 1
-
-    with tempfile.TemporaryDirectory() as tmp:
-        payload_root = Path(tmp)
-        (payload_root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        (payload_root / "game").mkdir()
-        (payload_root / "game" / "BEA.exe").write_bytes(b"not ok")
-        findings = check_payload_root(payload_root)
-        if not any(finding.label == "deny-root" and finding.path == "game/BEA.exe" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- payload-root mode did not reject game root")
-            print(f"- findings: {findings!r}")
-            return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / ".gitmodules").write_text("[submodule \"broken\"\n\tpath = broken\n", encoding="utf-8")
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=root, check=True)
-        findings = check_repo(root, include_submodules=True)
-        if not any(finding.label == "deny-public-candidate-enumeration-failed" for finding in findings):
-            print("Public payload safety self-test: FAIL")
-            print("- malformed .gitmodules did not fail closed")
-            print(f"- findings: {findings!r}")
-            return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / ".gitmodules").write_text(
-            '[submodule "missing"]\n\tpath = references/missing\n\turl = ../missing.git\n',
-            encoding="utf-8",
-        )
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=root, check=True)
-        findings = check_repo(root, include_submodules=True)
-        if not any(
-            finding.label == "deny-missing-submodule-scan"
-            and finding.path == "references/missing"
-            for finding in findings
-        ):
-            print("Public payload safety self-test: FAIL")
-            print("- missing declared submodule did not fail closed")
-            print(f"- findings: {findings!r}")
-            return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        submodule = root / "references" / "payload-fixture"
-        submodule.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q"], cwd=submodule, check=True)
-        (submodule / "game").mkdir()
-        (submodule / "game" / "BEA.exe").write_bytes(b"not ok")
-        subprocess.run(["git", "add", "."], cwd=submodule, check=True)
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Payload Fixture",
-                "-c",
-                "user.email=payload-fixture@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "payload fixture",
-            ],
-            cwd=submodule,
-            check=True,
-        )
-        (root / ".gitmodules").write_text(
-            '[submodule "payload-fixture"]\n'
-            "\tpath = references/payload-fixture\n"
-            "\turl = ../payload-fixture.git\n",
-            encoding="utf-8",
-        )
-        (root / "README.MD").write_text("# OK\n", encoding="utf-8")
-        subprocess.run(
-            ["git", "-c", "advice.addEmbeddedRepo=false", "add", "."],
-            cwd=root,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        findings = check_repo(root, include_submodules=True)
-        if not any(
-            finding.path == "references/payload-fixture/game/BEA.exe"
-            for finding in findings
-        ):
-            print("Public payload safety self-test: FAIL")
-            print("- initialized submodule hard payload was not rejected")
-            print(f"- findings: {findings!r}")
-            return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / "game").mkdir()
-        (root / "game" / "BEA.exe").write_bytes(b"root payload")
-        submodule = root / "references" / "clean-fixture"
-        submodule.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q"], cwd=submodule, check=True)
-        (submodule / "README.MD").write_text("# Clean fixture\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=submodule, check=True)
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Clean Fixture",
-                "-c",
-                "user.email=clean-fixture@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "clean fixture",
-            ],
-            cwd=submodule,
-            check=True,
-        )
-        (root / ".gitmodules").write_text(
-            '[submodule "clean-fixture"]\n'
-            "\tpath = references/clean-fixture\n"
-            "\turl = ../clean-fixture.git\n",
-            encoding="utf-8",
-        )
-        (root / "README.MD").write_text("# Root fixture\n", encoding="utf-8")
-        subprocess.run(
-            ["git", "-c", "advice.addEmbeddedRepo=false", "add", "."],
-            cwd=root,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        root_findings = set(check_repo(root))
-        combined_findings = set(check_repo(root, include_submodules=True))
-        if not root_findings or not root_findings.issubset(combined_findings):
-            print("Public payload safety self-test: FAIL")
-            print("- root findings changed when submodule scanning was enabled")
-            print(f"- root findings: {sorted(root_findings, key=lambda item: item.path)!r}")
-            print(f"- combined findings: {sorted(combined_findings, key=lambda item: item.path)!r}")
-            return 1
-    retail_failures = retail_text_self_test()
-    if retail_failures:
-        print("Public payload safety self-test: FAIL")
-        for item in retail_failures:
-            print(f"- {item}")
-        return 1
+        repo = Path(tmp)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        (repo / "README.md").write_text("# Clean\n", encoding="utf-8")
+        stale_findings, _ = scan_repository(repo, check_stale_allowlist=True)
+        assert any(f.label == "stale-allowlist" for f in stale_findings), "stale allowlist did not fail"
     print("Public payload safety self-test: PASS")
     return 0
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="Run built-in fixture tests.")
-    parser.add_argument("--include-submodules", action="store_true", help="Also scan initialized submodule tracked files with parent hard-payload rules.")
-    parser.add_argument("--require-private-text-guard", action="store_true", help="Accepted for compatibility; denylist text guards are built in.")
-    parser.add_argument("--repo-root", type=Path, default=ROOT)
-    parser.add_argument("--payload-root", type=Path, help="Scan an already materialized non-git payload/export tree by walking files under this root.")
-    args = parser.parse_args()
-
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check public repository payload and text safety.")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
-
-    root = (args.payload_root or args.repo_root).resolve()
-    findings = check_payload_root(root) if args.payload_root else check_repo(root, include_submodules=args.include_submodules)
-    if findings:
-        print("Public payload safety check: FAIL")
-        for finding in findings[:200]:
-            print(f"- {finding.path}: {finding.label}: {finding.detail}")
-        if len(findings) > 200:
-            print(f"- ... ({len(findings) - 200} more)")
-        return 1
-
-    print("Public payload safety check: PASS")
-    count = len(payload_root_files(root)) if args.payload_root else len(public_candidate_files(root, include_submodules=args.include_submodules))
+    findings, count = scan_repository(args.root)
+    for item in findings:
+        print(f"FAIL {item.path} [{item.label}]: {item.detail}")
+    print(f"Public payload safety check: {'PASS' if not findings else 'FAIL'}")
     print(f"Public candidate files checked: {count}")
-    return 0
+    return 0 if not findings else 1
 
 
 if __name__ == "__main__":

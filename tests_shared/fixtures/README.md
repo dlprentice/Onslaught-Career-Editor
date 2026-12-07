@@ -1,7 +1,7 @@
 # Shared Test Fixtures
 
 Status: active — the one tracked save fixture and its rules
-Last updated: 2026-11-28 (removed retired C# test reference after Companion/rebuild retirement)
+Last updated: 2026-11-28
 Summary: what `gold_career_save.bin` is, why it is the one tracked save, and how tests must use it.
 
 - `gold_career_save.bin` is the immutable 10,004-byte baseline used by Python

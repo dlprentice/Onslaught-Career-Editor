@@ -1,7 +1,7 @@
 # Security And Private Data Reporting
 
 Status: active disclosure guidance
-Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
+Last updated: 2026-11-28
 Summary: how to report a defect that touches local paths, generated outputs, mod staging or private data boundaries, and the safety contracts a report is judged against.
 
 The Onslaught Modding & Content Toolkit reads local game installations and produces private local catalogues, inventories, format reports and staged mod folders. Reports should expose only what is needed to reproduce the defect.

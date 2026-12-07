@@ -1,7 +1,7 @@
 # Tools
 
 Status: active — the Onslaught Modding & Content Toolkit surface
-Last updated: 2026-11-28 (added shared fail-closed `install_discovery.py` input-discovery helper)
+Last updated: 2026-11-28
 Summary: what each tool in `tools/` does, Python prerequisites, how to run the JSON Content Catalogue and Content Inventory, and the safety and documentation gates.
 
 `tools/` is the executable core of the **Onslaught Modding & Content Toolkit**: the `src/`-verified JSON Content Catalogue, byte-level Content Inventory, read-only format decoders, round-trip world and Mission Script Language tools, Onslaught CE mod stagers, and repository safety/documentation gates.

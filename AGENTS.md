@@ -1,7 +1,7 @@
 # Onslaught Modding & Content Toolkit: agent guide
 
 Status: active — the single instruction file for this repository
-Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
+Last updated: 2026-11-28
 Summary: what this repository holds, which documents own its state, and the evidence, data, safety and licensing rules that apply here.
 
 This repository (`Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, asset/format decoders, mod-staging tools, canonical lore library and project overview. If guide files exist above this checkout on your machine, follow them too. Contributors start with [CONTRIBUTING.md](CONTRIBUTING.md#where-to-contribute) and [README.md](README.md#setup-and-checks); no private checkout is required.

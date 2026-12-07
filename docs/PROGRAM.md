@@ -1,7 +1,7 @@
 # Execution Program
 
 Status: active — cross-project work queue and Toolkit backlog
-Last updated: 2026-11-28 (updated Onslaught CE release-line reference to 0.1.17.x)
+Last updated: 2026-11-28
 Summary: the cross-project work queue across Onslaught CE, the byte-matching decompilation, the Godot rebuild, game documentation and this Modding & Content Toolkit.
 
 [`GOAL.md`](GOAL.md) sets the direction. Toolkit capability claims belong in [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md) and checks in [`VALIDATION.md`](VALIDATION.md); Onslaught CE, `onslaught-decomp`, `onslaught-godot` and `onslaught-preservation` each own their detailed release and evidence records.

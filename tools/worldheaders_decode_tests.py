@@ -350,5 +350,21 @@ class MetadataCliTests(unittest.TestCase):
             self.assertIn("ambiguous case-colliding", proc.stderr)
 
 
+    def test_self_test_refuses_implicit_steam_read_when_bea_game_unset(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            steam_root = Path(temporary)
+            steam_target = (
+                steam_root / ".local/share/Steam/steamapps/common/Battle Engine Aquila" / "data" / "worldheaders.dat"
+            )
+            steam_target.parent.mkdir(parents=True)
+            steam_target.write_bytes(fixture((100, ["Standard"], (0, 0, 0, 0))))
+            clean_env = {k: v for k, v in os.environ.items() if k != "BEA_GAME"}
+            clean_env["HOME"] = str(steam_root)
+            proc = subprocess.run([sys.executable, str(Path(headers.__file__)), "--self-test"],
+                                  capture_output=True, text=True, timeout=15, env=clean_env)
+            self.assertEqual(2, proc.returncode)
+            self.assertIn("BEA_GAME", proc.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

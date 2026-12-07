@@ -1,7 +1,7 @@
 # Contributing
 
 Status: active — the contributor entry point
-Last updated: 2026-11-28 (clarified CE user-folder staging guard alongside `safe_generated_output.py`)
+Last updated: 2026-11-28
 Summary: which public repository takes which kind of work, what a first contribution needs and runs, what must never be added to the repository, and which checks a change owes.
 
 This public repository holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, Content Inventory, format/modding tools (`tools/`), canonical lore (`lore/`, `lore-book/`) and the project overview ([`GOAL.md`](docs/GOAL.md), [`PROGRAM.md`](docs/PROGRAM.md)). Keep changes focused and use the existing validation gates.

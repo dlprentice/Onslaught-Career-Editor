@@ -1312,7 +1312,7 @@ def _embedded_chunk_tree(payload: bytes, *, base_offset: int = 0, depth: int = 4
         candidate = payload[pos:]
         try:
             chunks = parse_chunk_stream(candidate, base_offset=base_offset + pos)
-        except Exception:
+        except (ArchiveObservationError, ValueError, struct.error):
             continue
 
         if not chunks:

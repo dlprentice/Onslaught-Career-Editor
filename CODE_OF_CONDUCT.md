@@ -1,7 +1,7 @@
 # Code of Conduct
 
 Status: active
-Last updated: 2026-11-11 (new; the project inbox added)
+Last updated: 2026-11-11
 Summary: this project follows the Contributor Covenant, version 2.1, and reports of unacceptable behaviour go privately to the maintainer through the private report form or the project inbox.
 
 This project follows the Contributor Covenant, version 2.1:

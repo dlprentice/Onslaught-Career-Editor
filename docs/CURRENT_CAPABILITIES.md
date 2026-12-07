@@ -1,7 +1,7 @@
 # Current Capabilities
 
 Status: active — what the Onslaught Modding & Content Toolkit demonstrates today, and what it does not
-Last updated: 2026-11-28 (corrected lore article count wording)
+Last updated: 2026-11-28
 Summary: the demonstrated capabilities and measured boundaries of this repository's JSON Content Catalogue, Content Inventory, format/modding tools and lore library.
 
 This repository (`Onslaught-Career-Editor`) is the **Onslaught Modding & Content Toolkit**. Its player-facing Companion GUI (`companion/`) was retired on 2026-11-21 in favour of [Onslaught CE](https://github.com/dlprentice/onslaught-ce)'s native Career, Service Record, Backups, Goodies, Audio/Lore, Mods and 3D Editor screens. The frozen `reverse-engineering/` copy was removed in the same pass: live game documentation is owned by [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation), the byte-matching decompilation (5,482/5,482 mapped functions matched purely from source, 0 concessions, 0 aliases; 5,449/5,482 in the public export excluding DirectX SDK sample files) by [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp), and the Godot rebuild by [onslaught-godot](https://github.com/dlprentice/onslaught-godot). Prior standalone Companion, WinUI, AppCore and frozen-rebuild snapshots remain in Git history.

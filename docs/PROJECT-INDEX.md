@@ -1,7 +1,7 @@
 # Repository and Toolkit Map
 
 Status: active source-routing index
-Last updated: 2026-11-28 (clarified generated-output vs explicit CE user-folder staging boundary)
+Last updated: 2026-11-28
 Summary: stable ownership, dependency direction, and entry-point routing for the Onslaught Modding & Content Toolkit, with links to the companion repositories in the ecosystem.
 
 This repository (`dlprentice/Onslaught-Career-Editor`, called the Toolkit in its guides) holds the **Onslaught Modding & Content Toolkit**: the JSON Content Catalogue, byte-level Content Inventory, format/modding tools, canonical lore library and cross-project overview. This index answers **where code and responsibility live**. Use [`CURRENT_CAPABILITIES.md`](CURRENT_CAPABILITIES.md) for demonstrated capability, [`GOAL.md`](GOAL.md) for the direction and [`VALIDATION.md`](VALIDATION.md) for gate selection.

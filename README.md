@@ -1,7 +1,7 @@
 # Onslaught Modding & Content Toolkit
 
 Status: active — the project overview
-Last updated: 2026-11-28 (updated public test-runner note: `worldheaders_decode.py --self-test` reports a named SKIP when no retail install is present)
+Last updated: 2026-11-28
 Summary: what this repository holds (the JSON Content Catalogue, Content Inventory, live asset/format decoders, mod-staging tools and lore), how to run checks on a public clone, and where the rest of the Onslaught ecosystem lives.
 
 The **Onslaught Modding & Content Toolkit** (repository name `Onslaught-Career-Editor`) is the public modding, content-cataloguing, format-inspection and lore repository for *Battle Engine Aquila* (2003, Lost Toys).
