@@ -1,17 +1,17 @@
 # Onslaught Toolkit: agent guide
 
 Status: active — the single instruction file for this repository
-Last updated: 2026-12-07
+Last updated: 2026-12-08
 Summary: what `onslaught-toolkit` holds, which documents own its state, and the evidence, data, safety and licensing rules that apply here.
 
 ## What this is
 
-This repository (`dlprentice/onslaught-toolkit`) is the **Onslaught Toolkit** for *Battle Engine Aquila*: pure-Python JSON Content Catalogue and Content Inventory generators, binary format decoders, world/MSL mod staging tools, pinned format-contract tables, and the canonical offline lore library.
+Read any ancestor `AGENTS.md` files above this Git root first. This repository (`dlprentice/onslaught-toolkit`) is the **Onslaught Toolkit** for *Battle Engine Aquila*: pure-Python JSON Content Catalogue and Content Inventory generators, binary format decoders, world/MSL mod staging tools, pinned format-contract tables, and the canonical offline lore library.
 
 - Native playable port, Career/Backups/Mods/Editor UI, PS2 import and canonical cross-repo contribution map live in [onslaught-ce](https://github.com/dlprentice/onslaught-ce).
 - Byte-matching decompilation lives in [onslaught-decomp](https://github.com/dlprentice/onslaught-decomp).
 - Maintained game format and mechanics documentation lives in [onslaught-preservation](https://github.com/dlprentice/onslaught-preservation).
-- The Godot C# rebuild ([onslaught-godot](https://github.com/dlprentice/onslaught-godot)) is paused/frozen.
+- The active Godot 4.8 .NET Forward+ remaster rebuild lives in [onslaught-godot](https://github.com/dlprentice/onslaught-godot).
 
 ## Rules
 
